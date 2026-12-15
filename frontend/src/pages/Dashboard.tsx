@@ -148,8 +148,7 @@ function PlanningContent({
           <span style={{ color: C.orange }}>Before you drive it.</span>
         </h1>
         <p className="mt-1 text-[11px] font-medium leading-relaxed md:mt-1.5 md:text-xs" style={{ color: C.muted }}>
-          Segment-level safety scores. Real-time driver monitoring. Contextual
-          risk fusion.
+          Live hazard alerts and drowsiness monitoring for your route.
         </p>
       </div>
 
@@ -774,6 +773,42 @@ export function Dashboard({
           </div>
         </div>
       </div>
+
+      {/* ── Risk-colour legend ── */}
+      {route && (
+        <div
+          className={`absolute z-[1040] rounded-xl px-2.5 py-2 shadow-xl backdrop-blur-md ${
+            isSimulating
+              ? "bottom-24 left-3 md:bottom-28"
+              : showPlanningPanel
+                ? "left-3 top-[52px] md:left-[372px] md:top-4 lg:left-[424px] lg:top-8"
+                : "left-3 top-[52px] md:top-4"
+          }`}
+          style={{
+            background: "rgba(20,23,31,0.85)",
+            border: `1px solid ${C.borderStrong}`,
+          }}
+          aria-label="Route risk legend"
+        >
+          <div
+            className="mb-1.5 text-[9px] font-extrabold uppercase tracking-widest"
+            style={{ color: C.faint }}
+          >
+            Route risk
+          </div>
+          <ul className="space-y-1">
+            {(Object.keys(RISK_META) as RiskLevel[]).map((level) => (
+              <li key={level} className="flex items-center gap-2 text-[10px] font-bold text-white">
+                <span
+                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                  style={{ background: RISK_META[level].color }}
+                />
+                {RISK_META[level].label}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* ═══════════════════════════════════════════════════════════════════
           Brand pill — always visible on the map (even when planning is hidden)

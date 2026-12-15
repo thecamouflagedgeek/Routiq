@@ -59,15 +59,15 @@ export function hazardIcon(
   return L.divIcon({
     className: "",
     html: `
-      <div style="position:relative;width:30px;height:30px;display:flex;align-items:center;justify-content:center;">
-        <div style="position:absolute;inset:0;border-radius:10px;background:${color}22;border:1.5px solid ${color};box-shadow:0 0 12px ${color}55;"></div>
-        <div style="width:20px;height:20px;border-radius:6px;background:${color};display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);position:relative;z-index:2;">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+      <div style="position:relative;width:40px;height:40px;display:flex;align-items:center;justify-content:center;">
+        <div style="position:absolute;inset:0;border-radius:13px;background:${color}22;border:2px solid ${color};box-shadow:0 0 16px ${color}66;"></div>
+        <div style="width:27px;height:27px;border-radius:8px;background:${color};display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px rgba(0,0,0,0.3);position:relative;z-index:2;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
         </div>
       </div>`,
-    iconSize: [30, 30],
-    iconAnchor: [15, 15],
-    popupAnchor: [0, -18],
+    iconSize: [40, 40],
+    iconAnchor: [20, 20],
+    popupAnchor: [0, -24],
   });
 }
 
