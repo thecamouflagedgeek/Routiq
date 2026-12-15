@@ -93,7 +93,10 @@ export class SarvamVadCapture {
       return false
     }
     this.ctx = new Ctor()
-    this.sampleRate = this.ctx.sampleRate >= 44100 ? 16000 : Math.max(8000, this.ctx.sampleRate)
+    // Keep the real capture rate for resampling. The WAV sent to Sarvam is
+    // always 16 kHz mono; the downsampling ratio must use the context's real
+    // sample rate (usually 44.1/48 kHz), not the 16 kHz target.
+    this.sampleRate = this.ctx.sampleRate || 16000
     this.source = this.ctx.createMediaStreamSource(this.stream)
     this.processor = this.ctx.createScriptProcessor(4096, 1, 1)
     this.source.connect(this.processor)
@@ -108,15 +111,26 @@ export class SarvamVadCapture {
     if (!this.running) return
     // compute RMS + downsample to 16k mono Int16
     const ratio = this.sampleRate / 16000
-    const out = new Int16Array(Math.max(1, Math.floor(samples.length / ratio)))
+    const outLen = Math.max(1, Math.ceil(samples.length / Math.max(ratio, 1e-6)))
+    const out = new Int16Array(outLen)
     let sum = 0
-    let oi = 0
-    for (let i = 0; i < samples.length; i += ratio) {
-      const s = samples[Math.min(samples.length - 1, Math.floor(i))]
-      out[oi++] = Math.max(-32768, Math.min(32767, Math.round(s * 32767)))
-      sum += s * s
+    let count = 0
+    for (let oi = 0; oi < outLen; oi++) {
+      const start = Math.min(samples.length - 1, Math.floor(oi * ratio))
+      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((oi + 1) * ratio)))
+      let acc = 0
+      let n = 0
+      for (let j = start; j < end; j++) {
+        const s = samples[j]
+        acc += s
+        sum += s * s
+        n += 1
+        count += 1
+      }
+      const avg = n > 0 ? acc / n : samples[start]
+      out[oi] = Math.max(-32768, Math.min(32767, Math.round(avg * 32767)))
     }
-    const rms = Math.sqrt(sum / samples.length)
+    const rms = count > 0 ? Math.sqrt(sum / count) : 0
     this.pushChunk(out)
 
     if (rms > RMS_THRESHOLD) {

@@ -227,6 +227,7 @@ async def get_config() -> ConfigResponse:
         "AI_API_KEY": settings.ai_api_key,
         "TRAFFIC_API_KEY": settings.traffic_api_key,
         "WEATHER_API_KEY": settings.weather_api_key,
+        "GEOAPIFY_API_KEY": settings.geoapify_api_key,
         "GROQ_API_KEY": settings.groq_api_key,
         "SARVAM_API_KEY": settings.sarvam_api_key,
         "ELEVENLABS_API_KEY": settings.elevenlabs_api_key,

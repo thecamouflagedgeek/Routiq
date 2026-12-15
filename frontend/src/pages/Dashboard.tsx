@@ -463,6 +463,31 @@ export function Dashboard({
     }
   }, [sim.phase]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Give the in-drive assistant the live route + position context so
+  // "near me / on my route" place search and road-safety replies are grounded.
+  useEffect(() => {
+    if (!route) {
+      fatigue.setRoadContext(null);
+      return;
+    }
+    const anchor = geo.position ?? { lat: route.start[0], lon: route.start[1] };
+    const step = Math.max(1, Math.ceil(route.geometry.length / 120));
+    const geometry = route.geometry.filter(
+      (_, i) => i % step === 0 || i === route.geometry.length - 1,
+    ) as [number, number][];
+    fatigue.setRoadContext({
+      overall_risk: route.overall_risk,
+      overall_score: route.overall_score,
+      distance_km: route.distance_km,
+      duration_min: route.duration_min,
+      lat: anchor.lat,
+      lon: anchor.lon,
+      route_start: [route.start[0], route.start[1]],
+      route_end: [route.end[0], route.end[1]],
+      route_geometry: geometry,
+    });
+  }, [route, geo.position, fatigue.setRoadContext]);
+
   // ── route loading ────────────────────────────────────────────────────────
   const loadRoute = useCallback(async (s: Place, e: Place) => {
     setLoading(true);

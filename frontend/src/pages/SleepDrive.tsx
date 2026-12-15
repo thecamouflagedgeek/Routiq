@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -19,6 +20,7 @@ import {
   SectionLabel,
 } from "../components/ui";
 import { useFatigue } from "../hooks/useFatigue";
+import { useGeolocation } from "../hooks/useGeolocation";
 
 export function SleepDrive({
   onGoDashboard,
@@ -28,6 +30,14 @@ export function SleepDrive({
   onGoEmergency: () => void;
 }) {
   const f = useFatigue(onGoEmergency);
+  const geo = useGeolocation();
+
+  // Give the conversational assistant the driver's live position so place
+  // requests like "coffee shop near me" are grounded in real coordinates.
+  useEffect(() => {
+    if (!geo.position) return;
+    f.setRoadContext({ lat: geo.position.lat, lon: geo.position.lon });
+  }, [geo.position, f.setRoadContext]);
 
   const waiting = f.phase === "waiting";
   const analyzing = f.phase === "analyzing";
