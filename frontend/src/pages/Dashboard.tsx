@@ -730,36 +730,49 @@ export function Dashboard({
     },
   };
 
+  const showPlanningPanel =
+    !isSimulating && sim.phase !== "finished" && showPlanning;
+
   return (
     <div
       className="relative h-screen w-full overflow-hidden"
       style={{ background: "var(--bg-2)" }}
     >
-      {/* ── Map (full viewport; sidebar overlays on desktop) ── */}
-      <div className="absolute inset-0 z-0">
-        <MapView
-          route={route}
-          hazards={hazards}
-          selectedSegment={selected}
-          vehiclePosition={sim.position}
-          currentSegmentId={sim.currentSegment?.id ?? null}
-          onSelectSegment={(s) => {
-            if (!isSimulating) {
-              setSelected(s);
-              setShowList(false);
-            }
-          }}
-          hazardPickMode={pickMode === "hazard"}
-          onPickLocation={onPickMapLocation}
-          onReady={(m) => {
-            mapRef.current = m;
-          }}
-          onFullscreen={toggleFullscreen}
-          isFullscreen={fullscreen}
-          startLabel={start?.name ?? start?.label ?? "Start"}
-          endLabel={end?.name ?? end?.label ?? "Destination"}
-          dark={dark}
-        />
+      {/* ── Map ── below lg it fills the screen; at lg+ it sits in a 16:9
+          dashboard bezel beside the left panel (see .car-frame) ── */}
+      <div
+        className={`absolute inset-0 z-0 flex items-center justify-center lg:p-6 ${
+          showPlanningPanel ? "lg:left-[400px]" : ""
+        }`}
+      >
+        <div className="car-frame relative h-full w-full overflow-hidden lg:rounded-[28px] lg:border lg:border-white/15 lg:bg-[#0b0d12] lg:p-3 lg:shadow-[0_30px_80px_rgba(0,0,0,0.55)]">
+          <div className="h-full w-full lg:overflow-hidden lg:rounded-[20px]">
+            <MapView
+              route={route}
+              hazards={hazards}
+              selectedSegment={selected}
+              vehiclePosition={sim.position}
+              currentSegmentId={sim.currentSegment?.id ?? null}
+              onSelectSegment={(s) => {
+                if (!isSimulating) {
+                  setSelected(s);
+                  setShowList(false);
+                }
+              }}
+              hazardPickMode={pickMode === "hazard"}
+              onPickLocation={onPickMapLocation}
+              onReady={(m) => {
+                mapRef.current = m;
+              }}
+              onFullscreen={toggleFullscreen}
+              isFullscreen={fullscreen}
+              startLabel={start?.name ?? start?.label ?? "Start"}
+              endLabel={end?.name ?? end?.label ?? "Destination"}
+              dark={dark}
+              overlaySidebar={showPlanningPanel}
+            />
+          </div>
+        </div>
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════
@@ -767,12 +780,14 @@ export function Dashboard({
       ═══════════════════════════════════════════════════════════════════ */}
       {!isSimulating && sim.phase !== "finished" && (
         <div
-          className="absolute top-4 z-[1100] hidden -translate-x-1/2 items-center gap-2.5 rounded-2xl px-5 py-2 shadow-2xl backdrop-blur-md md:flex"
+          className={`absolute top-4 z-[1100] hidden -translate-x-1/2 items-center gap-2.5 rounded-2xl px-5 py-2 shadow-2xl backdrop-blur-md transition-[left] duration-300 md:flex ${
+            showPlanningPanel
+              ? "md:left-[calc(50%+180px)] lg:left-[calc(50%+200px)]"
+              : "left-1/2"
+          }`}
           style={{
-            left: showPlanning ? "calc(50% + 180px)" : "50%",
             background: C.pill,
             border: `1px solid ${C.borderStrong}`,
-            transition: "left 0.3s ease",
           }}
         >
           <img
@@ -787,7 +802,7 @@ export function Dashboard({
       {/* ═══════════════════════════════════════════════════════════════════
           DESKTOP LEFT SIDEBAR — mockup planning panel (only when Navigate is active)
       ═══════════════════════════════════════════════════════════════════ */}
-      {!isSimulating && sim.phase !== "finished" && showPlanning && (
+      {showPlanningPanel && (
         <aside
           className="absolute inset-y-0 left-0 z-[1050] hidden w-[360px] flex-col overflow-hidden md:flex lg:w-[400px]"
           style={{
@@ -805,7 +820,7 @@ export function Dashboard({
       {/* ═══════════════════════════════════════════════════════════════════
           MOBILE BOTTOM SHEET (same content, Uber-style) — only when Navigate is active
       ═══════════════════════════════════════════════════════════════════ */}
-      {!isSimulating && sim.phase !== "finished" && showPlanning && (
+      {showPlanningPanel && (
         <div
           className="fixed inset-x-3 bottom-[76px] z-[1050] max-h-[55vh] overflow-y-auto rounded-3xl p-3 md:p-3.5 slim-scroll md:hidden"
           style={{
