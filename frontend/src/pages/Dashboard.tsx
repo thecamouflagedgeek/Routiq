@@ -10,6 +10,7 @@ import {
   Plus,
   RotateCcw,
   Route,
+  Square,
   Thermometer,
 } from "lucide-react";
 import L from "leaflet";
@@ -22,6 +23,7 @@ import { RiskBadge, SectionLabel } from "../components/ui";
 import {
   DEFAULT_END,
   DEFAULT_START,
+  HAZARD_TYPES,
   RISK_META,
   SEVERITY_META,
 } from "../config";
@@ -57,6 +59,32 @@ const C = {
   purple: "#8b5cf6",
   yellow: "#facc15",
 };
+
+/** Great-circle distance in metres between two [lat, lon] points. */
+function distanceM(
+  a: { lat: number; lon: number } | [number, number],
+  b: { lat: number; lon: number } | [number, number],
+): number {
+  const [lat1, lon1] = Array.isArray(a) ? a : [a.lat, a.lon];
+  const [lat2, lon2] = Array.isArray(b) ? b : [b.lat, b.lon];
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function formatDistance(m: number): string {
+  return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
+}
+
+function hazardTypeLabel(type: HazardType): string {
+  return HAZARD_TYPES.find((t) => t.value === type)?.label ?? type;
+}
 
 /* ================================================================== *
  *  Pre-drive planning content (shared by the desktop sidebar and the
@@ -419,6 +447,30 @@ export function Dashboard({
   } = useSimulation(route);
   const isSimulating = sim.phase === "running" || sim.phase === "paused";
 
+  /** Nearest hazard to the moving vehicle marker (driving banner + popup). */
+  const nextHazard = useMemo(() => {
+    if (!isSimulating || !sim.position || hazards.length === 0) return null;
+    let best: Hazard | null = null;
+    let bestDist = Infinity;
+    for (const h of hazards) {
+      const d = distanceM(sim.position, h);
+      if (d < bestDist) {
+        bestDist = d;
+        best = h;
+      }
+    }
+    return best ? { hazard: best, distance_m: bestDist } : null;
+  }, [isSimulating, sim.position, hazards]);
+
+  const etaMin = route
+    ? Math.max(0, route.duration_min * (1 - sim.progress))
+    : null;
+  const speedKmh =
+    sim.phase === "running" && route && route.duration_min > 0
+      ? route.distance_km / (route.duration_min / 60)
+      : 0;
+
+
   // ── risk ping: as soon as the route colour changes (new segment risk
   // level), fire a popup + notification showing that road's score ──────
   useEffect(() => {
@@ -452,6 +504,13 @@ export function Dashboard({
 
   // ── fatigue (Sleep Drive running in background during sim) ───────────────
   const fatigue = useFatigue();
+
+  /** End the demo drive: reset the simulation and stop fatigue monitoring. */
+  const handleEndDrive = useCallback(() => {
+    simReset();
+    fatigue.stop();
+    setRiskAlert(null);
+  }, [simReset, fatigue]);
 
   // auto-start/stop fatigue with simulation
   useEffect(() => {
@@ -768,19 +827,20 @@ export function Dashboard({
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════
-          Simulation controls bar (top centre, during sim)
+          Driving mode banner — shown instead of the planning panel/sheet
+          while the demo drive is running or paused
       ═══════════════════════════════════════════════════════════════════ */}
       {isSimulating && (
-        <div className="absolute left-1/2 top-16 z-[1060] -translate-x-1/2 md:top-20">
+        <div className="absolute inset-x-0 top-14 z-[1060] px-2 sm:px-3 md:top-3 md:px-4">
           <div
-            className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl px-3 py-2 shadow-xl md:gap-2 md:px-4 md:py-2.5"
+            className="mx-auto flex min-h-[56px] max-w-3xl flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-2xl px-3 py-2 shadow-2xl backdrop-blur-md md:flex-nowrap md:justify-between md:px-4"
             style={{
-              background: C.pill,
+              background: "rgba(30,34,43,0.94)",
               border: `1px solid ${C.borderStrong}`,
             }}
           >
             <span
-              className="flex items-center gap-1.5 text-xs font-bold"
+              className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide"
               style={{ color: C.orange }}
             >
               <span
@@ -789,47 +849,59 @@ export function Dashboard({
               />
               LIVE DEMO
             </span>
-            <div className="h-4 w-px" style={{ background: C.border }} />
-            <span
-              className="text-xs font-semibold"
-              style={{ color: C.muted }}
-            >
-              {Math.round(sim.progress * 100)}% · ETA{" "}
-              {route
-                ? `${Math.max(
-                    0,
-                    route.duration_min * (1 - sim.progress),
-                  ).toFixed(1)} min`
-                : "--"}
-            </span>
-            <div className="h-4 w-px" style={{ background: C.border }} />
-            {sim.phase === "running" ? (
-              <button
-                onClick={simPause}
-                className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-bold transition-colors"
-                style={{ background: C.card, color: "#fff" }}
-              >
-                <Pause size={12} /> Pause
-              </button>
+
+            {nextHazard ? (
+              <span className="flex items-center gap-1.5 text-sm font-bold text-white">
+                <AlertTriangle
+                  size={16}
+                  style={{
+                    color: SEVERITY_META[nextHazard.hazard.severity].color,
+                  }}
+                />
+                <span>
+                  Next: {hazardTypeLabel(nextHazard.hazard.type)} ·{" "}
+                  {formatDistance(nextHazard.distance_m)}
+                </span>
+              </span>
             ) : (
-              <button
-                onClick={simResume}
-                className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-bold transition-colors"
-                style={{ background: C.orange, color: "#fff" }}
-              >
-                <Play size={12} /> Resume
-              </button>
+              <span className="text-sm font-semibold" style={{ color: C.muted }}>
+                No hazards nearby
+              </span>
             )}
-            <button
-              onClick={() => {
-                simReset();
-                fatigue.stop();
-              }}
-              className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-bold transition-colors"
-              style={{ background: C.card, color: C.muted }}
-            >
-              <RotateCcw size={12} /> Stop
-            </button>
+
+            <span className="text-xs font-semibold sm:text-sm" style={{ color: C.muted }}>
+              ETA {etaMin != null ? `${etaMin.toFixed(1)} min` : "--"} ·{" "}
+              {Math.round(speedKmh)} km/h · {Math.round(sim.progress * 100)}%
+            </span>
+
+            <span className="flex items-center gap-2">
+              {sim.phase === "running" ? (
+                <button
+                  type="button"
+                  onClick={simPause}
+                  className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl px-4 text-sm font-bold transition-colors"
+                  style={{ background: C.card, color: "#fff", border: `1px solid ${C.borderStrong}` }}
+                >
+                  <Pause size={14} /> Pause
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={simResume}
+                  className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl px-4 text-sm font-bold transition-colors"
+                  style={{ background: C.orange, color: "#fff" }}
+                >
+                  <Play size={14} /> Resume
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleEndDrive}
+                className="flex min-h-[52px] cursor-pointer items-center gap-2 rounded-xl bg-red-600 px-5 text-sm font-black text-white shadow-lg transition-opacity hover:opacity-90 active:scale-[0.98]"
+              >
+                <Square size={15} fill="white" /> End drive
+              </button>
+            </span>
           </div>
         </div>
       )}
