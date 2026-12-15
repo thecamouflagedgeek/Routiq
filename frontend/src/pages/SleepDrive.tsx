@@ -75,7 +75,7 @@ export function SleepDrive({
             Navigate
           </button>
           <span className="text-xs font-extrabold tracking-tight" style={{ color: "var(--text)" }}>
-            Sleep Drive
+            Drowsiness Alert
           </span>
           <span className="w-16" />
         </div>
@@ -113,7 +113,7 @@ export function SleepDrive({
                 </span>
                 <div>
                   <div className="text-sm font-black tracking-tight">
-                    Sleep Drive Monitor
+                    Drowsiness Alert Monitor
                   </div>
                   <div
                     className="text-[9px] font-extrabold uppercase tracking-widest"
@@ -152,7 +152,7 @@ export function SleepDrive({
                       onClick={f.start}
                       className="px-6 py-3 text-xs font-black"
                     >
-                      <Play size={14} /> Start Sleep Drive
+                      <Play size={14} /> Start Drowsiness Alert
                     </PillButton>
                   </div>
                 </>
@@ -258,7 +258,7 @@ export function SleepDrive({
                     variant="outline"
                     className="py-2.5"
                     onClick={onGoEmergency}
-                    title="Exit Sleep Drive"
+                    title="Exit Drowsiness Alert"
                   >
                     <Power size={14} />
                   </PillButton>
