@@ -12,6 +12,7 @@ import {
   Route,
   Square,
   Thermometer,
+  X,
 } from "lucide-react";
 import L from "leaflet";
 import { HazardForm } from "../components/HazardForm";
@@ -85,6 +86,9 @@ function formatDistance(m: number): string {
 function hazardTypeLabel(type: HazardType): string {
   return HAZARD_TYPES.find((t) => t.value === type)?.label ?? type;
 }
+
+/** Show the demo hazard popup once the vehicle gets this close to a hazard. */
+const HAZARD_PROXIMITY_M = 500;
 
 /* ================================================================== *
  *  Pre-drive planning content (shared by the desktop sidebar and the
@@ -390,6 +394,12 @@ export function Dashboard({
   >(undefined);
   const [fullscreen, setFullscreen] = useState(false);
   const [riskAlert, setRiskAlert] = useState<Segment | null>(null);
+  const [hazardAlert, setHazardAlert] = useState<{
+    hazard: Hazard;
+    distance_m: number;
+  } | null>(null);
+  // Hazard ids that already fired their proximity popup this drive.
+  const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const mapRef = useRef<L.Map | null>(null);
   const geo = useGeolocation();
 
@@ -494,10 +504,37 @@ export function Dashboard({
     return () => clearTimeout(t);
   }, [riskAlert]);
 
-  // clear the popup when the drive ends
+  // ── hazard proximity popup: fires once per hazard when the moving
+  // vehicle marker first gets within HAZARD_PROXIMITY_M of it ───────────
+  useEffect(() => {
+    if (!isSimulating || !sim.position) return;
+    let nearest: { hazard: Hazard; distance_m: number } | null = null;
+    for (const h of hazards) {
+      if (alertedHazardIdsRef.current.has(h.id)) continue;
+      const d = distanceM(sim.position, h);
+      if (d <= HAZARD_PROXIMITY_M && (!nearest || d < nearest.distance_m)) {
+        nearest = { hazard: h, distance_m: d };
+      }
+    }
+    if (nearest) {
+      alertedHazardIdsRef.current.add(nearest.hazard.id);
+      setHazardAlert(nearest);
+      playPing();
+    }
+  }, [isSimulating, sim.position, hazards, playPing]);
+
+  // auto-dismiss the hazard popup after 7s
+  useEffect(() => {
+    if (!hazardAlert) return;
+    const t = setTimeout(() => setHazardAlert(null), 7000);
+    return () => clearTimeout(t);
+  }, [hazardAlert]);
+
+  // clear the popups when the drive ends
   useEffect(() => {
     if (sim.phase === "finished" || sim.phase === "idle") {
       setRiskAlert(null);
+      setHazardAlert(null);
     }
   }, [sim.phase]);
 
@@ -509,6 +546,8 @@ export function Dashboard({
     simReset();
     fatigue.stop();
     setRiskAlert(null);
+    setHazardAlert(null);
+    alertedHazardIdsRef.current.clear();
   }, [simReset, fatigue]);
 
   // auto-start/stop fatigue with simulation
@@ -695,6 +734,8 @@ export function Dashboard({
     setSelected(null);
     setShowList(false);
     setRiskAlert(null);
+    setHazardAlert(null);
+    alertedHazardIdsRef.current.clear();
     ensureAudio(); // unlock audio for the ping notification (user gesture)
     simStart();
   }, [route, simStart, ensureAudio]);
@@ -1014,6 +1055,58 @@ export function Dashboard({
             Tap for breakdown &amp; explanation <ArrowRight size={12} />
           </div>
         </button>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════
+          Hazard proximity popup — shown once per hazard, then dismisses
+      ═══════════════════════════════════════════════════════════════════ */}
+      {hazardAlert && (
+        <div
+          className="slide-in-up absolute bottom-24 left-1/2 z-[1100] w-[calc(100%-1rem)] max-w-[360px] -translate-x-1/2 overflow-hidden rounded-2xl shadow-2xl md:bottom-28"
+          style={{
+            background: C.pill,
+            border: `1px solid ${SEVERITY_META[hazardAlert.hazard.severity].color}66`,
+            boxShadow: `0 14px 44px rgba(0,0,0,0.65), 0 0 0 1px ${SEVERITY_META[hazardAlert.hazard.severity].color}22`,
+          }}
+          role="alert"
+        >
+          <div className="flex items-start justify-between gap-3 px-4 pt-3">
+            <span
+              className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-widest"
+              style={{ color: SEVERITY_META[hazardAlert.hazard.severity].color }}
+            >
+              <AlertTriangle size={12} /> Hazard nearby ·{" "}
+              {formatDistance(hazardAlert.distance_m)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setHazardAlert(null)}
+              className="cursor-pointer rounded-full p-1 transition-colors hover:bg-white/10"
+              style={{ color: C.muted }}
+              title="Dismiss"
+              aria-label="Dismiss hazard alert"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="px-4 pb-3 pt-1.5">
+            <div className="text-sm font-black text-white">
+              {hazardTypeLabel(hazardAlert.hazard.type)}
+            </div>
+            <div className="mt-0.5 text-xs leading-relaxed" style={{ color: C.muted }}>
+              {hazardAlert.hazard.description}
+            </div>
+            <span
+              className="mt-2 inline-block rounded-full px-2 py-0.5 text-[10px] font-bold"
+              style={{
+                background: `${SEVERITY_META[hazardAlert.hazard.severity].color}1f`,
+                color: SEVERITY_META[hazardAlert.hazard.severity].color,
+              }}
+            >
+              {SEVERITY_META[hazardAlert.hazard.severity].label} severity
+            </span>
+          </div>
+        </div>
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════
