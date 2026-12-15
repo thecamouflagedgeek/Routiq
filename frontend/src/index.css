@@ -372,14 +372,6 @@ body {
   opacity: 0.35;
 }
 
-/* Desktop car-dashboard frame (lg+): 16:9 bezel sized to the viewport height.
-   Below 1024px the map stays full-screen (phones, 800x480 displays). */
-@media (min-width: 1024px) {
-  .car-frame {
-    aspect-ratio: 16 / 9;
-    width: min(100%, calc((100dvh - 96px) * 16 / 9));
-    height: auto;
-    max-height: 100%;
-    margin: auto;
-  }
-}
+/* Desktop car-dashboard frame (lg+): sizing handled by the flex column in
+   Dashboard (frame flex-1 above the column nav). Below 1024px the map
+   stays full-screen (phones, 800x480 displays). */

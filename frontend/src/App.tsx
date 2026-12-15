@@ -87,6 +87,8 @@ export default function App() {
       {route.page === "dashboard" && (
         <Dashboard
           onOpenEmergency={() => navigate("emergency")}
+          onNavigate={navigate}
+          onToggleDark={() => setDark((d) => !d)}
           initialReport={route.report}
           dark={dark}
           showPlanning={showPlanning}

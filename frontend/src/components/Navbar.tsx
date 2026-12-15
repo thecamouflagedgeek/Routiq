@@ -30,7 +30,7 @@ function MoreMenu({
   onNavigate: (p: Page) => void;
   dark: boolean;
   onToggleDark: () => void;
-  variant: "desktop" | "mobile";
+  variant: "desktop" | "mobile" | "column";
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -52,11 +52,12 @@ function MoreMenu({
   }, [open]);
 
   const mobile = variant === "mobile";
+  const column = variant === "column";
   const itemClass =
     "flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-bold transition-colors hover:bg-black/5 dark:hover:bg-white/10";
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className={column ? "relative h-full min-w-0" : "relative"}>
       <button
         type="button"
         aria-haspopup="menu"
@@ -64,9 +65,11 @@ function MoreMenu({
         onClick={() => setOpen((v) => !v)}
         title="More"
         className={
-          mobile
-            ? "flex min-h-[48px] min-w-[56px] cursor-pointer flex-col items-center justify-center rounded-xl px-2 transition-all"
-            : "flex min-h-[48px] cursor-pointer items-center gap-1.5 rounded-2xl px-3.5 text-sm font-extrabold transition-all hover:opacity-80"
+          column
+            ? "flex h-full w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-2xl text-[13px] font-extrabold transition-all 2xl:text-base"
+            : mobile
+              ? "flex min-h-[48px] min-w-[56px] cursor-pointer flex-col items-center justify-center rounded-xl px-2 transition-all"
+              : "flex min-h-[48px] cursor-pointer items-center gap-1.5 rounded-2xl px-3.5 text-sm font-extrabold transition-all hover:opacity-80"
         }
         style={{
           color: dark ? "rgba(255,255,255,0.75)" : "rgba(0,0,0,0.7)",
@@ -77,8 +80,16 @@ function MoreMenu({
             : "transparent",
         }}
       >
-        <MoreHorizontal size={mobile ? 18 : 16} />
-        <span className={mobile ? "mt-0.5 text-[9px] font-extrabold tracking-tight sm:text-[10px]" : ""}>
+        <MoreHorizontal size={mobile ? 18 : column ? 28 : 16} />
+        <span
+          className={
+            mobile
+              ? "mt-0.5 text-[9px] font-extrabold tracking-tight sm:text-[10px]"
+              : column
+                ? "whitespace-nowrap"
+                : ""
+          }
+        >
           More
         </span>
       </button>
@@ -136,6 +147,111 @@ function MoreMenu({
         </div>
       )}
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ *  Desktop column nav (lg+) — rendered by Dashboard directly under
+ *  the map frame, spanning the frame's full width. Five evenly
+ *  spread items, 80px tall, 28px icons. Hidden below lg.
+ * ------------------------------------------------------------------ */
+export function DesktopColumnNav({
+  page,
+  onNavigate,
+  onReportHazard,
+  dark,
+  onToggleDark,
+}: {
+  page: Page;
+  onNavigate: (p: Page) => void;
+  onReportHazard: () => void;
+  dark: boolean;
+  onToggleDark: () => void;
+}) {
+  const activeStyle = {
+    background: "var(--orange)",
+    color: "#ffffff",
+    boxShadow: "0 4px 14px rgba(249, 115, 22, 0.4)",
+  } as const;
+  const idleStyle = {
+    color: dark ? "rgba(255, 255, 255, 0.75)" : "rgba(0, 0, 0, 0.7)",
+    background: "transparent",
+  } as const;
+  const btn =
+    "flex h-full min-w-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-2xl px-1.5 text-[13px] font-extrabold transition-all 2xl:text-base";
+
+  return (
+    <nav
+      aria-label="Primary"
+      data-testid="desktop-column-nav"
+      className="hidden h-20 w-full shrink-0 rounded-b-[28px] backdrop-blur-xl lg:block"
+      style={{
+        background: dark
+          ? "rgba(18, 18, 21, 0.88)"
+          : "rgba(255, 255, 255, 0.92)",
+        border: dark
+          ? "1px solid rgba(255, 255, 255, 0.12)"
+          : "1px solid rgba(0, 0, 0, 0.08)",
+      }}
+    >
+      <div className="grid h-full grid-cols-5 gap-2 p-2">
+        <button
+          type="button"
+          onClick={() => onNavigate("dashboard")}
+          className={btn}
+          style={page === "dashboard" ? activeStyle : idleStyle}
+        >
+          <Navigation size={28} className="shrink-0" />
+          <span className="whitespace-nowrap">Navigate</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onReportHazard}
+          className={btn}
+          style={{
+            background: dark
+              ? "rgba(255, 255, 255, 0.08)"
+              : "rgba(0, 0, 0, 0.06)",
+            color: "var(--text)",
+            border: dark
+              ? "1px solid rgba(255, 255, 255, 0.10)"
+              : "1px solid rgba(0, 0, 0, 0.07)",
+          }}
+        >
+          <Plus size={28} className="shrink-0" />
+          <span className="whitespace-nowrap">Report hazard</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate("emergency")}
+          className={btn}
+          style={page === "emergency" ? activeStyle : idleStyle}
+        >
+          <Siren size={28} className="shrink-0" />
+          <span className="whitespace-nowrap">Emergency</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate(DROWSINESS.id)}
+          className={btn}
+          style={page === "sleep" ? activeStyle : idleStyle}
+        >
+          <DROWSINESS.icon size={28} className="shrink-0" />
+          <span className="whitespace-nowrap">{DROWSINESS.label}</span>
+        </button>
+
+        <MoreMenu
+          page={page}
+          onNavigate={onNavigate}
+          dark={dark}
+          onToggleDark={onToggleDark}
+          variant="column"
+        />
+      </div>
+    </nav>
   );
 }
 
@@ -201,9 +317,10 @@ export function Navbar({
         </div>
       )}
 
-      {/* ── Desktop Bottom Floating Dock Bar ── */}
+      {/* ── Desktop Bottom Floating Dock Bar (md–lg only; at lg+ the
+          dashboard renders DesktopColumnNav under the map frame) ── */}
       <div
-        className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[1100] hidden md:flex justify-center items-center pointer-events-none px-4 transition-all"
+        className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[1100] hidden md:flex lg:hidden justify-center items-center pointer-events-none px-4 transition-all"
         style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       >
         <div

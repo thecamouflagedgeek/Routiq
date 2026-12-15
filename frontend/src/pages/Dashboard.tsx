@@ -17,6 +17,7 @@ import {
 import L from "leaflet";
 import { HazardForm } from "../components/HazardForm";
 import { MapView } from "../components/map/MapView";
+import { DesktopColumnNav, type Page } from "../components/Navbar";
 import { PlaceAutocomplete } from "../components/PlaceAutocomplete";
 import { SavedPlaces } from "../components/SavedPlaces";
 import { SegmentPanel } from "../components/SegmentPanel";
@@ -369,9 +370,13 @@ export function Dashboard({
   initialReport = false,
   dark,
   onOpenEmergency,
+  onNavigate,
+  onToggleDark,
   showPlanning = false,
 }: {
   onOpenEmergency: () => void;
+  onNavigate: (p: Page) => void;
+  onToggleDark: () => void;
   initialReport?: boolean;
   dark?: boolean;
   showPlanning?: boolean;
@@ -778,14 +783,14 @@ export function Dashboard({
       className="relative h-screen w-full overflow-hidden"
       style={{ background: "var(--bg-2)" }}
     >
-      {/* ── Map ── below lg it fills the screen; at lg+ it sits in a 16:9
-          dashboard bezel beside the left panel (see .car-frame) ── */}
+      {/* ── Map ── below lg it fills the screen; at lg+ the frame and the
+          column nav form one flush flex-col beside the left panel ── */}
       <div
-        className={`absolute inset-0 z-0 flex items-center justify-center lg:p-6 ${
+        className={`absolute inset-0 z-0 flex items-center justify-center lg:flex-col lg:items-stretch lg:justify-start lg:gap-2 ${
           showPlanningPanel ? "lg:left-[400px]" : ""
         }`}
       >
-        <div className="car-frame relative h-full w-full overflow-hidden lg:rounded-[28px] lg:border lg:border-white/15 lg:bg-[#0b0d12] lg:p-3 lg:shadow-[0_30px_80px_rgba(0,0,0,0.55)]">
+        <div className="car-frame relative h-full w-full overflow-hidden lg:h-auto lg:min-h-0 lg:flex-1 lg:rounded-t-[28px] lg:border lg:border-white/15 lg:bg-[#0b0d12] lg:p-3">
           <div className="h-full w-full lg:overflow-hidden lg:rounded-[20px]">
             <MapView
               route={route}
@@ -813,6 +818,15 @@ export function Dashboard({
             />
           </div>
         </div>
+
+        {/* Desktop column nav — lg+ only, directly under the map frame */}
+        <DesktopColumnNav
+          page="dashboard"
+          onNavigate={onNavigate}
+          onReportHazard={() => openHazardForm()}
+          dark={!!dark}
+          onToggleDark={onToggleDark}
+        />
       </div>
 
       {/* ── Risk-colour legend ── */}
