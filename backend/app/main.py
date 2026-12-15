@@ -39,9 +39,11 @@ from app.models import (
     FatigueEvent,
     FatigueSessionCreate,
     FatigueState,
+    AssistantSearchResponse,
     Hazard,
     HazardIn,
     Hospital,
+    PlaceSearchRequest,
     RouteAlternative,
     RouteResponse,
     SafetyScoreRequest,
@@ -69,7 +71,8 @@ from app.services.fatigue import FatigueEngine
 from app.services.elevenlabs import elevenlabs_service
 from app.services.http import Log
 from app.services.groq import groq_service
-from app.services.intent import classify_intent, merge_intent, target_language_for
+from app.services.assistant_search import run_assistant_search
+from app.services.intent import classify_intent, is_place_search, merge_intent, target_language_for
 from app.services.livekit import livekit_service
 from app.services.rate_limit import RateLimiter
 from app.services.safety_engine import SafetyEngine, overall_score
@@ -98,11 +101,14 @@ _stt_limiter = RateLimiter(30, 60, "stt")
 _event_limiter = RateLimiter(120, 60, "events")
 _emergency_limiter = RateLimiter(5, 60, "emergency")
 _token_limiter = RateLimiter(10, 60, "elevenlabs")
+_search_limiter = RateLimiter(20, 60, "assistant_search")
 
 
 def _limiter_for(path: str) -> RateLimiter | None:
     if path == "/api/elevenlabs/token":
         return _token_limiter
+    if path == "/api/assistant/search":
+        return _search_limiter
     if path == "/api/emergency/activate":
         return _emergency_limiter
     if path == "/api/fatigue/chat":
@@ -159,11 +165,12 @@ fatigue = FatigueEngine()
 # Startup banner — provider availability only, never keys.
 Log.info(
     "main",
-    "providers: groq=%s sarvam=%s elevenlabs=%s tts=%s default_language=%s"
+    "providers: groq=%s sarvam=%s elevenlabs=%s serpapi=%s tts=%s default_language=%s"
     % (
         settings.groq_chat_model if settings.has_groq else "scripted fallback",
         "configured" if settings.has_sarvam else "browser fallback",
         "configured" if settings.has_elevenlabs else "off",
+        "configured" if settings.has_serpapi else "off",
         settings.tts_provider,
         settings.default_language,
     ),
@@ -187,6 +194,8 @@ async def health() -> dict:
             "sarvam": "configured" if settings.has_sarvam else "browser fallback",
             "elevenlabs": "configured" if settings.has_elevenlabs else "off",
             "livekit": "configured" if settings.has_livekit else "off",
+            "serpapi": "configured" if settings.has_serpapi else "off",
+            "geoapify": "configured" if settings.has_geoapify else "off",
             "tts": settings.tts_provider,
         },
         "active_sessions": fatigue.session_count,
@@ -207,6 +216,8 @@ async def get_config() -> ConfigResponse:
         "sarvam_tts": settings.sarvam_tts_model if settings.has_sarvam else "unavailable",
         "elevenlabs_tts": settings.elevenlabs_voice_id if settings.has_elevenlabs else "unavailable",
         "livekit_room": settings.livekit_room_name if settings.has_livekit else "unavailable",
+        "serpapi": "google_maps (live places)" if settings.has_serpapi else "unavailable",
+        "geoapify": "live geocoding" if settings.has_geoapify else "unavailable",
         "languages": str(len(SUPPORTED_LANGUAGES)),
         "risk_data": f"mumbai csv datasets ({risk_data.geocoded_count}/{len(risk_data.locations)} geocoded)",
     }
@@ -220,6 +231,8 @@ async def get_config() -> ConfigResponse:
         "SARVAM_API_KEY": settings.sarvam_api_key,
         "ELEVENLABS_API_KEY": settings.elevenlabs_api_key,
         "LIVEKIT_API_KEY": settings.livekit_api_key,
+        "SERPAPI_API_KEY": settings.serpapi_api_key,
+        "ELEVENLABS_VOICE_ID": settings.elevenlabs_voice_id if settings.has_elevenlabs else "",
     }.items() if v]
     return ConfigResponse(
         safety_weights=settings.safety_weights.as_dict(),
@@ -400,6 +413,16 @@ async def hospitals(
 
 
 # --------------------------------------------------------------------------
+# Assistant live place search (SerpApi + optional Geoapify context)
+# --------------------------------------------------------------------------
+
+@app.post("/api/assistant/search", response_model=AssistantSearchResponse)
+async def assistant_search(req: PlaceSearchRequest) -> AssistantSearchResponse:
+    """One live place search for a driver request. Not used by navigation."""
+    return await run_assistant_search(req)
+
+
+# --------------------------------------------------------------------------
 # Fatigue / Sleep Drive
 # --------------------------------------------------------------------------
 
@@ -563,7 +586,40 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
         reply, source = None, "scripted"
         reply = "I'm here when you need me."
 
-    if session and source == "groq":
+    # ------------------------------------------------ live place search
+    # Only when the driver actually asked to find a place. Navigation, safety
+    # and casual turns never call SerpApi. Safety intent (EMERGENCY /
+    # FATIGUE_DISCLOSURE) is preserved — the search enriches the reply, it
+    # never replaces the safety decision.
+    place_request = bool(driver_text) and intent != "EMERGENCY" and (
+        intent == "PLACE_SEARCH" or is_place_search(driver_text)
+    )
+    if place_request:
+        try:
+            ctx = req.road_context or {}
+            search = await run_assistant_search(
+                PlaceSearchRequest(
+                    query=driver_text,
+                    language=language,
+                    lat=req.lat if req.lat is not None else ctx.get("lat"),
+                    lon=req.lon if req.lon is not None else ctx.get("lon"),
+                    location_hint=req.location_hint or ctx.get("location_hint"),
+                    route_start=req.route_start or ctx.get("route_start"),
+                    route_end=req.route_end or ctx.get("route_end"),
+                    route_geometry=req.route_geometry or ctx.get("route_geometry") or [],
+                )
+            )
+            if search.recommendation:
+                if intent == "FATIGUE_DISCLOSURE":
+                    reply = f"{reply} {search.recommendation}"
+                else:
+                    reply = search.recommendation
+                    source = "groq" if source == "groq" else "scripted"
+                action = {"type": "place_search", "search": search.model_dump()}
+        except Exception as exc:  # noqa: BLE001 — search failure must not break chat
+            Log.warn("chat", f"place search failed ({type(exc).__name__})")
+
+    if session and driver_text:
         fatigue.handle_event(
             FatigueEvent(
                 session_id=session.session_id,

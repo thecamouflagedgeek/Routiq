@@ -6,7 +6,7 @@ FATIGUE_DISCLOSURE / EMERGENCY regardless of what a model proposes.
 
 Priority order (highest wins):
     EMERGENCY > FATIGUE_DISCLOSURE > ROUTE_REQUEST > SAFETY_QUERY
-    > MUSIC_REQUEST > LANGUAGE_SWITCH > GENERAL_CONVERSATION
+    > MUSIC_REQUEST > LANGUAGE_SWITCH > PLACE_SEARCH > GENERAL_CONVERSATION
 
 The Groq model proposes a semantic intent; this module overrides it when a
 deterministic safety pattern matches, and provides the fallback when the
@@ -92,6 +92,15 @@ LANGUAGE_PATTERNS = [
     r"\bhindi mein\b",
 ]
 
+# ── PLACE_SEARCH (live business / place discovery via SerpApi) ───────────
+PLACE_PATTERNS = [
+    r"\b(find|search|look(?:ing)? for|show|suggest|recommend|need|want|get me|take me to)\b.*\b(shop|store|restaurant|cafe|coffee|tea|fuel|petrol|diesel|charging|atm|pharmacy|medical|hospital|hotel|motel|parking|washroom|toilet|bakery|dhaba|food|snack|breakfast|lunch|dinner|bakery|drive.?through)\b",
+    r"\b(coffee shop|cafe|restaurant|petrol pump|fuel station|charging station|drive.?through|dhaba|pharmacy|atm)\b",
+    r"\b(open now|nearby|near me|on my route|along my route|ahead on my route)\b",
+    # Hindi / Hinglish
+    r"\b(coffee|chai|khana|petrol|dawai|dukaan|hotel)\b.*\b(kahan|paas|aage|dhoondo|dikhao)\b",
+]
+
 # Language mapping used when a language-switch intent is detected.
 LANGUAGE_ALIASES: dict[str, str] = {
     "english": "en-IN",
@@ -144,13 +153,29 @@ def classify_intent(text: str) -> str:
         return "MUSIC_REQUEST"
     if _any(LANGUAGE_PATTERNS, t) or target_language_for(t):
         return "LANGUAGE_SWITCH"
+    if _any(PLACE_PATTERNS, t):
+        return "PLACE_SEARCH"
     return "GENERAL_CONVERSATION"
+
+
+def is_place_search(text: str) -> bool:
+    """True when the utterance asks for a live place/business discovery.
+
+    Checked independently of the safety priority so a fatigued driver who
+    says "I'm tired, find me a coffee shop" keeps FATIGUE_DISCLOSURE as the
+    intent while still getting the place search.
+    """
+    if not text or not text.strip():
+        return False
+    return _any(PLACE_PATTERNS, text.strip())
 
 
 def merge_intent(model_intent: str | None, text: str) -> str:
     """Safety rules always win over the model."""
     deterministic = classify_intent(text)
     if deterministic in ("EMERGENCY", "FATIGUE_DISCLOSURE"):
+        return deterministic
+    if deterministic == "LANGUAGE_SWITCH":
         return deterministic
     if model_intent and model_intent in {
         "EMERGENCY",
@@ -159,6 +184,7 @@ def merge_intent(model_intent: str | None, text: str) -> str:
         "ROUTE_REQUEST",
         "MUSIC_REQUEST",
         "LANGUAGE_SWITCH",
+        "PLACE_SEARCH",
         "GENERAL_CONVERSATION",
     }:
         return model_intent

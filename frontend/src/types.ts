@@ -318,6 +318,13 @@ export interface RoadContext {
   reasons?: string[]
   distance_km?: number
   duration_min?: number
+  // Optional live location / route context for the assistant's place search.
+  lat?: number
+  lon?: number
+  location_hint?: string
+  route_start?: [number, number]
+  route_end?: [number, number]
+  route_geometry?: [number, number][]
 }
 
 export interface FatigueChatRequest {
@@ -334,7 +341,7 @@ export interface FatigueChatResponse {
   source: 'groq' | 'ai' | 'scripted'
   intent: string
   language: string
-  action?: { type: string } | null
+  action?: { type: string; search?: Record<string, unknown> } | null
 }
 
 export interface TTSResponse {

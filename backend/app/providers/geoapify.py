@@ -29,6 +29,39 @@ class GeoapifyProvider:
         self._base = settings.geoapify_url
         self._timeout = settings.geoapify_timeout
 
+    async def geocode(self, text: str) -> dict | None:
+        """Resolve free text to coordinates via Geoapify Geocoding API.
+
+        Used only when the assistant needs geographic context that SerpApi
+        results or the driver's route do not already provide.
+        """
+        if not self._key or not text.strip():
+            return None
+        url = f"{self._base}/v1/geocode/search"
+        params = {"text": text.strip(), "limit": 1, "apiKey": self._key}
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.get(url, params=params)
+                resp.raise_for_status()
+                data = resp.json()
+            features = data.get("features") or []
+            if not features:
+                return None
+            feature = features[0]
+            props = feature.get("properties") or {}
+            coords = (feature.get("geometry") or {}).get("coordinates") or []
+            if len(coords) < 2:
+                return None
+            return {
+                "name": props.get("name") or props.get("address_line1") or text.strip(),
+                "formatted": props.get("formatted") or text.strip(),
+                "lat": round(float(coords[1]), 6),
+                "lon": round(float(coords[0]), 6),
+            }
+        except Exception as exc:  # noqa: BLE001 — enrichment is optional
+            Log.warn("geoapify", f"geocode failed ({type(exc).__name__})")
+            return None
+
     async def find_hospitals(
         self, point: Point, radius_km: float, limit: int = 50
     ) -> list[dict]:

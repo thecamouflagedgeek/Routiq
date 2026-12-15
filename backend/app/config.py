@@ -145,6 +145,7 @@ class Settings:
     weather_api_key: str = os.environ.get("WEATHER_API_KEY", "")
     geoapify_api_key: str = os.environ.get("GEOAPIFY_API_KEY", "")
     mappls_api_key: str = os.environ.get("MAPPLS_API_KEY", "")
+    serpapi_api_key: str = os.environ.get("SERPAPI_API_KEY", "")
 
     osrm_url: str = os.environ.get("OSRM_URL", "https://router.project-osrm.org")
     osrm_timeout: float = _env_float("OSRM_TIMEOUT", 3.0)
@@ -176,6 +177,11 @@ class Settings:
     # Gemini (legacy fallback)
     gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
     gemini_timeout: float = _env_float("GEMINI_TIMEOUT", 5.0)
+
+    # --- SerpApi (live business/place discovery for the driving assistant) ---
+    # Backend-only: never expose SERPAPI_API_KEY to the frontend or logs.
+    serpapi_url: str = "https://serpapi.com/search.json"
+    serpapi_timeout: float = _env_float("SERPAPI_TIMEOUT", 10.0)
 
     # --- Groq (conversational reasoning + intent classification) ------------
     # Backend-only: never expose GROQ_API_KEY to the frontend or logs.
@@ -210,7 +216,7 @@ class Settings:
     livekit_timeout: float = _env_float("LIVEKIT_TIMEOUT", 15.0)
 
     stt_provider: str = os.environ.get("STT_PROVIDER", "sarvam")
-    tts_provider: str = os.environ.get("TTS_PROVIDER", "sarvam")
+    tts_provider: str = os.environ.get("TTS_PROVIDER", "elevenlabs")
     # Cache deterministic TTS phrases (text+language -> base64 audio) to cut
     # latency + API spend. Personalized responses are never cached.
     tts_cache_enabled: bool = True
@@ -239,6 +245,10 @@ class Settings:
     @property
     def has_ai(self) -> bool:
         return bool(self.ai_api_key)
+
+    @property
+    def has_serpapi(self) -> bool:
+        return bool(self.serpapi_api_key)
 
     @property
     def has_groq(self) -> bool:

@@ -356,7 +356,7 @@ export class ConversationManager {
       .fatigueTTS(text, language)
       .then((res) => {
         if (!this.deps.isActive()) return
-        if (res.audio_base64 && res.source === 'sarvam') {
+        if (res.audio_base64 && (res.source === 'sarvam' || res.source === 'elevenlabs')) {
           this.deps.emitEvent({ event_type: 'tts_started', transcript: text, language }).catch(() => {})
           // Mic stays alive through playback — MIC and TTS are separate
           // lifecycles. t.ask() re-arms listening for barge-in immediately.
