@@ -430,6 +430,53 @@ class FatigueChatRequest(BaseModel):
     driver_text: str = ""  # what the driver just said (may be empty)
     language: str = "en-IN"
     road_context: Optional[dict] = None  # overall_risk / score / reasons
+    # Optional live location / route context for SerpApi place searches.
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    location_hint: Optional[str] = None
+    route_start: Optional[list[float]] = None  # [lat, lon]
+    route_end: Optional[list[float]] = None  # [lat, lon]
+    route_geometry: list[list[float]] = Field(default_factory=list)  # [lat, lon] pairs
+
+
+class PlaceSearchRequest(BaseModel):
+    query: str
+    language: str = "en-IN"
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    location_hint: Optional[str] = None
+    route_start: Optional[list[float]] = None
+    route_end: Optional[list[float]] = None
+    route_geometry: list[list[float]] = Field(default_factory=list)
+    limit: int = 5
+
+
+class PlaceResult(BaseModel):
+    title: str
+    address: str = ""
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    rating: Optional[float] = None
+    review_count: Optional[int] = None
+    types: list[str] = Field(default_factory=list)
+    open_now: Optional[bool] = None  # None = not confirmed by the provider
+    drive_through: Optional[bool] = None  # None = could not be verified
+    distance_km: Optional[float] = None  # distance from driver/route
+    route_detour_km: Optional[float] = None  # approx. extra drive to stop
+    relevance_score: float = 0.0
+    notes: list[str] = Field(default_factory=list)
+
+
+class AssistantSearchResponse(BaseModel):
+    query: str
+    search_query: str = ""
+    params: dict = Field(default_factory=dict)
+    results: list[PlaceResult] = Field(default_factory=list)
+    recommendation: str = ""
+    source: str = "serpapi"
+    geoapify_used: bool = False
+    notes: list[str] = Field(default_factory=list)
+    error: Optional[str] = None
 
 
 class FatigueChatResponse(BaseModel):

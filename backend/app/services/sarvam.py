@@ -121,7 +121,7 @@ class SarvamService:
         if settings.tts_cache_enabled and CACHEABLE_MIN_LEN <= len(text) <= CACHEABLE_MAX_LEN:
             hit = _cache_get(key)
             if hit:
-                return {"audio_base64": hit, "format": "wav", "source": "sarvam", "cached": True}
+                return {"audio_base64": hit, "format": "wav", "source": "sarvam", "provider": "sarvam", "cached": True}
         try:
             resp = await request_with_retry(
                 "POST",

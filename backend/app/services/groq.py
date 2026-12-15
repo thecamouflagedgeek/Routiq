@@ -67,7 +67,7 @@ You may be given:
 # deterministic rules (intent.py) — safety-critical intents always win.
 INTENT_PROMPT = """Classify the driver's most recent utterance into EXACTLY ONE of:
 EMERGENCY | FATIGUE_DISCLOSURE | SAFETY_QUERY | ROUTE_REQUEST |
-MUSIC_REQUEST | LANGUAGE_SWITCH | GENERAL_CONVERSATION
+MUSIC_REQUEST | LANGUAGE_SWITCH | PLACE_SEARCH | GENERAL_CONVERSATION
 
 Rules:
 - EMERGENCY: crash, accident, need urgent help, medical emergency.
@@ -77,10 +77,27 @@ Rules:
 - ROUTE_REQUEST: asking for a safer/alternative route or rerouting.
 - MUSIC_REQUEST: asking to play music/songs/audio.
 - LANGUAGE_SWITCH: asking to change the conversation language.
+- PLACE_SEARCH: asking to find a business or place such as a coffee shop,
+  restaurant, petrol pump, charging station, pharmacy or ATM nearby or on
+  the route (e.g. "find me a coffee shop open now with a drive-through").
 - GENERAL_CONVERSATION: anything else, including casual chat or status
   answers like "I'm fine".
 
-Reply with ONLY a JSON object: {"intent": "..."}."""
+Reply with ONLY a JSON object: {"intent": "..."}.
+"""
+
+# Structured search-parameter extraction for live place lookups (SerpApi).
+PLACE_SEARCH_PROMPT = """Extract structured search parameters from a driver's place request.
+
+Reply with ONLY a JSON object with these keys:
+{
+  "place_type": "short business category, e.g. coffee shop, petrol pump",
+  "open_now": true/false (true only if the driver asks for open-now places),
+  "drive_through": true/false (true only if the driver asks for a drive-through),
+  "along_route": true/false (true if the driver says on/near the route),
+  "location_hint": "any place name mentioned, else empty string"
+}
+Do not invent a location that the driver did not mention."""
 
 
 class GroqConversationService:
@@ -175,6 +192,43 @@ class GroqConversationService:
             temperature=0.7,
         )
 
+    # --------------------------------------------------------- place search
+    async def extract_place_search(self, text: str, language: str) -> dict[str, Any] | None:
+        """Structured SerpApi search parameters for a driver's place request.
+        Returns None on failure so the caller falls back to local parsing."""
+        if not self.available or not text.strip():
+            return None
+        reply = await self._chat(
+            [
+                {"role": "system", "content": PLACE_SEARCH_PROMPT},
+                {"role": "user", "content": f"LANGUAGE: {language}\nDRIVER: {text}"},
+            ],
+            temperature=0.0,
+            max_tokens=120,
+        )
+        if not reply:
+            return None
+        try:
+            start = reply.find("{")
+            end = reply.rfind("}")
+            if start < 0 or end <= start:
+                return None
+            payload = json.loads(reply[start : end + 1])
+            if not isinstance(payload, dict):
+                return None
+            place_type = str(payload.get("place_type") or "").strip()
+            if not place_type:
+                return None
+            return {
+                "place_type": place_type[:80],
+                "open_now": bool(payload.get("open_now")),
+                "drive_through": bool(payload.get("drive_through")),
+                "along_route": bool(payload.get("along_route")),
+                "location_hint": str(payload.get("location_hint") or "").strip()[:120],
+            }
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+
     # ---------------------------------------------------------------- intent
     async def classify_intent(self, text: str, language: str) -> str | None:
         """Semantic intent via Groq (safety rules in intent.py override this).
@@ -207,6 +261,7 @@ class GroqConversationService:
                     "ROUTE_REQUEST",
                     "MUSIC_REQUEST",
                     "LANGUAGE_SWITCH",
+                    "PLACE_SEARCH",
                     "GENERAL_CONVERSATION",
                 }:
                     return intent

@@ -252,9 +252,13 @@ export function MapView({
 
   const vehIcon = useMemo(() => vehicleIcon(), []);
   const isDark = dark ?? document.documentElement.classList.contains("dark");
-  const tileUrl = isDark
+  const tileBaseUrl = isDark
     ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
     : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png";
+  const cartoApiKey = import.meta.env.VITE_CARTO_API_KEY;
+  const tileUrl = cartoApiKey
+    ? `${tileBaseUrl}?key=${encodeURIComponent(cartoApiKey)}`
+    : tileBaseUrl;
 
   return (
     <>

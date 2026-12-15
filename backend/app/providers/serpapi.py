@@ -1,0 +1,175 @@
+"""SerpApi provider — live business / place discovery for the driving assistant.
+
+One focused Google Maps search per driver request (no retries, no loops).
+The API key stays in backend configuration and is never returned or logged.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from app.config import settings
+from app.services.http import Log
+
+
+class SerpApiError(RuntimeError):
+    """SerpApi could not complete the live search."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _drive_through_state(raw: dict[str, Any]) -> bool | None:
+    """Drive-through availability when the provider actually states it.
+
+    Returns True/False only when a field or listed service option confirms it.
+    None means the detail could not be verified — callers must say so.
+    """
+    explicit = raw.get("drive_through")
+    if isinstance(explicit, bool):
+        return explicit
+    texts: list[str] = []
+    for field in ("service_options", "extensions", "description", "type", "types", "highlights"):
+        value = raw.get(field)
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, list):
+            texts.extend(str(v) for v in value)
+    joined = " ".join(texts).lower()
+    if "drive-through" in joined or "drive through" in joined or "drive-thru" in joined:
+        return True
+    return None
+
+
+def _open_state(raw: dict[str, Any]) -> bool | None:
+    for field in ("open_now", "open_state"):
+        value = raw.get(field)
+        if isinstance(value, bool):
+            return value
+    hours = raw.get("hours")
+    if isinstance(hours, str):
+        lowered = hours.lower()
+        if "open" in lowered and "closed" not in lowered:
+            return True
+        if "closed" in lowered:
+            return False
+    operating = raw.get("operating_hours")
+    if isinstance(operating, dict):
+        for value in operating.values():
+            if isinstance(value, str):
+                lowered = value.lower()
+                if "open" in lowered and "closed" not in lowered:
+                    return True
+                if "closed" in lowered:
+                    return False
+    return None
+
+
+def parse_local_results(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize SerpApi google_maps local_results into a flat list."""
+    raw_results = data.get("local_results") or []
+    if isinstance(raw_results, dict):
+        # Some SerpApi responses wrap results in a single object.
+        raw_results = [raw_results]
+    places: list[dict[str, Any]] = []
+    for raw in raw_results:
+        if not isinstance(raw, dict):
+            continue
+        title = (raw.get("title") or raw.get("name") or "").strip()
+        if not title:
+            continue
+        coords = raw.get("gps_coordinates") or {}
+        lat = _as_float(coords.get("latitude") if isinstance(coords, dict) else None)
+        lon = _as_float(coords.get("longitude") if isinstance(coords, dict) else None)
+        rating = _as_float(raw.get("rating"))
+        reviews = raw.get("reviews")
+        places.append(
+            {
+                "title": title,
+                "address": (raw.get("address") or "").strip(),
+                "lat": lat,
+                "lon": lon,
+                "rating": rating,
+                "review_count": int(reviews) if isinstance(reviews, (int, float)) else None,
+                "types": list(raw.get("types") or ([raw.get("type")] if raw.get("type") else [])),
+                "open_now": _open_state(raw),
+                "drive_through": _drive_through_state(raw),
+                "phone": raw.get("phone") or "",
+                "website": raw.get("website") or "",
+                "place_id": raw.get("place_id") or "",
+            }
+        )
+    return places
+
+
+class SerpApiProvider:
+    name = "serpapi"
+
+    @property
+    def available(self) -> bool:
+        return settings.has_serpapi
+
+    async def search(
+        self,
+        query: str,
+        *,
+        lat: float | None = None,
+        lon: float | None = None,
+        language: str = "en-IN",
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Run exactly ONE Google Maps search request. Raises SerpApiError."""
+        if not self.available:
+            raise SerpApiError("SerpApi is not configured")
+        if not query.strip():
+            raise SerpApiError("Empty search query")
+
+        params: dict[str, Any] = {
+            "engine": "google_maps",
+            "q": query.strip(),
+            "type": "search",
+            "hl": (language or "en-IN").split("-")[0] or "en",
+            "api_key": settings.serpapi_api_key,
+        }
+        if lat is not None and lon is not None:
+            params["ll"] = f"@{lat:.6f},{lon:.6f},14z"
+
+        try:
+            transport = httpx.AsyncHTTPTransport(retries=0)
+            async with httpx.AsyncClient(timeout=settings.serpapi_timeout, transport=transport) as client:
+                resp = await client.get(settings.serpapi_url, params=params)
+        except Exception as exc:  # noqa: BLE001 — fail soft with a safe error
+            Log.warn("serpapi", f"search failed ({type(exc).__name__})")
+            raise SerpApiError("SerpApi request failed") from exc
+
+        if resp.status_code >= 400:
+            Log.warn("serpapi", f"search failed (HTTP {resp.status_code})")
+            raise SerpApiError(f"SerpApi returned HTTP {resp.status_code}", status=resp.status_code)
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise SerpApiError("SerpApi returned invalid JSON", status=resp.status_code) from exc
+
+        # SerpApi can return HTTP 200 with a provider-level error payload.
+        if isinstance(data, dict) and data.get("error"):
+            Log.warn("serpapi", "search returned a provider-level error")
+            raise SerpApiError(str(data.get("error")), status=resp.status_code)
+
+        places = parse_local_results(data if isinstance(data, dict) else {})
+        Log.info("serpapi", f"live search returned {len(places)} places")
+        return places[: max(1, min(limit, 20))]
+
+
+serpapi_provider = SerpApiProvider()
