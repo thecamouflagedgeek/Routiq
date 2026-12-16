@@ -91,13 +91,16 @@ PLACE_SEARCH_PROMPT = """Extract structured search parameters from a driver's pl
 
 Reply with ONLY a JSON object with these keys:
 {
-  "place_type": "short business category, e.g. coffee shop, petrol pump",
+  "place_type": "short business category, e.g. coffee shop, restaurant, rest stop, petrol pump",
   "open_now": true/false (true only if the driver asks for open-now places),
   "drive_through": true/false (true only if the driver asks for a drive-through),
-  "along_route": true/false (true if the driver says on/near the route),
-  "location_hint": "any place name mentioned, else empty string"
+  "along_route": true/false (true only if the driver says on/along the route or on the way),
+  "near_destination": true/false (true only if the driver says near/at the destination),
+  "nearby": true/false (true if the driver asks for places nearby / near me),
+  "location_hint": "any named area/landmark mentioned, else empty string"
 }
-Do not invent a location that the driver did not mention."""
+Do not invent a location that the driver did not mention. "nearby" is not
+"along_route"."""
 
 
 class GroqConversationService:
@@ -224,6 +227,8 @@ class GroqConversationService:
                 "open_now": bool(payload.get("open_now")),
                 "drive_through": bool(payload.get("drive_through")),
                 "along_route": bool(payload.get("along_route")),
+                "near_destination": bool(payload.get("near_destination")),
+                "nearby": bool(payload.get("nearby")),
                 "location_hint": str(payload.get("location_hint") or "").strip()[:120],
             }
         except (json.JSONDecodeError, TypeError, ValueError):

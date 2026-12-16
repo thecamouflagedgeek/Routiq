@@ -43,9 +43,15 @@ from app.models import (
     Hazard,
     HazardIn,
     Hospital,
+    JourneyState,
+    JourneyUpdateResponse,
+    JourneyResumeRequest,
+    ArrivalRequest,
+    PlaceResult,
     PlaceSearchRequest,
     RouteAlternative,
     RouteResponse,
+    RouteSnapshot,
     SafetyScoreRequest,
     TranscribeResponse,
     TTSRequest,
@@ -72,11 +78,20 @@ from app.services.fatigue import FatigueEngine
 from app.services.elevenlabs import elevenlabs_service
 from app.services.http import Log
 from app.services.groq import groq_service
+from app.services.journey import JourneyService
+from app.services.place_selection import (
+    extract_named_destination,
+    is_affirmative,
+    is_negative,
+    short_place_name,
+)
 from app.services.assistant_search import place_query_text, run_assistant_search
 from app.services.intent import (
     classify_intent,
     fatigue_severity,
     is_place_search,
+    is_cancel_stop,
+    is_resume_journey,
     merge_intent,
     target_language_for,
 )
@@ -120,6 +135,8 @@ def _limiter_for(path: str) -> RateLimiter | None:
         return _emergency_limiter
     if path == "/api/fatigue/chat":
         return _ai_limiter
+    if path == "/api/journey/arrival":
+        return _event_limiter
     if path == "/api/fatigue/audio/transcribe":
         return _stt_limiter
     if path == "/api/fatigue/tts":
@@ -168,6 +185,43 @@ hazards_svc = HazardService()
 hospitals_svc = HospitalProvider()
 safety = SafetyEngine(risk_data=risk_data)
 fatigue = FatigueEngine()
+
+
+async def build_route_response(start: tuple[float, float], end: tuple[float, float]) -> Optional[RouteResponse]:
+    """Single route pipeline shared by /api/route and journey recalculation.
+
+    Returns None when no valid route can be produced; callers must surface that
+    instead of fabricating a fallback route.
+    """
+    try:
+        geometry, duration_min, source, provider, route_traffic = await get_route(start, end)
+        if len(geometry) < 2:
+            return None
+        segments_geo = segment_route(geometry)
+        weather = await get_weather(geometry[len(geometry) // 2])
+        segments = await safety.score_route_async(
+            geometry, segments_geo, weather=weather, route_traffic=route_traffic
+        )
+        score, risk, color = overall_score(segments)
+        hazards = hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40)
+        return RouteResponse(
+            source=source,
+            provider=provider,
+            start=start,
+            end=end,
+            distance_km=round(polyline_length_km(geometry), 2),
+            duration_min=round(duration_min, 1),
+            geometry=geometry,
+            segments=segments,
+            overall_score=score,
+            overall_risk=risk,
+            overall_color=color,
+            hazards=hazards,
+            weather=weather,
+        )
+    except Exception as exc:  # noqa: BLE001 — a failed route must not crash chat
+        Log.warn("routing", f"route calculation failed: {type(exc).__name__}: {exc}")
+        return None
 
 # Startup banner — provider availability only, never keys.
 Log.info(
@@ -277,28 +331,10 @@ async def route(
     end_lon: float = Query(ge=-180, le=180),
 ) -> RouteResponse:
     start, end = (start_lat, start_lon), (end_lat, end_lon)
-    geometry, duration_min, source, provider, route_traffic = await get_route(start, end)
-    segments_geo = segment_route(geometry)
-    weather = await get_weather(geometry[len(geometry) // 2])
-    segments = await safety.score_route_async(
-        geometry, segments_geo, weather=weather, route_traffic=route_traffic)
-    score, risk, color = overall_score(segments)
-    hazards = hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40)
-    return RouteResponse(
-        source=source,
-        provider=provider,
-        start=start,
-        end=end,
-        distance_km=round(polyline_length_km(geometry), 2),
-        duration_min=round(duration_min, 1),
-        geometry=geometry,
-        segments=segments,
-        overall_score=score,
-        overall_risk=risk,
-        overall_color=color,
-        hazards=hazards,
-        weather=weather,
-    )
+    response = await build_route_response(start, end)
+    if response is None:
+        raise HTTPException(status_code=502, detail="Could not calculate a route")
+    return response
 
 
 @app.get("/api/route/alternatives", response_model=list[RouteAlternative])
@@ -369,6 +405,171 @@ async def safety_score(req: SafetyScoreRequest) -> RouteResponse:
 from app.providers.geocoding import GeocodingProvider, GeocodeResult
 
 geocode_svc = GeocodingProvider()
+
+
+async def geocode_coordinates(query: str) -> Optional[tuple[float, float]]:
+    """Geocode a named permanent destination. Returns None when the provider
+    cannot resolve it; the journey layer then leaves the original untouched."""
+    try:
+        results = await geocode_svc.geocode(query)
+    except Exception as exc:  # noqa: BLE001 — geocoding is optional here
+        Log.warn("journey", f"geocode failed: {type(exc).__name__}: {exc}")
+        return None
+    if not results:
+        return None
+    first = results[0]
+    return (float(first.latitude), float(first.longitude))
+
+
+# Single journey-state store for the process. The frontend also sends the last
+# known snapshot so a restarted/reloaded backend can restore original + temp.
+journeys = JourneyService(
+    route_calculator=build_route_response,
+    geocoder=geocode_coordinates,
+    arrival_threshold_m=150.0,
+)
+
+_GPS_FAILURE_STATUSES = {
+    "denied",
+    "permission_denied",
+    "blocked",
+    "unavailable",
+    "timeout",
+    "unsupported",
+    "error",
+}
+
+
+def _coord_pair(value) -> Optional[tuple[float, float]]:
+    try:
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            lat = value.get("lat", value.get("latitude"))
+            lon = value.get("lon", value.get("longitude"))
+        else:
+            seq = list(value)
+            if len(seq) < 2:
+                return None
+            lat, lon = seq[0], seq[1]
+        lat_f, lon_f = float(lat), float(lon)
+        if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
+            return None
+        return lat_f, lon_f
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _current_position(req: FatigueChatRequest) -> Optional[tuple[float, float]]:
+    """Latest known GPS fix, or None when permission/fix is unavailable."""
+    ctx = req.road_context or {}
+    gps = (req.gps_status or ctx.get("gps_status") or "").strip().lower()
+    if gps in _GPS_FAILURE_STATUSES:
+        return None
+    lat = req.lat if req.lat is not None else ctx.get("lat")
+    lon = req.lon if req.lon is not None else ctx.get("lon")
+    return _coord_pair((lat, lon))
+
+
+def _has_original_state(state: JourneyState) -> bool:
+    return bool(
+        state.original_destination
+        or state.original_destination_coordinates
+        or state.original_route
+    )
+
+
+def _capture_original_from_context(
+    req: FatigueChatRequest,
+) -> Optional[tuple[Optional[str], Optional[RouteSnapshot], Optional[tuple[float, float]]]]:
+    """Bootstrap the original journey from the dashboard/Sleep Drive context.
+
+    Only used when the backend has no stored journey yet. Never used for a
+    temporary destination: the journey snapshot takes precedence.
+    """
+    ctx = req.road_context or {}
+    destination = (
+        req.destination
+        or ctx.get("destination")
+        or ctx.get("destination_name")
+        or ctx.get("route_end_label")
+    )
+    start = _coord_pair(req.route_start or ctx.get("route_start"))
+    end = _coord_pair(req.route_end or ctx.get("route_end"))
+    if end is None:
+        return None
+    geometry = req.route_geometry or ctx.get("route_geometry") or []
+    route: Optional[RouteSnapshot] = None
+    try:
+        if len(geometry) >= 2 and ctx.get("distance_km") is not None and ctx.get("duration_min") is not None:
+            points = [[float(p[0]), float(p[1])] for p in geometry if len(p) >= 2]
+            if len(points) >= 2:
+                route = RouteSnapshot(
+                    start=list(start) if start else points[0],
+                    end=list(end),
+                    geometry=points,
+                    distance_km=float(ctx["distance_km"]),
+                    duration_min=float(ctx["duration_min"]),
+                    overall_score=float(ctx.get("overall_score") or 0),
+                    overall_risk=str(ctx.get("overall_risk") or "UNKNOWN"),
+                    overall_color=str(ctx.get("overall_color") or "#888888"),
+                    source=str(ctx.get("source") or "unknown"),
+                    provider=str(ctx.get("provider") or "unknown"),
+                )
+    except (TypeError, ValueError, IndexError):
+        route = None
+    label = str(destination).strip() if destination else None
+    if label is None and route is None:
+        return None
+    if not label:
+        label = "your original destination"
+    return label, route, end
+
+
+def _journey_for_request(req: FatigueChatRequest) -> Optional[JourneyState]:
+    if not req.session_id:
+        return None
+    state = journeys.get(req.session_id)
+    if state is not None:
+        # If the process restarted and the client supplied a snapshot that
+        # carries the original journey but the server state has none, restore it.
+        if req.journey is not None and not _has_original_state(state) and not state.temporary_destination:
+            if _has_original_state(req.journey):
+                return journeys.restore(req.session_id, req.journey)
+        return state
+    if req.journey is not None and _has_original_state(req.journey):
+        return journeys.restore(req.session_id, req.journey)
+    captured = _capture_original_from_context(req)
+    if captured is not None:
+        state = journeys.create(req.session_id)
+        journeys.capture_original(state, *captured)
+        return journeys.get(req.session_id)
+    return journeys.create(req.session_id)
+
+
+def _journey_chat_response(
+    result: JourneyUpdateResponse,
+    req: FatigueChatRequest,
+    intent: str,
+    language: str,
+) -> FatigueChatResponse:
+    action = None
+    if result.action and result.action != "none":
+        action = {
+            "type": "journey",
+            "action": result.action,
+            "error_code": result.error_code,
+        }
+    return FatigueChatResponse(
+        reply=result.reply,
+        source="scripted",
+        intent=intent,
+        language=language,
+        action=action,
+        journey=result.state,
+        journey_action=result.action,
+        journey_route=result.route_response,
+    )
 
 @app.get("/api/geocode", response_model=list[GeocodeResult])
 async def geocode_location(q: str = Query(..., min_length=1)) -> list[GeocodeResult]:
@@ -588,6 +789,63 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
         }
 
     # ------------------------------------------------------------- reply
+    # ------------------------------------------- temporary stops / resumption
+    # Handled before the LLM/place-search path so a selection never triggers a
+    # new search and a resume never mutates the temporary block.
+    journey_state: Optional[JourneyState] = None
+    journey_action: Optional[str] = None
+    journey_route: Optional[RouteResponse] = None
+    arrival_notice = ""
+    current = _current_position(req)
+
+    if req.session_id:
+        journey_state = _journey_for_request(req)
+        if journey_state is not None and not _has_original_state(journey_state):
+            captured = _capture_original_from_context(req)
+            if captured is not None:
+                journey_state = journeys.capture_original(journey_state, *captured)
+        if journey_state is not None and current is not None:
+            newly_arrived, notice = journeys.check_arrival(journey_state, current)
+            if newly_arrived:
+                journeys.save(journey_state)
+                arrival_notice = notice
+                journey_action = "arrival"
+
+        if driver_text and journey_state is not None:
+            pending = journey_state.pending_permanent_change
+            if pending and is_affirmative(driver_text):
+                result = await journeys.confirm_permanent_change(journey_state, current)
+                journeys.save(result.state)
+                return _journey_chat_response(result, req, intent, language)
+            if pending and is_negative(driver_text):
+                result = journeys.cancel_pending_change(journey_state)
+                journeys.save(result.state)
+                return _journey_chat_response(result, req, intent, language)
+            if intent == "CANCEL_STOP" or is_cancel_stop(driver_text):
+                result = await journeys.cancel_temp(journey_state, current)
+                journeys.save(result.state)
+                return _journey_chat_response(result, req, intent, language)
+            is_resume = intent == "RESUME_JOURNEY" or is_resume_journey(driver_text)
+            is_change = intent == "DESTINATION_CHANGE"
+            is_selection = intent == "PLACE_SELECTION" or bool(
+                extract_named_destination(driver_text)
+            )
+            if is_resume:
+                result = await journeys.resume(journey_state, current)
+                journeys.save(result.state)
+                return _journey_chat_response(result, req, intent, language)
+            if is_change:
+                if is_affirmative(driver_text) and journey_state.pending_permanent_change:
+                    result = await journeys.confirm_permanent_change(journey_state, current)
+                else:
+                    result = journeys.prepare_permanent_change(journey_state, driver_text)
+                journeys.save(result.state)
+                return _journey_chat_response(result, req, intent, language)
+            if is_selection:
+                result = await journeys.select(journey_state, driver_text, current)
+                journeys.save(result.state)
+                return _journey_chat_response(result, req, intent, language)
+
     history = req.messages[-12:] or []
     action: dict | None = None
 
@@ -609,6 +867,11 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             source = "scripted"
         elif intent == "DESTINATION_QUERY":
             reply = _destination_reply(req)
+            source = "scripted"
+        elif intent == "PLACE_SEARCH":
+            # Live place results ARE the reply — no LLM round-trip needed,
+            # and a search failure still gets a place-specific message.
+            reply = ""
             source = "scripted"
         else:
             reply = await groq_service.generate_response(
@@ -636,9 +899,11 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
     fatigue_rest_lookup = (
         intent == "FATIGUE_DISCLOSURE" and severity != "severe"
     )
+    severe_fatigue = intent == "FATIGUE_DISCLOSURE" and severity == "severe"
     place_request = (
         bool(driver_text)
         and intent not in ("EMERGENCY", "DESTINATION_QUERY")
+        and not severe_fatigue
         and (explicit_place or fatigue_rest_lookup)
     )
     if place_request:
@@ -659,11 +924,23 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                     route_start=req.route_start or ctx.get("route_start"),
                     route_end=req.route_end or ctx.get("route_end"),
                     route_geometry=req.route_geometry or ctx.get("route_geometry") or [],
+                    destination=req.destination
+                    or ctx.get("destination")
+                    or ctx.get("destination_name")
+                    or ctx.get("route_end_label"),
+                    gps_status=req.gps_status or ctx.get("gps_status"),
                 )
             )
+            if journey_state is not None and search.results:
+                # Keep the latest real results as selection context. A failed
+                # search leaves the previous context untouched.
+                journey_state = journeys.apply_search(
+                    journey_state, search.results, search.query
+                )
+                journeys.save(journey_state)
             if search.recommendation:
                 if intent == "FATIGUE_DISCLOSURE":
-                    reply = f"{reply} {search.recommendation}"
+                    reply = f"{reply} {search.recommendation}".strip()
                     action = {
                         "type": "place_search",
                         "search": search.model_dump(),
@@ -673,10 +950,22 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                     reply = search.recommendation
                     source = "groq" if source == "groq" else "scripted"
                     action = {"type": "place_search", "search": search.model_dump()}
+            elif not reply:
+                reply = scripted
         except Exception as exc:  # noqa: BLE001 — search failure must not break chat
             Log.warn("chat", f"place search failed ({type(exc).__name__})")
             if intent == "FATIGUE_DISCLOSURE" and not explicit_place:
                 reply = f"{reply} I couldn't check live rest stops right now, so please look for a safe place to stop."
+            elif explicit_place:
+                reply = (
+                    "I couldn't complete the live place search right now. "
+                    "Please try again in a moment."
+                )
+                source = "scripted"
+                action = {
+                    "type": "place_search",
+                    "search": {"error_code": "place_search_failed"},
+                }
 
     if session and driver_text:
         fatigue.handle_event(
@@ -688,9 +977,60 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             )
         )
 
+    if journey_state is not None and arrival_notice and journey_action == "arrival":
+        reply = f"{arrival_notice} {reply}".strip()
+
     return FatigueChatResponse(
-        reply=reply, source=source, intent=intent, language=language, action=action
+        reply=reply, source=source, intent=intent, language=language, action=action,
+        journey=journey_state, journey_action=journey_action, journey_route=journey_route,
     )
+
+
+@app.post("/api/journey/arrival", response_model=JourneyUpdateResponse)
+async def journey_arrival(req: ArrivalRequest) -> JourneyUpdateResponse:
+    """Poll/notify arrival at the temporary stop using live coordinates."""
+    state = journeys.get(req.session_id)
+    if state is None:
+        state = journeys.create(req.session_id)
+    current = (req.lat, req.lon)
+    newly_arrived, reply = journeys.check_arrival(state, current)
+    if newly_arrived:
+        state = journeys.save(state)
+    elif state.temporary_destination is not None and state.stop_status == "arrived":
+        reply = (
+            f"You're already at {short_place_name(state.temporary_destination.title)}. "
+            f"Ready to continue to your original destination?"
+        )
+    else:
+        reply = ""
+    return JourneyUpdateResponse(
+        reply=reply,
+        state=state,
+        action="arrival" if newly_arrived else "none",
+        route=state.active_route,
+        arrived=newly_arrived,
+        original_destination_preserved=_has_original_state(state),
+    )
+
+
+@app.post("/api/journey/resume", response_model=JourneyUpdateResponse)
+async def journey_resume(req: JourneyResumeRequest) -> JourneyUpdateResponse:
+    """Explicit resume used by the Dashboard banner (the voice path lives in
+    /api/fatigue/chat). Always recalculates from the supplied GPS position."""
+    state = journeys.get(req.session_id)
+    if state is None:
+        state = journeys.create(req.session_id)
+    result = await journeys.resume(state, (req.lat, req.lon))
+    journeys.save(result.state)
+    return result
+
+
+@app.get("/api/journey/{session_id}", response_model=JourneyState)
+async def get_journey(session_id: str) -> JourneyState:
+    state = journeys.get(session_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="Journey not found")
+    return state
 
 
 def _fatigue_reply(severity: str) -> str:

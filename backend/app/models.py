@@ -414,6 +414,95 @@ FatigueState = DriverState
 # --------------------------------------------------------------------------
 
 
+# --------------------------------------------------------------------------
+# Temporary stops & journey resumption
+# --------------------------------------------------------------------------
+
+# Compact, serializable snapshot of a calculated route. Full scored route
+# responses are returned separately for the map; the journey state keeps this
+# so the original route is retained for reference and the active route can be
+# swapped without ever mutating the original destination.
+class RouteSnapshot(BaseModel):
+    start: list[float]
+    end: list[float]
+    geometry: list[list[float]]  # [lat, lon] pairs
+    distance_km: float
+    duration_min: float
+    overall_score: float
+    overall_risk: str
+    overall_color: str
+    source: str = "unknown"
+    provider: str = "unknown"
+    computed_at: str = Field(default_factory=utcnow)
+
+    @classmethod
+    def from_response(cls, route: "RouteResponse") -> "RouteSnapshot":
+        return cls(
+            start=list(route.start),
+            end=list(route.end),
+            geometry=[list(p) for p in route.geometry],
+            distance_km=route.distance_km,
+            duration_min=route.duration_min,
+            overall_score=route.overall_score,
+            overall_risk=route.overall_risk,
+            overall_color=route.overall_color,
+            source=route.source,
+            provider=route.provider,
+            computed_at=route.computed_at,
+        )
+
+
+class JourneyState(BaseModel):
+    """Explicit journey model.
+
+    The original destination/route are NEVER overwritten by a temporary stop.
+    `temporary_*` is the only block a cafe/restaurant selection mutates
+    (replacement of a previous temporary stop is allowed). Resuming always
+    recalculates the original route from the driver's latest GPS position and
+    never restores stale geometry blindly.
+    """
+
+    session_id: str
+    original_destination: Optional[str] = None
+    original_destination_coordinates: Optional[list[float]] = None
+    original_route: Optional[RouteSnapshot] = None
+    temporary_destination: Optional[PlaceResult] = None
+    temporary_route: Optional[RouteSnapshot] = None
+    active_route: Optional[RouteSnapshot] = None
+    journey_status: Literal["original", "visiting_stop", "resuming"] = "original"
+    stop_status: Literal["not_active", "en_route", "arrived", "ended"] = "not_active"
+    search_context: list[PlaceResult] = Field(default_factory=list)
+    search_context_query: str = ""
+    search_context_at: str = ""
+    pending_permanent_change: Optional[str] = None
+    updated_at: str = Field(default_factory=utcnow)
+
+
+class JourneyUpdateResponse(BaseModel):
+    reply: str
+    state: JourneyState
+    action: str = "none"  # select_place | resume_journey | cancel_temp |
+    # change_destination | arrival | none
+    route: Optional[RouteSnapshot] = None  # active route to render (if any)
+    route_response: Optional[RouteResponse] = None  # full scored route (map)
+    arrived: bool = False
+    error_code: Optional[str] = None
+    original_destination_preserved: bool = True
+
+
+class ArrivalRequest(BaseModel):
+    session_id: str
+    lat: float
+    lon: float
+    gps_status: Optional[str] = None
+
+
+class JourneyResumeRequest(BaseModel):
+    session_id: str
+    lat: float
+    lon: float
+
+
 class FatigueChatRequest(BaseModel):
     """Bidirectional conversational turn.
 
@@ -430,6 +519,10 @@ class FatigueChatRequest(BaseModel):
     driver_text: str = ""  # what the driver just said (may be empty)
     language: str = "en-IN"
     road_context: Optional[dict] = None  # overall_risk / score / reasons
+    # Optional latest journey snapshot (original + temporary) so a
+    # reconnected/reloaded client can restore the journey without the
+    # backend losing it.
+    journey: Optional[JourneyState] = None
     # Optional live location / route context for SerpApi place searches.
     lat: Optional[float] = None
     lon: Optional[float] = None
@@ -437,6 +530,8 @@ class FatigueChatRequest(BaseModel):
     route_start: Optional[list[float]] = None  # [lat, lon]
     route_end: Optional[list[float]] = None  # [lat, lon]
     route_geometry: list[list[float]] = Field(default_factory=list)  # [lat, lon] pairs
+    destination: Optional[str] = None
+    gps_status: Optional[str] = None  # available | denied | unavailable | timeout | unsupported
 
 
 class PlaceSearchRequest(BaseModel):
@@ -448,6 +543,8 @@ class PlaceSearchRequest(BaseModel):
     route_start: Optional[list[float]] = None
     route_end: Optional[list[float]] = None
     route_geometry: list[list[float]] = Field(default_factory=list)
+    destination: Optional[str] = None
+    gps_status: Optional[str] = None
     limit: int = 5
 
 
@@ -477,6 +574,7 @@ class AssistantSearchResponse(BaseModel):
     geoapify_used: bool = False
     notes: list[str] = Field(default_factory=list)
     error: Optional[str] = None
+    error_code: Optional[str] = None
 
 
 class FatigueChatResponse(BaseModel):
@@ -487,6 +585,12 @@ class FatigueChatResponse(BaseModel):
     # Optional deterministic action proposal. The LLM proposes; the app
     # decides. Never executed directly by the backend.
     action: Optional[dict] = None  # {"type": "music_request" | ...}
+    # Temporary-stop / journey-resumption state and the handled action.
+    # The backend is the source of truth; the UI uses this to update the map
+    # and to poll for arrival at a temporary stop.
+    journey: Optional[JourneyState] = None
+    journey_action: Optional[str] = None
+    journey_route: Optional[RouteResponse] = None
 
 
 class TTSRequest(BaseModel):
