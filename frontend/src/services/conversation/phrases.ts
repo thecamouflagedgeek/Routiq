@@ -6,9 +6,32 @@
  * phrases. A good passenger never says "your response latency is within
  * normal parameters" — they say "Good to hear."
  */
-import type { DriverRiskState } from '../../types'
+import type { DriverRiskState, RoadContext } from '../../types'
 
-export const INTRO = 'Sleep Drive is active. I will check in with you from time to time as we drive.'
+export const INTRO =
+  "Hi, I'm Routiq, your driving companion. I'll check in with you from time to time during the drive. If you start feeling tired, just tell me."
+
+/** Clear, deterministic warning for explicit severe fatigue ("sleepy",
+ *  "can't concentrate", "falling asleep"). Never softened by an LLM. */
+export const PULL_OVER_WARNING =
+  'You sound very sleepy or unable to concentrate. Please pull over at the nearest safe place as soon as you can and stop driving. Do not keep driving — take a break and rest.'
+
+/** Advice for a milder "starting to feel tired" disclosure; a live rest-stop
+ *  search recommendation is appended by the backend. */
+export const TIRED_BREAK_ADVICE =
+  'Thanks for telling me. Please plan a break soon and pull over somewhere safe to rest.'
+
+/** First missed response: one audible retry, never treated as alertness. */
+export const NO_RESPONSE_RETRY =
+  "I didn't hear you. Are you still with me? Please answer if you can."
+
+/** Second missed response: escalate to an audible pull-over warning. */
+export const NO_RESPONSE_WARNING =
+  "I haven't heard from you. Please pull over at the next safe place as soon as you can and stop driving to take a break."
+
+export function fatigueReply(severity: 'tired' | 'severe' | null | undefined): string {
+  return severity === 'severe' ? PULL_OVER_WARNING : TIRED_BREAK_ADVICE
+}
 
 // ---------------------------------------------------------------------------
 // Language selection onboarding — the opening step of every Sleep Drive
@@ -40,6 +63,13 @@ const LANG_OPTIONS =
 /** The full spoken/displayed language-selection question. */
 export function languagePrompt(current: string): string {
   return `${LANG_ASK[current] ?? LANG_ASK['en-IN']} ${LANG_OPTIONS}`
+}
+
+/** Opening turn: Routiq introduces itself proactively, then asks which
+ *  language to use for the rest of the drive. */
+export function openingPrompt(current: string): string {
+  const intro = current === 'auto' ? INTRO : introFor(current)
+  return `${intro} ${languagePrompt(current)}`
 }
 
 /** Confirmation spoken in the NEWLY chosen language. */
@@ -219,7 +249,7 @@ export function scriptedForIntent(intent: string, fallbackPrompt: string): strin
     case 'EMERGENCY':
       return "Okay, I'm getting you help. Stay with me."
     case 'FATIGUE_DISCLOSURE':
-      return "Your responses have slowed. If you're feeling tired, I'd strongly recommend finding a safe place to stop for a break."
+      return TIRED_BREAK_ADVICE
     case 'ROUTE_REQUEST':
       return 'Sure — I’m checking safer alternatives now.'
     case 'SAFETY_QUERY':
@@ -228,6 +258,10 @@ export function scriptedForIntent(intent: string, fallbackPrompt: string): strin
       return 'Happy to play something. Want me to put on some music?'
     case 'LANGUAGE_SWITCH':
       return "Sure — I'll switch."
+    case 'PLACE_SEARCH':
+      return "I couldn't check live places right now. Please try again in a moment."
+    case 'DESTINATION_QUERY':
+      return "I don't have an active route with a destination yet, so I can't tell how far you are from your destination."
     case 'RESPONSE':
       return 'Good to hear. I’ll keep an eye on things.'
     default:
@@ -235,28 +269,112 @@ export function scriptedForIntent(intent: string, fallbackPrompt: string): strin
   }
 }
 
+/** Offline fallback for journey-progress questions when the backend is
+ *  unreachable. Uses only attached route context — never invents a distance. */
+export function destinationReplyFromContext(ctx: RoadContext | null | undefined): string | null {
+  if (!ctx) return null
+  let remainingKm: number | null = null
+  let remainingMin: number | null =
+    typeof ctx.remaining_min === 'number' && Number.isFinite(ctx.remaining_min)
+      ? Math.max(0, ctx.remaining_min)
+      : null
+  if (typeof ctx.remaining_km === 'number' && Number.isFinite(ctx.remaining_km)) {
+    remainingKm = Math.max(0, ctx.remaining_km)
+  } else if (
+    typeof ctx.distance_km === 'number' &&
+    typeof ctx.progress === 'number' &&
+    Number.isFinite(ctx.distance_km) &&
+    Number.isFinite(ctx.progress)
+  ) {
+    const progress = Math.max(0, Math.min(1, ctx.progress))
+    remainingKm = Math.max(0, ctx.distance_km * (1 - progress))
+    if (
+      remainingMin == null &&
+      typeof ctx.duration_min === 'number' &&
+      Number.isFinite(ctx.duration_min)
+    ) {
+      remainingMin = Math.max(0, ctx.duration_min * (1 - progress))
+    }
+  }
+  if (remainingKm == null) return null
+  const destination = ctx.destination ? ` from ${ctx.destination}` : ' from your destination'
+  if (remainingKm <= 0.05) {
+    return `You're at your destination${ctx.destination ? ` — ${ctx.destination}` : ''}.`
+  }
+  const dist =
+    remainingKm < 1
+      ? `about ${Math.round((remainingKm * 1000) / 50) * 50} metres`
+      : `about ${remainingKm.toFixed(1)} km`
+  let reply = `You're ${dist}${destination}`
+  if (remainingMin != null && remainingMin > 0) {
+    const mins = Math.max(1, Math.round(remainingMin))
+    reply += `, roughly ${mins} minute${mins === 1 ? '' : 's'} away by road`
+  }
+  return `${reply}.`
+}
+
+const FATIGUE_RE =
+  /\b(tired|sleepy|drowsy|exhausted|fatigued|dozy|yawning)\b|\b(falling|about to fall|gonna fall|going to fall)\b.*\b(asleep|sleep)\b|\bcan'?t (keep|hold) (my )?eyes open\b|\b(can'?t|cannot|can not|unable to)\s+(concentrate|focus|stay awake)\b|\b(losing|lost)\s+(my\s+)?(focus|concentration)\b|\beyes?\s+(are\s+|feel\s+)?(closing|heavy|dropping)\b|\b(need|want|have)\b.*\b(a\s+)?(rest|break|nap)\b|\btake a break\b|\b(so )?tired\b|\bneend\b|\bnind\b|\bthak\w*\b|\baankh\w* (lag|band|bhaari|bhari)\b|\b(ni?nd)\b|\b(surukku|sirukku)\b|\btired ah\b/
+const SEVERE_FATIGUE_RE =
+  /\b(sleepy|drowsy|dozy|drowsiness|dozing)\b|\b(falling|about to fall|gonna fall|going to fall)\b.*\b(asleep|sleep)\b|\bcan'?t (keep|hold) (my )?eyes open\b|\b(can'?t|cannot|can not|unable to)\s+(concentrate|focus|stay awake)\b|\b(losing|lost)\s+(my\s+)?(focus|concentration)\b|\beyes?\s+(are\s+|feel\s+)?(closing|dropping)\b|\bnodding off\b|\bexhausted\b|\bneend aa\b|\bnind aa\b|\baankh\w* band\b|\bsurukku\b|\bsirukku\b/
+
+/** 'severe' (pull over & stop) vs 'tired' (plan a break) vs null. */
+export function fatigueSeverityClient(text: string): 'tired' | 'severe' | null {
+  const t = (text || '').trim().toLowerCase()
+  if (!t) return null
+  if (SEVERE_FATIGUE_RE.test(t)) return 'severe'
+  if (FATIGUE_RE.test(t)) return 'tired'
+  return null
+}
+
+const PLACE_RE =
+  /\b(find|search|look(?:ing)? for|show|suggest|recommend|need|want|get me|take me to)\b.*\b(shop|store|restaurant|cafe|coffee|tea|fuel|petrol|diesel|charging|atm|pharmacy|medical|hospital|hotel|motel|parking|washroom|toilet|bakery|dhaba|food|snack|breakfast|lunch|dinner|drive.?through|rest stop|rest area|service area|lay-?by|truck stop)\b|\b(coffee shop|cafe|restaurant|petrol pump|fuel station|charging station|drive.?through|dhaba|pharmacy|atm)\b|\b(rest stop|rest area|service area|lay-?by|truck stop|place to rest|somewhere to (?:stop|rest))\b|\b(open now|nearby|near me|on my route|along my route|ahead on my route)\b|\b(take|need|want)\b.*\b(a\s+)?break\b/
+
+/** True when the utterance asks for live place/business discovery. */
+export function isPlaceSearchClient(text: string): boolean {
+  return PLACE_RE.test((text || '').toLowerCase())
+}
+
+const DESTINATION_RE =
+  /\bhow far\b.*\b(destination|from here|to go|left|away|there)\b|\bhow far (am i|are we)\b|\bhow (many|much) (kilometers?|kilometres?|km|miles?)\b.*\b(left|remaining|to go|further|farther)\b|\b(remaining|left)\b.*\b(distance|kilometers?|kilometres?|km|miles?)\b|\bhow long\b.*\b(reach|get there|destination|arrive)\b|\bwhen will (i|we)\b.*\b(reach|arrive|get there)\b|\b(eta|estimated time of arrival|arrival time)\b|\b(kitn[aei])\s+(door|dur)\b|\bkitn[aei]\s+(km|kilometer|distance)\b.*\b(bacha|baaki|baki|door|dur)\b/
+
 /** Client-side intent mirror of backend app/services/intent.py — used for
  *  offline prompt/action decisions. Safety-critical intents always win. */
 export function classifyIntentClient(text: string): string {
   const t = (text || '').trim().toLowerCase()
   if (!t) return 'GENERAL_CONVERSATION'
-  if (/\b(crashe?d?|accident|help|emergency|ambulance|bleeding|blood|urgent|help karo|madad karo)\b/.test(t)) {
+  if (/\b(crashe?d?|accident|help|emergency|ambulance|bleeding|blood|urgent|help karo|madad karo|bachao)\b/.test(t)) {
     return 'EMERGENCY'
   }
-  if (/\b(tired|sleepy|drowsy|exhausted|fatigued|neend|thak|ni?nd|surukku)\b/.test(t) || /\b(falling|falling)\b.*\b(asleep|sleep)\b/.test(t) || /\bcan'?t (keep|hold) (my )?eyes open\b/.test(t)) {
+  if (FATIGUE_RE.test(t)) {
     return 'FATIGUE_DISCLOSURE'
   }
-  if (/\b(safer|alternative|different|another|better)\b.*\broute\b/.test(t) || /\breroute\b/.test(t) || /\b(doosra|dusra)\b.*\b(rasta|road)\b/.test(t)) {
+  if (/\b(safer|alternative|different|another|better)\b.*\broute\b/.test(t) || /\breroute\b/.test(t) || /\b(change|switch)\b.*\broute\b/.test(t) || /\broute\b.*\b(change|switch)\b/.test(t) || /\bavoid\b.*\b(road|route|area|traffic)\b/.test(t) || /\b(doosra|dusra|safer)\b.*\b(rasta|road)\b/.test(t)) {
     return 'ROUTE_REQUEST'
   }
-  if (/\b(safe|risky|dangerous|hazard|risk)\b.*\b(road|route|ahead|here|segment|stretch)\b/.test(t) || /\bsafety score\b/.test(t) || /\bkhatra\b/.test(t)) {
+  if (/\b(safe|risky|dangerous|hazard|risk)\b.*\b(road|route|ahead|here|segment|stretch)\b/.test(t) || /\bsafety score\b/.test(t) || /\bkhatra\b/.test(t) || /\b(how|what)\b.*\b(safe|risky|risk)\b/.test(t) || /\b(road|route)\b.*\b(risk|danger|hazard)\b/.test(t)) {
     return 'SAFETY_QUERY'
   }
-  if (/\bplay\b.*\b(music|song|songs|something|audio)\b/.test(t) || /\b(music|song)\b.*\b(play|please|chalao|bajao)\b/.test(t) || /\bsome music\b/.test(t)) {
+  if (/\bplay\b.*\b(music|song|songs|something|audio)\b/.test(t) || /\b(music|song)\b.*\b(play|please|chalao|bajao|lao)\b/.test(t) || /\bsome music\b/.test(t)) {
     return 'MUSIC_REQUEST'
   }
-  if (/\bswitch\b.*\b(?:to|language)\b/.test(t) || /\bspeak\b.*\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b/.test(t) || /\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b.*\b(mein|me|la|il|le|please)\b/.test(t)) {
+  if (
+    /\bswitch\b.*\b(?:to|language)\b/.test(t) ||
+    /\bspeak\b.*\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b/.test(t) ||
+    /\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b.*\b(mein|me)\b.*\b(baat|batao|bolo)\b/.test(t) ||
+    /\b(baat|batao|bolo)\b.*\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b.*\b(mein|me)\b/.test(t) ||
+    /\btamil (la|il|le)\b/.test(t) ||
+    /\benglish please\b/.test(t) ||
+    /\bhindi mein\b/.test(t) ||
+    /\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b.*\b(mein|me|la|il|le|please)\b/.test(t)
+  ) {
     return 'LANGUAGE_SWITCH'
+  }
+  if (PLACE_RE.test(t)) {
+    return 'PLACE_SEARCH'
+  }
+  if (DESTINATION_RE.test(t)) {
+    return 'DESTINATION_QUERY'
   }
   return 'GENERAL_CONVERSATION'
 }

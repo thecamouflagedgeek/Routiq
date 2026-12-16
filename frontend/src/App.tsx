@@ -3,7 +3,6 @@ import { Navbar, type Page } from "./components/Navbar";
 import { Dashboard } from "./pages/Dashboard";
 import { Emergency } from "./pages/Emergency";
 import { SleepDrive } from "./pages/SleepDrive";
-import { useFatigue } from "./hooks/useFatigue";
 
 function parseHash(): { page: Page; report: boolean } {
   const raw = window.location.hash.replace(/^#\/?/, "");
@@ -32,8 +31,6 @@ export default function App() {
     window.location.hash = `#/${page}`;
     setShowPlanning(page === "dashboard");
   }, []);
-
-  useFatigue(useCallback(() => navigate("emergency"), [navigate]));
 
   useEffect(() => {
     const onHash = () => setRoute(parseHash());

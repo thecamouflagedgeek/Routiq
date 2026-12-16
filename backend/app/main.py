@@ -62,6 +62,7 @@ from app.providers.routing import (
     get_emergency_route,
     get_route,
     get_route_alternatives,
+    haversine_km,
     polyline_length_km,
 )
 from app.providers.weather import get_weather
@@ -71,8 +72,14 @@ from app.services.fatigue import FatigueEngine
 from app.services.elevenlabs import elevenlabs_service
 from app.services.http import Log
 from app.services.groq import groq_service
-from app.services.assistant_search import run_assistant_search
-from app.services.intent import classify_intent, is_place_search, merge_intent, target_language_for
+from app.services.assistant_search import place_query_text, run_assistant_search
+from app.services.intent import (
+    classify_intent,
+    fatigue_severity,
+    is_place_search,
+    merge_intent,
+    target_language_for,
+)
 from app.services.livekit import livekit_service
 from app.services.rate_limit import RateLimiter
 from app.services.safety_engine import SafetyEngine, overall_score
@@ -489,14 +496,32 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
 
     # ----------------------------------------------------------- intent
     # Deterministic safety rules first; Groq refines; safety-critical intents
-    # (EMERGENCY / FATIGUE_DISCLOSURE) always win.
+    # (EMERGENCY / FATIGUE_DISCLOSURE) always win. A check-in reply is still
+    # classified for explicit fatigue / emergency / place / destination
+    # statements — otherwise "I'm starting to feel tired" after a prompt was
+    # treated as a generic RESPONSE and never got break advice.
     if req.intent == "question":
         intent = "PROACTIVE_CHECKIN"
     elif req.intent == "reply":
-        intent = "RESPONSE"
+        if not driver_text:
+            intent = "RESPONSE"
+        else:
+            deterministic = classify_intent(driver_text)
+            if deterministic != "GENERAL_CONVERSATION":
+                intent = deterministic
+            else:
+                model_intent = await groq_service.classify_intent(driver_text, language)
+                merged = merge_intent(model_intent, driver_text)
+                intent = "RESPONSE" if merged == "GENERAL_CONVERSATION" else merged
+    elif driver_text:
+        deterministic = classify_intent(driver_text)
+        if deterministic != "GENERAL_CONVERSATION":
+            intent = deterministic
+        else:
+            model_intent = await groq_service.classify_intent(driver_text, language)
+            intent = merge_intent(model_intent, driver_text)
     else:
-        model_intent = await groq_service.classify_intent(driver_text, language)
-        intent = merge_intent(model_intent, driver_text)
+        intent = "GENERAL_CONVERSATION"
 
     # -------------------------------------------------- language switching
     # Natural switching mid-session — never restarts the session.
@@ -568,6 +593,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
 
     # Scripted fallbacks per intent (human, concise — never a robot).
     scripted = _scripted_for(intent, session, driver_text)
+    severity = fatigue_severity(driver_text) if driver_text else None
 
     if req.intent == "question":
         reply = await groq_service.generate_response(
@@ -576,31 +602,56 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
         source: str = "groq" if reply else "scripted"
         reply = reply or scripted
     elif driver_text:
-        reply = await groq_service.generate_response(
-            history, driver_state, req.road_context, language, intent
-        )
-        source = "groq" if reply else "scripted"
-        reply = reply or scripted
-        # The LLM PROPOSES an action; the app decides. Never executed here.
-        action = _action_for(intent)
+        if intent == "FATIGUE_DISCLOSURE":
+            # Safety-critical wording is deterministic so the instruction to
+            # take a break / pull over and stop is never softened by an LLM.
+            reply = _fatigue_reply(severity or "tired")
+            source = "scripted"
+        elif intent == "DESTINATION_QUERY":
+            reply = _destination_reply(req)
+            source = "scripted"
+        else:
+            reply = await groq_service.generate_response(
+                history, driver_state, req.road_context, language, intent
+            )
+            source = "groq" if reply else "scripted"
+            reply = reply or scripted
     else:
         reply, source = None, "scripted"
         reply = "I'm here when you need me."
 
+    # The LLM PROPOSES an action; the app decides. Never executed here.
+    action = _action_for(intent, driver_text) if driver_text else None
+
     # ------------------------------------------------ live place search
-    # Only when the driver actually asked to find a place. Navigation, safety
-    # and casual turns never call SerpApi. Safety intent (EMERGENCY /
+    # Only when the driver actually asked to find a place (or disclosed
+    # tiredness / asked for a break — then we look for rest stops). Navigation,
+    # safety and casual turns never call SerpApi. Safety intent (EMERGENCY /
     # FATIGUE_DISCLOSURE) is preserved — the search enriches the reply, it
-    # never replaces the safety decision.
-    place_request = bool(driver_text) and intent != "EMERGENCY" and (
+    # never replaces the safety decision. Severe fatigue skips the network
+    # lookup so the pull-over warning is spoken immediately.
+    explicit_place = bool(driver_text) and (
         intent == "PLACE_SEARCH" or is_place_search(driver_text)
+    )
+    fatigue_rest_lookup = (
+        intent == "FATIGUE_DISCLOSURE" and severity != "severe"
+    )
+    place_request = (
+        bool(driver_text)
+        and intent not in ("EMERGENCY", "DESTINATION_QUERY")
+        and (explicit_place or fatigue_rest_lookup)
     )
     if place_request:
         try:
             ctx = req.road_context or {}
+            search_query = (
+                place_query_text(driver_text)
+                if fatigue_rest_lookup
+                else driver_text
+            )
             search = await run_assistant_search(
                 PlaceSearchRequest(
-                    query=driver_text,
+                    query=search_query,
                     language=language,
                     lat=req.lat if req.lat is not None else ctx.get("lat"),
                     lon=req.lon if req.lon is not None else ctx.get("lon"),
@@ -613,12 +664,19 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             if search.recommendation:
                 if intent == "FATIGUE_DISCLOSURE":
                     reply = f"{reply} {search.recommendation}"
+                    action = {
+                        "type": "place_search",
+                        "search": search.model_dump(),
+                        "fatigue_severity": severity or "tired",
+                    }
                 else:
                     reply = search.recommendation
                     source = "groq" if source == "groq" else "scripted"
-                action = {"type": "place_search", "search": search.model_dump()}
+                    action = {"type": "place_search", "search": search.model_dump()}
         except Exception as exc:  # noqa: BLE001 — search failure must not break chat
             Log.warn("chat", f"place search failed ({type(exc).__name__})")
+            if intent == "FATIGUE_DISCLOSURE" and not explicit_place:
+                reply = f"{reply} I couldn't check live rest stops right now, so please look for a safe place to stop."
 
     if session and driver_text:
         fatigue.handle_event(
@@ -635,6 +693,99 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
     )
 
 
+def _fatigue_reply(severity: str) -> str:
+    if severity == "severe":
+        return (
+            "You sound very sleepy or unable to concentrate. Please pull over "
+            "at the nearest safe place as soon as you can and stop driving. "
+            "Do not keep driving — take a break and rest."
+        )
+    return (
+        "Thanks for telling me. Please plan a break soon and pull over "
+        "somewhere safe to rest."
+    )
+
+
+def _destination_reply(req: FatigueChatRequest) -> str:
+    """Answer remaining distance/ETA strictly from attached route context."""
+    ctx = req.road_context or {}
+    destination = (
+        ctx.get("destination")
+        or ctx.get("destination_name")
+        or ctx.get("route_end_label")
+        or ""
+    )
+    try:
+        remaining_km = (
+            float(ctx["remaining_km"]) if ctx.get("remaining_km") is not None else None
+        )
+    except (TypeError, ValueError):
+        remaining_km = None
+    try:
+        remaining_min = (
+            float(ctx["remaining_min"]) if ctx.get("remaining_min") is not None else None
+        )
+    except (TypeError, ValueError):
+        remaining_min = None
+
+    # Derive remaining distance from route geometry + live position when the
+    # client only supplied the base route and current coordinates.
+    if remaining_km is None:
+        geometry = ctx.get("route_geometry") or []
+        lat = req.lat if req.lat is not None else ctx.get("lat")
+        lon = req.lon if req.lon is not None else ctx.get("lon")
+        if geometry and lat is not None and lon is not None:
+            try:
+                pts = [(float(p[0]), float(p[1])) for p in geometry if len(p) >= 2]
+                if len(pts) >= 2:
+                    cur = (float(lat), float(lon))
+                    nearest = min(range(len(pts)), key=lambda i: haversine_km(cur, pts[i]))
+                    remaining_km = sum(
+                        haversine_km(a, b) for a, b in zip(pts[nearest:], pts[nearest + 1 :])
+                    )
+                    route_end = ctx.get("route_end")
+                    if route_end and len(route_end) >= 2:
+                        remaining_km += haversine_km(
+                            pts[-1], (float(route_end[0]), float(route_end[1]))
+                        )
+                    total = float(ctx.get("distance_km") or 0)
+                    total_min = float(ctx.get("duration_min") or 0)
+                    if remaining_min is None and total > 0 and total_min > 0:
+                        remaining_min = total_min * (remaining_km / total)
+            except (TypeError, ValueError, IndexError):
+                remaining_km = None
+
+    if remaining_km is None:
+        if ctx.get("distance_km") is not None and ctx.get("progress") is not None:
+            try:
+                total = float(ctx["distance_km"])
+                progress = max(0.0, min(1.0, float(ctx["progress"])))
+                remaining_km = max(0.0, total * (1.0 - progress))
+                if remaining_min is None and ctx.get("duration_min") is not None:
+                    remaining_min = max(0.0, float(ctx["duration_min"]) * (1.0 - progress))
+            except (TypeError, ValueError):
+                remaining_km = None
+
+    if remaining_km is None:
+        return (
+            "I don't have an active route with a destination yet, so I can't "
+            "tell how far you are from your destination."
+        )
+    remaining_km = max(0.0, remaining_km)
+    if remaining_km <= 0.05:
+        return f"You're at your destination{(' — ' + str(destination)) if destination else ''}."
+    dest_part = f" from {destination}" if destination else " from your destination"
+    if remaining_km < 1:
+        dist_part = f"about {int(round(remaining_km * 1000 / 50) * 50)} metres"
+    else:
+        dist_part = f"about {remaining_km:.1f} km"
+    reply = f"You're {dist_part}{dest_part}"
+    if remaining_min is not None and remaining_min > 0:
+        mins = max(1, int(round(remaining_min)))
+        reply += f", roughly {mins} minute{'s' if mins != 1 else ''} away by road"
+    return reply + "."
+
+
 def _scripted_for(intent: str, session, driver_text: str) -> str:
     if not session:
         return "How's the drive going?"
@@ -643,7 +794,9 @@ def _scripted_for(intent: str, session, driver_text: str) -> str:
     if intent == "EMERGENCY":
         return "Okay, I'm getting you help. Emergency services will be contacted — stay on the line with me if you can."
     if intent == "FATIGUE_DISCLOSURE":
-        return "Your responses have slowed. If you're feeling tired, I'd strongly recommend finding a safe place to stop for a break."
+        return _fatigue_reply(fatigue_severity(driver_text) or "tired")
+    if intent == "DESTINATION_QUERY":
+        return "I don't have an active route with a destination yet, so I can't tell how far you are from your destination."
     if intent == "ROUTE_REQUEST":
         return "Sure — I'm checking safer alternatives now."
     if intent == "SAFETY_QUERY":
@@ -652,22 +805,29 @@ def _scripted_for(intent: str, session, driver_text: str) -> str:
         return "Happy to play something. Want me to put on some music?"
     if intent == "LANGUAGE_SWITCH":
         return "Sure — I'll switch."
+    if intent == "PLACE_SEARCH":
+        return "I couldn't check live places right now. Please try again in a moment."
     if intent == "RESPONSE":
         return "Good to hear. I'll keep an eye on things."
     return "I'm here. Ask me about the road ahead, a safer route, or take a break whenever you need."
 
 
-def _action_for(intent: str) -> dict | None:
+def _action_for(intent: str, driver_text: str = "") -> dict | None:
     """Map a classified intent onto a permitted action proposal. The app
     (frontend policy layer) decides whether/how to execute it."""
     if intent == "EMERGENCY":
         return {"type": "emergency"}
     if intent == "FATIGUE_DISCLOSURE":
-        return {"type": "fatigue_check"}
+        return {
+            "type": "fatigue_check",
+            "severity": fatigue_severity(driver_text) or "tired",
+        }
     if intent == "ROUTE_REQUEST":
         return {"type": "route_request"}
     if intent == "SAFETY_QUERY":
         return {"type": "safety_info"}
+    if intent == "DESTINATION_QUERY":
+        return {"type": "destination_info"}
     if intent == "MUSIC_REQUEST":
         return {"type": "music_request"}  # frontend runs the consent flow
     return None
@@ -705,30 +865,45 @@ async def fatigue_transcribe(
 
 @app.post("/api/fatigue/tts", response_model=TTSResponse)
 async def fatigue_tts(req: TTSRequest) -> TTSResponse:
-    """Sarvam Bulbul v3 TTS -> base64 audio. Falls back to browser TTS by
-    returning source="browser" (no audio) — the frontend decides."""
+    """Configured TTS provider -> base64 audio, with explicit server-side
+    failover to the other available provider. If every provider fails, returns
+    source="browser" (no audio) so the frontend can use browser speech."""
     if not req.text or not req.text.strip():
         return TTSResponse(message="empty text")
+
+    preferred = "elevenlabs" if settings.tts_provider == "elevenlabs" else "sarvam"
+    order = (
+        ["elevenlabs", "sarvam"] if preferred == "elevenlabs" else ["sarvam", "elevenlabs"]
+    )
+    language = req.language or "en-IN"
     result = None
-    if settings.tts_provider == "elevenlabs":
-        result = await elevenlabs_service.synthesize(req.text, req.language or "en-IN")
-    else:
-        result = await sarvam_service.synthesize(req.text, req.language or "en-IN")
+    used_provider = preferred
+    for provider in order:
+        if provider == "elevenlabs":
+            if not elevenlabs_service.available:
+                continue
+            result = await elevenlabs_service.synthesize(req.text, language)
+        else:
+            if not sarvam_service.available:
+                continue
+            result = await sarvam_service.synthesize(req.text, language)
+        if result:
+            used_provider = provider
+            break
 
     if not result:
-        fallback_provider = settings.tts_provider if settings.tts_provider else "browser"
         return TTSResponse(
             source="browser",
             provider="browser",
             fallback=True,
-            fallback_reason=f"{fallback_provider.upper()}_API_ERROR",
+            fallback_reason=f"{preferred.upper()}_API_ERROR",
             message="Speech synthesis unavailable — using browser speech",
         )
     return TTSResponse(
         audio_base64=result.get("audio_base64"),
         format=result.get("format", "mp3" if result.get("format") == "mp3" else "wav"),
-        source=result.get("source", settings.tts_provider),
-        provider=result.get("provider", settings.tts_provider),
+        source=result.get("source", used_provider),
+        provider=result.get("provider", used_provider),
         cached=bool(result.get("cached")),
         fallback=False,
     )

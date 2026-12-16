@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -21,6 +21,7 @@ import {
 } from "../components/ui";
 import { useFatigue } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
+import type { RoadContext } from "../types";
 
 export function SleepDrive({
   onGoDashboard,
@@ -30,14 +31,39 @@ export function SleepDrive({
   onGoEmergency: () => void;
 }) {
   const f = useFatigue(onGoEmergency);
+  const setRoadContext = f.setRoadContext;
   const geo = useGeolocation();
+  const storedCtxLoaded = useRef(false);
+  const storedCtxRef = useRef<RoadContext | null>(null);
+  if (!storedCtxLoaded.current) {
+    storedCtxLoaded.current = true;
+    try {
+      const raw = localStorage.getItem("roadsafe.roadContext");
+      if (raw) {
+        const parsed = JSON.parse(raw) as RoadContext;
+        if (parsed && typeof parsed === "object") storedCtxRef.current = parsed;
+      }
+    } catch {
+      /* noop */
+    }
+  }
 
-  // Give the conversational assistant the driver's live position so place
-  // requests like "coffee shop near me" are grounded in real coordinates.
+  // Merge the active route/destination/journey context persisted by the
+  // Dashboard with the driver's live position so "coffee shop near me",
+  // "rest stop on my route" and "how far to my destination?" all work here.
   useEffect(() => {
-    if (!geo.position) return;
-    f.setRoadContext({ lat: geo.position.lat, lon: geo.position.lon });
-  }, [geo.position, f.setRoadContext]);
+    const base = storedCtxRef.current;
+    if (!base && !geo.position) {
+      setRoadContext(null);
+      return;
+    }
+    const merged: RoadContext = { ...(base ?? {}) };
+    if (geo.position) {
+      merged.lat = geo.position.lat;
+      merged.lon = geo.position.lon;
+    }
+    setRoadContext(merged);
+  }, [geo.position, setRoadContext]);
 
   const waiting = f.phase === "waiting";
   const analyzing = f.phase === "analyzing";
@@ -52,6 +78,18 @@ export function SleepDrive({
           ? "HIGH"
           : "CRITICAL";
 
+  const voiceStatus =
+    f.phase === "idle"
+      ? ""
+      : f.micBlocked
+        ? "Microphone access blocked — allow mic permission to speak."
+        : f.speaking
+          ? "Routiq is speaking…"
+          : f.listening
+            ? `Listening${f.sttSource === "sarvam" ? " (Sarvam STT)" : f.sttSource === "browser" ? " (Browser STT)" : ""}`
+            : f.sttSource === "none"
+              ? "Microphone starting…"
+              : "Microphone ready — tap the mic to talk.";
   return (
     <div
       className="min-h-screen pb-24 transition-colors"
@@ -87,8 +125,18 @@ export function SleepDrive({
               background: "rgba(245, 158, 11, 0.08)",
             }}
           >
-            <Waves size={14} className="text-amber-500" />
-            <span>Voice mode active — speak naturally when prompted.</span>
+            <Waves size={14} className="shrink-0 text-amber-500" />
+            <span className="flex-1">
+              Voice mode active — speak naturally when prompted.
+            </span>
+            {voiceStatus && (
+              <span
+                className="hidden shrink-0 text-[10px] font-bold sm:inline"
+                style={{ color: "var(--text-3)" }}
+              >
+                {voiceStatus}
+              </span>
+            )}
           </div>
         )}
 
@@ -182,10 +230,11 @@ export function SleepDrive({
                   <div className="mt-6 flex items-center gap-4">
                     <button
                       type="button"
-                      onClick={() =>
-                        f.listening && f.demoReply("I am awake and focused.")
-                      }
-                      className="flex h-12 w-12 items-center justify-center rounded-full shadow-xl transition-transform active:scale-95 sm:h-14 sm:w-14 md:h-16 md:w-16"
+                      onClick={f.pushToTalk}
+                      disabled={!f.micSupported}
+                      aria-label="Tap to talk"
+                      title="Tap to talk"
+                      className="flex h-12 w-12 items-center justify-center rounded-full shadow-xl transition-transform active:scale-95 disabled:opacity-50 sm:h-14 sm:w-14 md:h-16 md:w-16"
                       style={{
                         background: f.listening ? "#f97316" : "var(--bg-3)",
                       }}
@@ -196,7 +245,7 @@ export function SleepDrive({
                         <MicOff size={20} style={{ color: "var(--text-4)" }} />
                       )}
                     </button>
-                    <div className="text-left ml-1">
+                    <div className="ml-1 text-left">
                       <div
                         className="text-[10px] font-extrabold uppercase tracking-[0.18em]"
                         style={{ color: "var(--text-4)" }}
@@ -211,6 +260,17 @@ export function SleepDrive({
                       </div>
                     </div>
                   </div>
+                  {(voiceStatus || f.audioError) && (
+                    <p
+                      className="mt-3 max-w-sm text-[10px] font-medium leading-relaxed"
+                      style={{ color: "var(--text-3)" }}
+                    >
+                      {voiceStatus}
+                      {f.audioError && f.audioError !== "no-speech"
+                        ? ` (${f.audioError})`
+                        : ""}
+                    </p>
+                  )}
                 </>
               )}
             </div>
@@ -337,6 +397,92 @@ export function SleepDrive({
                 </div>
               </div>
             </section>
+
+            <section
+              className="rounded-2xl border p-3 shadow-sm sm:p-3.5"
+              style={{
+                background: "var(--surface)",
+                borderColor: "var(--border)",
+              }}
+            >
+              <div className="flex items-center justify-between">
+                <SectionLabel>Conversation</SectionLabel>
+                {f.lastIntent && (
+                  <span
+                    className="max-w-[55%] truncate text-[9px] font-bold uppercase tracking-wider"
+                    style={{ color: "var(--text-4)" }}
+                  >
+                    {f.lastIntent.replace(/_/g, " ")}
+                  </span>
+                )}
+              </div>
+              {(f.lastAction?.type === "fatigue_check" ||
+                Boolean(f.lastAction?.fatigue_severity)) && (
+                <div
+                  className={`mt-2 rounded-lg border px-2 py-1.5 text-[10px] font-semibold leading-snug ${
+                    (f.lastAction?.severity ?? f.lastAction?.fatigue_severity) ===
+                    "severe"
+                      ? "border-red-500/40 bg-red-500/10 text-red-500"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-600"
+                  }`}
+                >
+                  {(f.lastAction?.severity ?? f.lastAction?.fatigue_severity) ===
+                  "severe"
+                    ? "Severe fatigue reported — pull over safely and stop driving."
+                    : "Tiredness reported — plan a rest break soon."}
+                </div>
+              )}
+              {f.lastAction?.type === "place_search" && (
+                <div className="mt-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[10px] font-semibold leading-snug text-emerald-600">
+                  Nearby place checked live — see Routiq’s reply below.
+                </div>
+              )}
+              {f.aiAvailable === false && (
+                <div
+                  className="mt-2 text-[10px] leading-snug"
+                  style={{ color: "var(--text-3)" }}
+                >
+                  AI service unavailable — using built-in safety replies.
+                </div>
+              )}
+              <div className="mt-2 max-h-56 space-y-2 overflow-y-auto pr-0.5">
+                {f.history.length === 0 ? (
+                  <p
+                    className="text-[10px] leading-relaxed"
+                    style={{ color: "var(--text-4)" }}
+                  >
+                    Start monitoring and Routiq will introduce itself and check
+                    in proactively.
+                  </p>
+                ) : (
+                  f.history.slice(-10).map((t, i) => (
+                    <div
+                      key={`${t.at}-${i}`}
+                      className={`flex ${t.role === "driver" ? "justify-end" : "justify-start"}`}
+                    >
+                      <div
+                        className="max-w-[90%] rounded-xl px-2.5 py-1.5 text-[10px] leading-relaxed"
+                        style={{
+                          background:
+                            t.role === "driver"
+                              ? "color-mix(in srgb, var(--orange) 18%, transparent)"
+                              : "var(--bg-3)",
+                          color: "var(--text)",
+                        }}
+                      >
+                        <span
+                          className="mb-0.5 block text-[8px] font-extrabold uppercase tracking-wider"
+                          style={{ color: "var(--text-4)" }}
+                        >
+                          {t.role === "driver" ? "You" : "Routiq"}
+                        </span>
+                        {t.text}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
           </aside>
         </div>
       </div>
@@ -371,6 +517,13 @@ export function SleepDrive({
                 Emergency <ArrowRight size={14} />
               </PillButton>
             </div>
+            <button
+              type="button"
+              onClick={f.stop}
+              className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-bold text-red-200 underline underline-offset-2 hover:text-white"
+            >
+              <Square size={11} /> End session
+            </button>
           </div>
         </div>
       )}

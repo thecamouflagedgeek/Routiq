@@ -27,6 +27,7 @@ from app.services.intent import is_place_search
 
 # Common place keywords for the deterministic fallback parser.
 _PLACE_TYPES: list[tuple[str, str]] = [
+    ("rest stop", r"\brest stop\b|\brest area\b|\bservice area\b|\blay-?by\b|\btruck stop\b|\bplace to (?:rest|stop)\b|\bsomewhere to (?:rest|stop)\b|\btake a break\b|\bbreak\b"),
     ("coffee shop", r"\bcoffee(?:\s+shop)?\b|\bcafe\b"),
     ("tea shop", r"\bchai\b|\btea (?:shop|stall)\b"),
     ("restaurant", r"\brestaurant\b|\bfood\b|\bdhaba\b|\bkhana\b"),
@@ -69,6 +70,33 @@ def build_search_query(params: dict[str, Any], location_label: str = "") -> str:
     if params.get("drive_through"):
         parts.append("drive through")
     return " ".join(parts).strip()
+
+
+def place_query_text(text: str) -> str:
+    """Normalize a fatigue/break statement into an explicit place query when
+    the driver did not name a specific business category (e.g. "I need a
+    break" -> "rest stop"). If a concrete category (coffee shop, pharmacy,
+    petrol pump, ...) was named, keep the original utterance so modifiers
+    like "open now", "drive-through" and "near me" survive extraction."""
+    lowered = (text or "").lower()
+    # Concrete categories first (rest stop is the generic fallback below).
+    for label, pattern in _PLACE_TYPES:
+        if label == "rest stop":
+            continue
+        if re.search(pattern, lowered):
+            return text
+    if re.search(
+        r"\brest stop\b|\brest area\b|\bservice area\b|\blay-?by\b|\btruck stop\b"
+        r"|\bplace to (?:rest|stop)\b|\bsomewhere to (?:rest|stop)\b"
+        r"|\btake a break\b|\bbreak\b|\brest\b",
+        lowered,
+    ):
+        if re.search(r"\bon (?:my|the) route\b|\balong (?:my|the) route\b", lowered):
+            return "rest stop on my route"
+        return "rest stop"
+    if re.search(r"\b(tired|sleepy|drowsy|fatigued|exhausted|thak\w*)\b", lowered):
+        return "rest stop on my route"
+    return text
 
 
 def _parse_coord_list(value: Any) -> tuple[float, float] | None:

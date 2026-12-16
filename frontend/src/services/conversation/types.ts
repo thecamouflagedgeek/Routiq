@@ -59,5 +59,10 @@ export interface ManagerState {
   aiAvailable: boolean | null
   speaking: boolean
   lastIntent: string
-  lastAction: { type: string } | null
+  lastAction: {
+    type: string
+    severity?: string
+    fatigue_severity?: string
+    search?: Record<string, unknown>
+  } | null
 }

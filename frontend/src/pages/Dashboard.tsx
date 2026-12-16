@@ -38,6 +38,7 @@ import type {
   HazardType,
   Place,
   RiskLevel,
+  RoadContext,
   RouteResponse,
   Segment,
 } from "../types";
@@ -544,7 +545,8 @@ export function Dashboard({
   }, [sim.phase]);
 
   // ── fatigue (Sleep Drive running in background during sim) ───────────────
-  const fatigue = useFatigue();
+  const fatigue = useFatigue(onOpenEmergency);
+  const setRoadContext = fatigue.setRoadContext;
 
   /** End the demo drive: reset the simulation and stop fatigue monitoring. */
   const handleEndDrive = useCallback(() => {
@@ -566,18 +568,36 @@ export function Dashboard({
   }, [sim.phase]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Give the in-drive assistant the live route + position context so
-  // "near me / on my route" place search and road-safety replies are grounded.
+  // "near me / on my route" place search, road-safety replies and journey
+  // progress answers are grounded. Persist it so the Sleep Drive page can
+  // pick up the same active journey after navigation.
   useEffect(() => {
     if (!route) {
-      fatigue.setRoadContext(null);
+      setRoadContext(null);
+      try {
+        localStorage.removeItem("roadsafe.roadContext");
+      } catch {
+        /* noop */
+      }
       return;
     }
-    const anchor = geo.position ?? { lat: route.start[0], lon: route.start[1] };
+    const simActive =
+      sim.phase === "running" ||
+      sim.phase === "paused" ||
+      sim.phase === "finished";
+    const progress = simActive
+      ? Math.max(0, Math.min(1, sim.progress || 0))
+      : 0;
+    const anchor =
+      (sim.position
+        ? { lat: sim.position[0], lon: sim.position[1] }
+        : null) ??
+      geo.position ?? { lat: route.start[0], lon: route.start[1] };
     const step = Math.max(1, Math.ceil(route.geometry.length / 120));
     const geometry = route.geometry.filter(
       (_, i) => i % step === 0 || i === route.geometry.length - 1,
     ) as [number, number][];
-    fatigue.setRoadContext({
+    const ctx: RoadContext = {
       overall_risk: route.overall_risk,
       overall_score: route.overall_score,
       distance_km: route.distance_km,
@@ -587,8 +607,26 @@ export function Dashboard({
       route_start: [route.start[0], route.start[1]],
       route_end: [route.end[0], route.end[1]],
       route_geometry: geometry,
-    });
-  }, [route, geo.position, fatigue.setRoadContext]);
+      destination: end?.name ?? end?.label ?? end?.formattedAddress,
+      progress,
+      remaining_km: Math.max(0, route.distance_km * (1 - progress)),
+      remaining_min: Math.max(0, route.duration_min * (1 - progress)),
+    };
+    setRoadContext(ctx);
+    try {
+      localStorage.setItem("roadsafe.roadContext", JSON.stringify(ctx));
+    } catch {
+      /* storage unavailable — in-memory context still works */
+    }
+  }, [
+    route,
+    geo.position,
+    sim.phase,
+    sim.position,
+    sim.progress,
+    end,
+    setRoadContext,
+  ]);
 
   // ── route loading ────────────────────────────────────────────────────────
   const loadRoute = useCallback(async (s: Place, e: Place) => {

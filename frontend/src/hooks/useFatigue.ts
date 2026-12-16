@@ -82,6 +82,8 @@ export function useFatigue(onGoEmergency?: () => void) {
   const [listening, setListening] = useState(false)
   const [micBlocked, setMicBlocked] = useState(false)
   const [sttSource, setSttSource] = useState<'browser' | 'sarvam' | 'none'>('none')
+  const [audioError, setAudioError] = useState<string | null>(null)
+  const [audioSupported, setAudioSupported] = useState(true)
   const [thresholds, setThresholds] = useState<FatigueThresholds>(() => {
     try {
       const saved = localStorage.getItem('roadsafe.thresholds')
@@ -233,6 +235,8 @@ export function useFatigue(onGoEmergency?: () => void) {
       setListening(s.listening)
       setMicBlocked(s.micBlocked)
       setSttSource(s.sttSource)
+      setAudioError(s.lastError)
+      setAudioSupported(s.supported)
     })
     const offSpeech = t.onSpeech((e) => {
       manager.onSpeechEvent({
@@ -252,6 +256,9 @@ export function useFatigue(onGoEmergency?: () => void) {
     return () => {
       offStatus()
       offSpeech()
+      // Never leave scheduler timers / STT capture running after the page
+      // unmounts (e.g. navigating from Sleep Drive to Emergency).
+      manager.stop()
       t.stop()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -357,6 +364,8 @@ export function useFatigue(onGoEmergency?: () => void) {
     listening,
     micBlocked,
     sttSource,
+    audioError,
+    audioSupported,
     transcript: managerState.transcript,
     lastLatency: managerState.lastLatency,
     thresholds,

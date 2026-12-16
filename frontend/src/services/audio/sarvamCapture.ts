@@ -56,6 +56,8 @@ export class SarvamVadCapture {
   private segmentTimer: number | null = null
   private transcribing = false
   private language = 'auto'
+  /** incremented on stop() so in-flight transcription results are ignored */
+  private runToken = 0
   private handlers: SarvamCaptureHandlers
 
   constructor(handlers: SarvamCaptureHandlers) {
@@ -93,6 +95,16 @@ export class SarvamVadCapture {
       return false
     }
     this.ctx = new Ctor()
+    // Browsers may create the AudioContext suspended until a user gesture —
+    // without resuming it the ScriptProcessor never fires and the mic looks
+    // dead. Resume explicitly (start() is invoked from the Start gesture).
+    if (this.ctx.state === 'suspended') {
+      try {
+        void this.ctx.resume().catch(() => {})
+      } catch {
+        /* older browsers: resume may throw synchronously */
+      }
+    }
     // Keep the real capture rate for resampling. The WAV sent to Sarvam is
     // always 16 kHz mono; the downsampling ratio must use the context's real
     // sample rate (usually 44.1/48 kHz), not the 16 kHz target.
@@ -210,21 +222,30 @@ export class SarvamVadCapture {
   }
 
   private async transcribe(pcm: Int16Array) {
+    const token = this.runToken
     const wav = encodeWav(pcm, 16000)
     try {
       const res = await api.fatigueTranscribe(wav, this.language)
+      if (token !== this.runToken || !this.running) return
       const text = (res.transcript || '').trim()
       if (text) {
         this.handlers.onEvent({ kind: 'result', finalText: text })
+      } else if (res.source === 'error') {
+        // Surface a failed STT attempt gracefully; never invent a transcript
+        // and never raise fatigue from an audio failure.
+        this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
       }
     } catch {
-      /* transcription failed — stay listening, never raise fatigue */
+      if (token === this.runToken && this.running) {
+        this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
+      }
     } finally {
-      this.transcribing = false
+      if (token === this.runToken) this.transcribing = false
     }
   }
 
   stop() {
+    this.runToken += 1
     this.running = false
     if (this.speechStartTimer != null) window.clearTimeout(this.speechStartTimer)
     if (this.silenceTimer != null) window.clearTimeout(this.silenceTimer)

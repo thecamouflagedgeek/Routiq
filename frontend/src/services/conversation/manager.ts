@@ -37,15 +37,13 @@
  *    are exempt, since they hand control to a different explicit
  *    transition (issuePrompt -> 'waiting', or onEmergency()).
  *
- * 2. speakText() previously fell back to browser speechSynthesis
- *    (speakBrowser) whenever Sarvam returned a non-Sarvam source, the
- *    fetch rejected, or a 2.5s timer elapsed first. That is a silent,
- *    ungated provider switch — exactly the "audio mixing" behavior that
- *    must never happen. Sarvam is now the only TTS provider with no
- *    hidden fallback: a failure emits a `tts_failed` event (for the UI /
- *    diagnostics to surface "Voice response unavailable. Please try
- *    again.") and returns the turn to LISTENING without producing any
- *    audio. speakBrowser() has been removed — it has no remaining caller.
+ * 2. speakText() plays provider-generated audio (ElevenLabs/Sarvam,
+ *    with server-side failover) and uses browser speechSynthesis only as
+ *    an EXPLICIT fallback. Every fallback is surfaced via `tts_failed`
+ *    and guarded by a monotonically increasing ttsSeq so interrupted or
+ *    stale TTS callbacks can never complete a newer turn. Playback
+ *    failures also fall back once, and a safety timer prevents a missing
+ *    `onend` event from wedging the conversation loop.
  *
  * 3. start() fired the FIRST question on a fixed 800ms timer after calling
  *    speakText(INTRO) — not after the intro TTS completed. The intro and
@@ -75,7 +73,10 @@ import { latencyBand } from '../../config'
 import {
   classifyIntentClient,
   classifyMusicIntent,
+  destinationReplyFromContext,
   detectLanguage,
+  fatigueReply,
+  fatigueSeverityClient,
   introFor,
   isMusicOffer,
   isTtsEcho,
@@ -83,6 +84,9 @@ import {
   languageEnglishName,
   languagePrompt,
   MUSIC_OFFER,
+  NO_RESPONSE_RETRY,
+  NO_RESPONSE_WARNING,
+  openingPrompt,
   scriptedForIntent,
   scriptedReply,
   targetLanguage,
@@ -155,7 +159,7 @@ export class ConversationManager {
   private aiAvailable: boolean | null = null
   private speaking = false
   private lastIntent = ''
-  private lastAction: { type: string } | null = null
+  private lastAction: ManagerState['lastAction'] = null
   /** dev diagnostics: total turns pushed into history this session */
   private turnCount = 0
   /** the opening language-selection step is active (start of each session) */
@@ -187,6 +191,12 @@ export class ConversationManager {
    *  result (not the echo) confirms it */
   private bargeCandidate = false
   private bargeDebounce: number | null = null
+  /** consecutive missed responses for the current prompt: retry once, then
+   *  escalate with an audible pull-over warning. */
+  private noResponseCount = 0
+  /** monotonically increasing TTS generation; stale callbacks are ignored so
+   *  interrupted audio can never invoke a previous turn's onComplete. */
+  private ttsSeq = 0
 
   constructor(deps: ManagerDeps) {
     this.deps = deps
@@ -313,60 +323,108 @@ export class ConversationManager {
   }
 
   /**
-   * Sarvam TTS — the ONLY spoken-output path. There is deliberately no
-   * hidden browser-speech fallback here: if Sarvam fails, we surface a
-   * `tts_failed` event (for the UI: "Voice response unavailable. Please
-   * try again.") and return control to LISTENING with no audio at all,
-   * rather than silently switching voice providers mid-session.
+   * TTS output path. Server-side preferred + failover provider audio is played
+   * as base64 audio; if every server provider fails (or the request itself
+   * fails), fall back explicitly to the browser's speech synthesis so safety
+   * instructions are still audible. A failure is always surfaced as a
+   * `tts_failed` event and never blocks the mic / turn loop.
    */
   private speakText(text: string, opts?: { rate?: number; onComplete?: () => void }) {
     if (!this.ttsEnabled) {
       opts?.onComplete?.()
       return
     }
-    this.currentTtsText = text
     const t = this.deps.transport()
     if (!t) {
       opts?.onComplete?.()
       return
     }
+    const seq = ++this.ttsSeq
+    this.currentTtsText = text
     const language = this.language === 'auto' ? 'en-IN' : this.language
+    let done = false
     const complete = () => {
+      if (done) return
+      done = true
+      if (seq !== this.ttsSeq) return
       this.speaking = false
       this.lastTtsEndAt = performance.now()
       this.emit()
       opts?.onComplete?.()
     }
+    // Interrupt any previous utterance; its callback is now stale (seq bump).
+    t.stopSpeaking()
     this.speaking = true
     this.emit()
 
-    const onTtsFailure = (reason: string) => {
-      if (!this.deps.isActive()) return
+    const fallbackToBrowser = (reason: string) => {
+      if (done || seq !== this.ttsSeq) return
+      if (!this.deps.isActive()) {
+        complete()
+        return
+      }
       this.deps
         .emitEvent({ event_type: 'tts_failed', error_code: reason, transcript: text, language })
         .catch(() => {})
-      // Surface to the UI diagnostics / status strip; the mic is NOT
-      // affected — TTS failure must never kill listening.
-      this.lastAction = { type: 'tts_error' }
+      const canBrowser =
+        typeof window !== 'undefined' && typeof window.speechSynthesis !== 'undefined'
+      if (!canBrowser) {
+        this.lastAction = { type: 'tts_error' }
+        this.emit()
+        complete()
+        return
+      }
+      this.lastAction = { type: 'tts_browser_fallback' }
       this.emit()
-      complete()
+      // Mic stays alive for barge-in while the browser voice speaks.
+      t.ask()
+      t.speak(text, { rate: opts?.rate ?? 1.0, lang: language, onEnd: complete })
+      // Never let a browser voice that fails to fire `onend` wedge the loop.
+      this.later(() => complete(), 20000)
     }
 
+    let settled = false
+    const timer = window.setTimeout(() => {
+      if (settled) return
+      settled = true
+      fallbackToBrowser('request-timeout')
+    }, 12000)
+    this.timers.push(timer)
     api
       .fatigueTTS(text, language)
       .then((res) => {
-        if (!this.deps.isActive()) return
-        if (res.audio_base64 && (res.source === 'sarvam' || res.source === 'elevenlabs')) {
-          this.deps.emitEvent({ event_type: 'tts_started', transcript: text, language }).catch(() => {})
+        if (settled) return
+        settled = true
+        if (seq !== this.ttsSeq || done) return
+        if (!this.deps.isActive()) {
+          complete()
+          return
+        }
+        if (
+          res.audio_base64 &&
+          (res.source === 'sarvam' || res.source === 'elevenlabs')
+        ) {
+          this.deps
+            .emitEvent({ event_type: 'tts_started', transcript: text, language })
+            .catch(() => {})
           // Mic stays alive through playback — MIC and TTS are separate
           // lifecycles. t.ask() re-arms listening for barge-in immediately.
           t.ask()
-          t.playRemoteAudio(res.audio_base64, res.format, complete)
+          t.playRemoteAudio(
+            res.audio_base64,
+            res.format,
+            complete,
+            () => fallbackToBrowser('playback-failed'),
+          )
           return
         }
-        onTtsFailure(res.source ? `unexpected-provider:${res.source}` : 'no-audio')
+        fallbackToBrowser(res.source ? `unexpected-provider:${res.source}` : 'no-audio')
       })
-      .catch(() => onTtsFailure('request-failed'))
+      .catch(() => {
+        if (settled) return
+        settled = true
+        fallbackToBrowser('request-failed')
+      })
   }
 
   /** Driver began speaking while we were talking — interrupt TTS.
@@ -374,6 +432,7 @@ export class ConversationManager {
   private bargeIn() {
     if (!this.speaking) return
     const t = this.deps.transport()
+    this.ttsSeq += 1
     this.speaking = false
     this.disarmBargeIn()
     this.currentTtsText = ''
@@ -410,8 +469,9 @@ export class ConversationManager {
     this.transcript = ''
     this.lastLatency = null
     this.elapsed = 0
-    // The response-latency clock starts only once Sarvam has FINISHED
-    // speaking — TTS synthesis + playback time must never count against the
+    this.noResponseCount = 0
+    // The response-latency clock starts only once TTS has FINISHED
+    // speaking — synthesis + playback time must never count against the
     // driver. Until then the timer is 0 (no timeout can fire early either).
     this.questionStartRef = 0
     this.promptIdRef = Math.random().toString(36).slice(2, 10)
@@ -447,6 +507,30 @@ export class ConversationManager {
     this.startWaitingTimer()
   }
 
+  /** Re-prompt once after silence (keeps the retry counter so a second
+   *  silence escalates instead of looping forever). */
+  private issueRetryPrompt(q: string) {
+    if (!this.deps.isActive()) return
+    this.questionSource = 'scripted'
+    this.question = q
+    this.transcript = ''
+    this.elapsed = 0
+    this.questionStartRef = 0
+    this.promptIdRef = Math.random().toString(36).slice(2, 10)
+    this.setPhase('waiting')
+    this.pushTurn('routiq', q)
+    this.emit()
+    this.speakText(q, {
+      rate: 1.0,
+      onComplete: () => {
+        if (!this.deps.isActive()) return
+        this.questionStartRef = performance.now()
+        if (this.phase === 'waiting') this.startWaitingTimer()
+      },
+    })
+    this.startWaitingTimer()
+  }
+
   private startWaitingTimer() {
     if (this.waitingInterval != null) window.clearInterval(this.waitingInterval)
     this.waitingInterval = window.setInterval(() => {
@@ -479,7 +563,11 @@ export class ConversationManager {
     if (!this.deps.isActive()) return
     this.languagePromptActive = true
     this.languageAttempts = 0
-    this.issuePrompt(languagePrompt(this.language), 'scripted')
+    // First turn proactively introduces Routiq, then asks the language.
+    this.issuePrompt(
+      this.languageAttempts === 0 ? openingPrompt(this.language) : languagePrompt(this.language),
+      'scripted',
+    )
     if (this.deps.mode() === 'demo') {
       // Deterministic demo: the simulated driver always picks the current
       // language, so the scripted arc proceeds on schedule.
@@ -540,8 +628,14 @@ export class ConversationManager {
     this.speakText(introFor(this.language), {
       onComplete: () => {
         if (!this.deps.isActive()) return
-        if (this.deps.mode() === 'demo') this.startDemo()
-        else void this.askQuestion()
+        if (this.deps.mode() === 'demo') {
+          this.startDemo()
+        } else {
+          // Accept a driver-initiated turn immediately while the first
+          // proactive check-in is being chosen.
+          this.setPhase('quiet')
+          void this.askQuestion()
+        }
       },
     })
   }
@@ -558,10 +652,13 @@ export class ConversationManager {
     if (!this.deps.isActive() || this.deps.mode() === 'demo') return
     if (this.musicConsent === 'pending') return
     if (this.phase === 'waiting' || this.phase === 'analyzing' || this.phase === 'starting') return
+    if (this.speaking || this.handlingTurn) return
     // Never prompt before the cooldown is up — long quiet periods are by design.
     if (this.nextPromptAt != null && Date.now() < this.nextPromptAt) return
     const { text, source } = await this.pickQuestion()
     if (!this.deps.isActive()) return
+    const phaseNow = this.getPhase()
+    if (phaseNow === 'waiting' || phaseNow === 'analyzing' || this.speaking || this.handlingTurn) return
     this.issuePrompt(text, source)
   }
 
@@ -578,21 +675,26 @@ export class ConversationManager {
       if (this.musicConsent === 'pending') return
       if (this.nextPromptAt == null || Date.now() < this.nextPromptAt) return
       if (!this.deps.getDriver().audio_healthy) return
+      if (this.speaking || this.handlingTurn) return
       void this.askQuestion()
     }, 2000)
   }
 
   // ------------------------------------------------------------- alert
-  private enterAlert() {
+  private enterAlert(message: string = CRITICAL_MESSAGE) {
     if (!this.deps.isActive()) return
     const t = this.deps.transport()
+    this.ttsSeq += 1
     t?.stopListening()
     t?.stopSpeaking()
     this.clearTimers()
     this.clearDemoTimers()
+    this.disarmBargeIn()
+    this.speaking = false
+    this.handlingTurn = false
     this.setPhase('alert')
     t?.alert()
-    this.speakText(CRITICAL_MESSAGE)
+    if (this.ttsEnabled) this.speakText(message)
   }
 
   // ------------------------------------------------------------- respond
@@ -602,11 +704,22 @@ export class ConversationManager {
    * DRIVER-INITIATED turn — a first-class path, handled via the chat API.
    */
   private onDriverSpeech(text: string, confidence?: number, latencySecondsOverride?: number) {
-    if (!this.deps.isActive() || this.phase === 'analyzing' || this.handlingTurn) return
+    if (!this.deps.isActive() || this.handlingTurn) return
+    if (
+      this.phase === 'analyzing' ||
+      this.phase === 'alert' ||
+      this.phase === 'starting' ||
+      this.phase === 'intro' ||
+      this.phase === 'idle' ||
+      this.phase === 'paused'
+    ) {
+      return
+    }
     this.handlingTurn = true
     const t = this.deps.transport()
     t?.stopListening()
     this.clearTimers()
+    this.noResponseCount = 0
 
     const latency =
       latencySecondsOverride ??
@@ -655,8 +768,8 @@ export class ConversationManager {
         simulated: !text,
       })
       .then((d) => {
-        if (!this.deps.isActive()) return
         this.handlingTurn = false
+        if (!this.deps.isActive()) return
         // Risk-adaptive pacing: healthy responses earn a long quiet period;
         // degraded states shorten it. Never conflated with response latency.
         this.nextPromptAt = Date.now() + promptIntervalFor(d.state, this.deps.thresholds()) * 1000
@@ -665,8 +778,8 @@ export class ConversationManager {
         // music consent: only an explicit YES starts music
         const wasMusicOffer = this.musicConsent === 'pending'
         if (wasMusicOffer) {
-          const intent = classifyMusicIntent(text || '')
-          if (intent === 'yes') {
+          const musicIntent = classifyMusicIntent(text || '')
+          if (musicIntent === 'yes') {
             this.musicConsent = 'accepted'
             this.deps.emitEvent({ event_type: 'music_permission_granted' }).catch(() => {})
             this.deps.emitEvent({ event_type: 'music_started' }).catch(() => {})
@@ -692,24 +805,38 @@ export class ConversationManager {
         // A real acknowledgement references what the driver SAID rather than
         // a canned line — AI-first, scripted pool as fallback.
         if (!wasMusicOffer) {
-          this.acknowledgeResponse(text, d.state, this.ackSeed++)
+          void this.acknowledgeResponse(text, d.state, this.ackSeed++)
         }
+      })
+      .catch(() => {
+        this.handlingTurn = false
+        if (this.deps.isActive()) this.setPhase('quiet')
       })
   }
 
   // --------------------------------------------- response acknowledgements
   /**
-   * Reply to a driver's check-in response. AI-first so the passenger
-   * references what the driver actually said ("good to hear — hope the
-   * traffic eases up") instead of cycling five canned lines; falls back to
-   * the scripted pool on timeout / AI-unavailable so the loop never stalls.
+   * Reply to a driver's check-in response. The backend classifies the reply
+   * (fatigue disclosure / place / destination / emergency / ...) and returns
+   * a deterministic or AI reply plus an action proposal. Generic healthy
+   * replies keep the warm scripted acknowledgement pool when AI is absent;
+   * safety / place / destination intents ALWAYS speak the server reply even
+   * when its source is "scripted" (the deterministic safety wording).
    * The caller already re-entered 'quiet' — this only speaks.
    */
   private async acknowledgeResponse(text: string, state: DriverRiskState, seed: number) {
     if (!this.deps.isActive()) return
+    const localIntent = classifyIntentClient(text)
     const scripted = scriptedReply(state, seed)
-    if (this.aiEnabled && this.aiAvailable && this.deps.mode() === 'live') {
-      const ai = await Promise.race([
+    let reply: string | null = null
+    let handledAction = false
+
+    // Always give the backend the driver's reply when AI voice is enabled:
+    // deterministic safety rules, destination answers and live place/rest
+    // search must work even when Groq itself is unavailable (aiAvailable
+    // only gates proactive AI-generated prompts, not backend rules).
+    if (this.aiEnabled && this.deps.mode() === 'live') {
+      const res = await Promise.race([
         api
           .fatigueChat({
             intent: 'reply',
@@ -722,22 +849,78 @@ export class ConversationManager {
             language: this.language,
             road_context: this.deps.roadContext(),
           })
-          .then((r) => (r.source !== 'scripted' ? r.reply : null)),
-        new Promise<string | null>((res) => this.later(() => res(null), 1500)),
+          .catch(() => null),
+        new Promise<null>((res) => this.later(() => res(null), 7000)),
       ])
-      // The caller re-enters 'quiet' synchronously, so this speaks while quiet.
-      // If the driver already started a NEW turn, don't talk over them.
-      if (ai && this.deps.isActive() && this.phase === 'quiet' && !this.speaking) {
-        this.pushTurn('routiq', ai)
+      // A new driver-initiated turn may have started while the reply request
+      // was in flight — only the still-quiet turn may consume its result.
+      if (res && this.deps.isActive() && this.phase === 'quiet') {
+        if (res.language && res.language !== this.language) {
+          this.setLanguage(res.language)
+          this.deps
+            .emitEvent({ event_type: 'language_changed', language: res.language, transcript: text })
+            .catch(() => {})
+        }
+        this.lastIntent = res.intent || localIntent
+        this.lastAction = res.action ?? null
+        this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
         this.emit()
-        this.speakText(ai)
-        return
+        if (res.action?.type === 'emergency') {
+          this.deps.onEmergency()
+          return
+        }
+        if (res.action?.type === 'music_request') {
+          this.later(() => this.offerMusic(), 300)
+          return
+        }
+        const meaningful =
+          Boolean(res.action) ||
+          (res.intent !== 'RESPONSE' &&
+            res.intent !== 'GENERAL_CONVERSATION' &&
+            res.intent !== 'PROACTIVE_CHECKIN')
+        if (meaningful) {
+          reply = res.reply || scriptedForIntent(res.intent, '')
+          handledAction = true
+        } else if (res.source !== 'scripted' && res.reply) {
+          reply = res.reply
+        }
       }
     }
-    if (scripted && this.deps.isActive() && this.phase === 'quiet' && !this.speaking) {
-      this.pushTurn('routiq', scripted)
+
+    if (!reply && !handledAction) {
+      this.lastIntent = localIntent
+      this.lastAction = null
       this.emit()
-      this.speakText(scripted)
+      if (localIntent === 'EMERGENCY') {
+        this.deps.onEmergency()
+        return
+      }
+      if (localIntent === 'MUSIC_REQUEST') {
+        this.later(() => this.offerMusic(), 300)
+        return
+      }
+      if (localIntent === 'FATIGUE_DISCLOSURE') {
+        reply = fatigueReply(fatigueSeverityClient(text))
+        this.lastAction = {
+          type: 'fatigue_check',
+          severity: fatigueSeverityClient(text) ?? 'tired',
+        }
+        this.emit()
+      } else if (localIntent === 'DESTINATION_QUERY') {
+        reply =
+          destinationReplyFromContext(this.deps.roadContext()) ??
+          scriptedForIntent(localIntent, '')
+      } else if (localIntent !== 'GENERAL_CONVERSATION' && localIntent !== 'RESPONSE') {
+        reply = scriptedForIntent(localIntent, '')
+      } else {
+        reply = scripted
+      }
+    }
+
+    if (reply && this.deps.isActive() && this.phase === 'quiet' && !this.speaking) {
+      this.pushTurn('routiq', reply)
+      this.emit()
+      this.speakText(reply)
     }
   }
 
@@ -769,6 +952,7 @@ export class ConversationManager {
   private async driverInitiatedFlow(transcript: string) {
     this.setPhase('analyzing')
     this.lastLatency = null
+    this.noResponseCount = 0
     this.transcript = transcript
 
     // client-side intent (fast) + language switch detection
@@ -832,7 +1016,11 @@ export class ConversationManager {
       this.speakText(reply, { onComplete: returnToListening })
     } catch {
       if (!this.deps.isActive()) return
-      const reply = scriptedForIntent(intent, "I'm here. Ask me about the road ahead whenever you need.")
+      const reply =
+        (intent === 'DESTINATION_QUERY'
+          ? destinationReplyFromContext(this.deps.roadContext())
+          : null) ??
+        scriptedForIntent(intent, "I'm here. Ask me about the road ahead whenever you need.")
       this.pushTurn('routiq', reply)
       this.emit()
       this.speakText(reply, { onComplete: returnToListening })
@@ -840,8 +1028,16 @@ export class ConversationManager {
   }
 
   // ------------------------------------------------------------- timeout
+  /**
+   * No response within the wait window. Silence is NEVER treated as alertness:
+   *   1st miss -> one audible retry, then listen again;
+   *   2nd miss -> audible pull-over warning (and escalation overlay when the
+   *                engine reaches HIGH_CONCERN).
+   * A microphone/audio failure is handled separately by the engine and never
+   * escalates as fatigue.
+   */
   private handleTimeout() {
-    if (!this.deps.isActive() || this.phase === 'analyzing') return
+    if (!this.deps.isActive() || this.phase !== 'waiting') return
     if (this.languagePromptActive) {
       // The driver never answered the language question. That silence is NOT
       // a fatigue signal — fall back to the current/saved language and start
@@ -861,6 +1057,7 @@ export class ConversationManager {
       label: 'No response',
       transcript: '(no speech detected)',
     }
+    const attempt = ++this.noResponseCount
     this.deps
       .emitEvent({ event_type: 'silence_timeout', prompt_id: this.promptIdRef, simulated: true })
       .then((d) => {
@@ -875,29 +1072,44 @@ export class ConversationManager {
         }
         this.emit()
 
-        const continueAfterNudge = () => {
-          if (!this.deps.isActive()) return
-          if (d.state === 'HIGH_CONCERN') {
-            this.later(() => this.enterAlert(), 900)
-            return
-          }
-          // back to quiet monitoring — the risk-adaptive scheduler owns pacing
+        // A broken microphone is an audio failure, not evidence of fatigue.
+        if (!d.audio_healthy) {
+          this.lastAction = { type: 'mic_unavailable' }
+          this.emit()
           this.setPhase('quiet')
+          return
         }
 
-        if (this.ttsEnabled && d.audio_healthy) {
-          const nudge =
-            d.state === 'ELEVATED'
-              ? "You've been quiet. Hey, are you still with me?"
-              : d.state === 'ATTENTION'
-                ? 'You okay out there?'
-                : null
-          if (nudge) {
-            this.speakText(nudge, { onComplete: continueAfterNudge })
-            return
-          }
+        if (attempt <= 1) {
+          // One audible retry before escalating; the driver gets a fresh
+          // response window and a response here cancels escalation.
+          this.issueRetryPrompt(NO_RESPONSE_RETRY)
+          return
         }
-        continueAfterNudge()
+
+        // Second consecutive miss: escalate with an audible pull-over warning.
+        this.deps
+          .emitEvent({
+            event_type: 'intervention_triggered',
+            transcript: NO_RESPONSE_WARNING,
+          })
+          .catch(() => {})
+        if (d.state === 'HIGH_CONCERN') {
+          this.enterAlert(NO_RESPONSE_WARNING)
+          return
+        }
+        if (this.ttsEnabled) {
+          // Back to quiet monitoring (mic re-armed for barge-in); the spoken
+          // warning plays while the risk-adaptive scheduler is held by
+          // `speaking` / future `nextPromptAt`.
+          this.setPhase('quiet')
+          this.speakText(NO_RESPONSE_WARNING)
+        } else {
+          this.setPhase('quiet')
+        }
+      })
+      .catch(() => {
+        if (this.deps.isActive()) this.setPhase('quiet')
       })
   }
 
@@ -944,15 +1156,26 @@ export class ConversationManager {
   // ----------------------------------------------------------- lifecycle
   start(mode: 'live' | 'demo') {
     if (this.deps.isActive()) return
+    this.clearTimers()
+    this.clearDemoTimers()
+    this.handlingTurn = false
+    this.noResponseCount = 0
+    this.ttsSeq += 1
+    this.speaking = false
     this.deps.setMode(mode)
     this.deps.setActive(true)
     this.deps.setSessionStart(performance.now())
     this.nextPromptAt = Date.now()
+    this.aiAvailable = null
     this.deps.transport()?.start()
     this.musicConsent = 'idle'
     this.history = []
     this.turnCount = 0
     this.lastLatency = null
+    this.lastIntent = ''
+    this.lastAction = null
+    this.languagePromptActive = false
+    this.languageAttempts = 0
     this.setPhase('starting')
     this.startCooldownLoop()
     this.startCheckInScheduler()
@@ -1006,6 +1229,10 @@ export class ConversationManager {
 
   stop() {
     this.deps.setActive(false)
+    this.ttsSeq += 1
+    this.speaking = false
+    this.handlingTurn = false
+    this.noResponseCount = 0
     this.deps.transport()?.stopListening()
     this.deps.transport()?.stopSpeaking()
     this.deps.transport()?.stop()
@@ -1013,6 +1240,7 @@ export class ConversationManager {
     this.clearDemoTimers()
     this.disarmBargeIn()
     this.currentTtsText = ''
+    this.lastTtsEndAt = 0
     this.setPhase('idle')
     this.deps.setSessionId('')
     this.deps.setSessionStart(null)
@@ -1020,23 +1248,33 @@ export class ConversationManager {
     this.musicConsent = 'idle'
     this.history = []
     this.lastLatency = null
+    this.lastIntent = ''
+    this.lastAction = null
     this.languagePromptActive = false
     this.languageAttempts = 0
   }
 
   pause() {
     this.deps.setActive(false)
+    this.ttsSeq += 1
+    this.speaking = false
+    this.handlingTurn = false
     this.deps.transport()?.stopListening()
     this.deps.transport()?.stopSpeaking()
     this.clearTimers()
     this.clearDemoTimers()
     this.disarmBargeIn()
     this.currentTtsText = ''
+    this.lastTtsEndAt = 0
     this.setPhase('paused')
   }
 
   resume() {
     if (this.deps.isActive()) return
+    this.clearTimers()
+    this.clearDemoTimers()
+    this.handlingTurn = false
+    this.noResponseCount = 0
     this.deps.setActive(true)
     if (this.deps.mode() === 'demo') {
       this.deps.setSessionStart(performance.now())
@@ -1046,26 +1284,42 @@ export class ConversationManager {
       this.startDemo()
       return
     }
+    this.nextPromptAt = Date.now()
     this.deps.transport()?.start()
     this.setPhase('quiet')
     this.startCheckInScheduler()
-    this.askQuestion()
+    void this.askQuestion()
   }
 
   recover() {
+    this.clearTimers()
+    this.clearDemoTimers()
+    this.ttsSeq += 1
+    this.speaking = false
+    this.handlingTurn = false
+    this.noResponseCount = 0
+    this.disarmBargeIn()
+    this.currentTtsText = ''
+    this.lastTtsEndAt = 0
+    this.lastLatency = null
+    this.lastIntent = ''
+    this.lastAction = null
+    this.musicConsent = 'idle'
+    this.nextPromptAt = Date.now()
     this.deps.setActive(true)
     this.deps.emitEvent({ event_type: 'reset' }).catch(() => {})
-    this.nextPromptAt = Date.now() + 2000
-    this.lastLatency = null
-    this.musicConsent = 'idle'
-    this.setPhase('intro')
-    this.startCheckInScheduler()
     if (this.deps.mode() === 'demo') {
       this.deps.setSessionStart(performance.now())
-      this.later(() => this.startDemo(), 1000)
-    } else {
-      this.later(() => this.askQuestion(), 1000)
+      this.setPhase('intro')
+      this.startDemo()
+      return
     }
+    this.deps.transport()?.start()
+    // Re-enter quiet monitoring immediately and issue a fresh check-in; the
+    // response window starts after the prompt's TTS completes.
+    this.setPhase('quiet')
+    this.startCheckInScheduler()
+    void this.askQuestion()
   }
 
   // ------------------------------------------------------------ controls
@@ -1100,7 +1354,12 @@ export class ConversationManager {
 
   setTts(on: boolean) {
     this.ttsEnabled = on
-    if (!on) this.deps.transport()?.stopSpeaking()
+    if (!on) {
+      this.ttsSeq += 1
+      this.speaking = false
+      this.deps.transport()?.stopSpeaking()
+      this.emit()
+    }
   }
 
   setAi(on: boolean) {
@@ -1131,9 +1390,17 @@ export class ConversationManager {
     if (this.phase === 'waiting') this.handleTimeout()
   }
 
-  /** Push-to-talk: explicitly start a driver-initiated turn. */
+  /** Push-to-talk: explicitly ask the transport to start/restart capture. */
   pushToTalk() {
-    if (!this.deps.isActive() || this.phase === 'waiting') return
+    if (
+      !this.deps.isActive() ||
+      this.phase === 'analyzing' ||
+      this.phase === 'alert' ||
+      this.phase === 'idle' ||
+      this.phase === 'paused'
+    ) {
+      return
+    }
     this.deps.transport()?.ask()
   }
 

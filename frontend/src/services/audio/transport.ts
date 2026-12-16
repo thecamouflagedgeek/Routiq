@@ -55,10 +55,16 @@ export interface AudioTransport {
   ask(): void
   setLanguage(language: string): void
   stopListening(): void
-  speak(text: string, opts?: { rate?: number; onEnd?: () => void }): void
-  /** Play pre-synthesized audio (Sarvam TTS base64) instead of browser TTS.
-   *  stopSpeaking() also stops any remote audio (barge-in). */
-  playRemoteAudio(base64: string, format: string, onEnd?: () => void): void
+  speak(text: string, opts?: { rate?: number; onEnd?: () => void; lang?: string }): void
+  /** Play pre-synthesized audio (server TTS base64) instead of browser TTS.
+   *  stopSpeaking() also stops any remote audio (barge-in). onError fires if
+   *  playback cannot start (autoplay block / decode error). */
+  playRemoteAudio(
+    base64: string,
+    format: string,
+    onEnd?: () => void,
+    onError?: () => void,
+  ): void
   stopSpeaking(): void
   /** Music is an optional INTERVENTION. It plays ONLY after explicit driver
    *  consent — never on session start, fatigue, silence, or demo start. */
@@ -74,10 +80,10 @@ export interface AudioTransport {
 
 /** Map browser SpeechRecognition error codes onto Sleep Drive event types. */
 export function classifyRecognitionError(code: string): 'microphone_error' | 'asr_error' | null {
-  if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
+  if (code === 'microphone_error' || code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
     return 'microphone_error'
   }
-  if (code === 'network' || code === 'aborted' || code === 'language-not-supported' || code === 'bad-grammar' || code === 'restart-failed') {
+  if (code === 'asr_error' || code === 'network' || code === 'aborted' || code === 'language-not-supported' || code === 'bad-grammar' || code === 'restart-failed') {
     return 'asr_error'
   }
   // 'no-speech' is NOT an error — the silence timer decides what it means.
@@ -89,8 +95,22 @@ export function classifyRecognitionError(code: string): 'microphone_error' | 'as
 // ---------------------------------------------------------------------------
 
 export class AudioPlaybackManager {
-  private queue: Array<{ kind: 'browser' | 'remote'; text?: string; base64?: string; format?: string; rate?: number; onEnd?: () => void }> = []
-  private active: { kind: 'browser' | 'remote'; handle: SpeechSynthesisUtterance | HTMLAudioElement | null; onEnd?: () => void } | null = null
+  private queue: Array<{
+    kind: 'browser' | 'remote'
+    text?: string
+    base64?: string
+    format?: string
+    rate?: number
+    lang?: string
+    onEnd?: () => void
+    onError?: () => void
+  }> = []
+  private active: {
+    kind: 'browser' | 'remote'
+    handle: SpeechSynthesisUtterance | HTMLAudioElement | null
+    onEnd?: () => void
+    onError?: () => void
+  } | null = null
   private audioContext: AudioContext | null = null
   private started = false
 
@@ -99,40 +119,62 @@ export class AudioPlaybackManager {
     const Ctor = window.AudioContext || (window as any).webkitAudioContext
     if (!Ctor) return null
     if (!this.audioContext) this.audioContext = new Ctor()
-    if (this.audioContext.state === 'suspended') void this.audioContext.resume()
+    if (this.audioContext.state === 'suspended') {
+      void this.audioContext.resume().catch(() => {})
+    }
     return this.audioContext
   }
 
   start() {
     this.started = true
-    this.ensureAudioContext()
+    // Must be called from the user's Start gesture so later TTS playback is
+    // allowed by autoplay policies.
+    const ctx = this.ensureAudioContext()
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {})
+    }
     initVoices()
   }
 
   stop() {
     this.started = false
     this.queue = []
-    if (this.active?.kind === 'remote' && this.active.handle instanceof HTMLAudioElement) {
-      this.active.handle.pause()
-    }
+    const current = this.active
     this.active = null
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+    if (current?.kind === 'remote' && current.handle instanceof HTMLAudioElement) {
+      current.handle.pause()
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
     if (this.audioContext && this.audioContext.state !== 'closed') {
       void this.audioContext.close().catch(() => {})
       this.audioContext = null
     }
   }
 
-  private finishCurrent() {
+  private finishCurrent(kind: 'end' | 'error' = 'end') {
     const current = this.active
     this.active = null
-    current?.onEnd?.()
+    if (!current) return
+    if (kind === 'error') current.onError?.()
+    else current.onEnd?.()
+    // A callback may have enqueued/started something (e.g. TTS fallback).
+    if (this.active) return
     const next = this.queue.shift()
-    if (!next) return
-    this.play(next)
+    if (next) this.play(next)
   }
 
-  private play(item: { kind: 'browser' | 'remote'; text?: string; base64?: string; format?: string; rate?: number; onEnd?: () => void }) {
+  private play(item: {
+    kind: 'browser' | 'remote'
+    text?: string
+    base64?: string
+    format?: string
+    rate?: number
+    lang?: string
+    onEnd?: () => void
+    onError?: () => void
+  }) {
     if (!this.started) {
       item.onEnd?.()
       return
@@ -140,7 +182,7 @@ export class AudioPlaybackManager {
     this.ensureAudioContext()
     if (item.kind === 'browser') {
       if (!('speechSynthesis' in window)) {
-        item.onEnd?.()
+        item.onError?.()
         return
       }
       const text = (item.text ?? '').trim()
@@ -150,38 +192,67 @@ export class AudioPlaybackManager {
       }
       const utter = new SpeechSynthesisUtterance(text)
       utter.rate = item.rate ?? 1.0
-      utter.onend = () => {
-        this.finishCurrent()
+      if (item.lang) utter.lang = item.lang
+      let done = false
+      const finish = (kind: 'end' | 'error') => {
+        if (done) return
+        done = true
+        if (this.active?.handle === utter) this.finishCurrent(kind)
       }
-      utter.onerror = () => {
-        this.finishCurrent()
-      }
-      this.active = { kind: 'browser', handle: utter, onEnd: item.onEnd }
+      utter.onend = () => finish('end')
+      utter.onerror = () => finish('error')
+      this.active = { kind: 'browser', handle: utter, onEnd: item.onEnd, onError: item.onError }
       window.speechSynthesis.cancel()
       window.speechSynthesis.speak(utter)
       return
     }
     const mime = item.format === 'mp3' ? 'audio/mpeg' : 'audio/wav'
-    const audio = new Audio(`data:${mime};base64,${item.base64 ?? ''}`)
-    audio.onended = () => {
-      this.finishCurrent()
+    let audio: HTMLAudioElement
+    try {
+      audio = new Audio(`data:${mime};base64,${item.base64 ?? ''}`)
+    } catch {
+      item.onError?.()
+      return
     }
-    audio.onerror = () => {
-      this.finishCurrent()
+    // Register active BEFORE play(): a rejection handler may fire in the same
+    // microtask turn and must find the current item.
+    this.active = { kind: 'remote', handle: audio, onEnd: item.onEnd, onError: item.onError }
+    let done = false
+    const finish = (kind: 'end' | 'error') => {
+      if (done) return
+      done = true
+      if (this.active?.handle === audio) this.finishCurrent(kind)
     }
-    audio.play().catch(() => {
-      this.finishCurrent()
-    })
-    this.active = { kind: 'remote', handle: audio, onEnd: item.onEnd }
+    audio.onended = () => finish('end')
+    audio.onerror = () => finish('error')
+    try {
+      const p = audio.play()
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => finish('error'))
+      }
+    } catch {
+      finish('error')
+    }
   }
 
-  enqueue(item: { kind: 'browser' | 'remote'; text?: string; base64?: string; format?: string; rate?: number; onEnd?: () => void }) {
+  enqueue(item: {
+    kind: 'browser' | 'remote'
+    text?: string
+    base64?: string
+    format?: string
+    rate?: number
+    lang?: string
+    onEnd?: () => void
+    onError?: () => void
+  }) {
     this.queue.push(item)
     if (!this.active) this.play(this.queue.shift()!)
   }
 
   interrupt() {
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
     const current = this.active
     this.active = null
     if (current?.kind === 'remote' && current.handle instanceof HTMLAudioElement) {
@@ -291,7 +362,7 @@ export function createBrowserAudioTransport(): AudioTransport {
   return {
     name: 'browser',
     get supported() {
-      return hasSpeechRecognition()
+      return hasSpeechRecognition() || Boolean(navigator.mediaDevices?.getUserMedia)
     },
     start() {
       if (started) return
@@ -345,12 +416,31 @@ export function createBrowserAudioTransport(): AudioTransport {
       setStatus({ listening: false })
     },
     speak(text, opts) {
-      if (!started) return
-      playback.enqueue({ kind: 'browser', text, rate: opts?.rate, onEnd: () => { setStatus({ speaking: false }); opts?.onEnd?.() } })
+      if (!started) {
+        opts?.onEnd?.()
+        return
+      }
+      playback.enqueue({
+        kind: 'browser',
+        text,
+        rate: opts?.rate,
+        lang: opts?.lang,
+        onEnd: () => {
+          setStatus({ speaking: false })
+          opts?.onEnd?.()
+        },
+        onError: () => {
+          setStatus({ speaking: false })
+          opts?.onEnd?.()
+        },
+      })
       setStatus({ speaking: true })
     },
-    playRemoteAudio(base64, format, onEnd) {
-      if (!started) return
+    playRemoteAudio(base64, format, onEnd, onError) {
+      if (!started) {
+        onEnd?.()
+        return
+      }
       playback.enqueue({
         kind: 'remote',
         base64,
@@ -358,6 +448,10 @@ export function createBrowserAudioTransport(): AudioTransport {
         onEnd: () => {
           setStatus({ speaking: false })
           onEnd?.()
+        },
+        onError: () => {
+          setStatus({ speaking: false })
+          onError?.()
         },
       })
       setStatus({ speaking: true })
