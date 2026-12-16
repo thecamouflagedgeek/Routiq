@@ -36,6 +36,7 @@ import { api } from "../services/api";
 import type {
   Hazard,
   HazardType,
+  JourneyState,
   Place,
   RiskLevel,
   RoadContext,
@@ -44,6 +45,25 @@ import type {
 } from "../types";
 
 type PickMode = "start" | "end" | "hazard" | null;
+
+interface StoredJourney {
+  state: JourneyState
+  route: RouteResponse | null
+}
+
+function readStoredJourney(): StoredJourney | null {
+  try {
+    const raw = localStorage.getItem("roadsafe.activeJourney")
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as StoredJourney | JourneyState
+    const state = (parsed as { state?: JourneyState }).state ?? (parsed as JourneyState)
+    if (!state || typeof state.session_id !== "string") return null
+    const route = (parsed as { route?: RouteResponse | null }).route ?? null
+    return { state, route }
+  } catch {
+    return null
+  }
+}
 
 /* ------------------------------------------------------------------ *
  * Mockup palette (reference design)
@@ -404,6 +424,8 @@ export function Dashboard({
     hazard: Hazard;
     distance_m: number;
   } | null>(null);
+  const [activeJourney, setActiveJourney] = useState<StoredJourney | null>(null);
+  const [journeyError, setJourneyError] = useState<string | null>(null);
   // Hazard ids that already fired their proximity popup this drive.
   const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const mapRef = useRef<L.Map | null>(null);
@@ -604,6 +626,7 @@ export function Dashboard({
       duration_min: route.duration_min,
       lat: anchor.lat,
       lon: anchor.lon,
+      gps_status: geo.status !== "unknown" ? geo.status : undefined,
       route_start: [route.start[0], route.start[1]],
       route_end: [route.end[0], route.end[1]],
       route_geometry: geometry,
@@ -621,6 +644,7 @@ export function Dashboard({
   }, [
     route,
     geo.position,
+    geo.status,
     sim.phase,
     sim.position,
     sim.progress,
@@ -647,9 +671,47 @@ export function Dashboard({
     }
   }, []);
 
+  const applyStoredJourney = useCallback(
+    (stored: StoredJourney) => {
+      setActiveJourney(stored)
+      setJourneyError(null)
+      if (!stored.route) return
+      setRoute(stored.route)
+      const mid = stored.route.geometry[Math.floor(stored.route.geometry.length / 2)]
+      if (mid) {
+        api.getHazards(mid[0], mid[1], 3000, 8).then(setHazards).catch(() => {})
+      }
+      const temp = stored.state.temporary_destination
+      setStart({
+        label: "Journey start",
+        sublabel: "",
+        lat: stored.route.start[0],
+        lon: stored.route.start[1],
+        city: "",
+      })
+      setEnd({
+        label: temp?.title ?? stored.state.original_destination ?? "Destination",
+        sublabel: "",
+        lat: stored.route.end[0],
+        lon: stored.route.end[1],
+        city: "",
+      })
+      simReset()
+    },
+    [simReset],
+  )
+
+  const initialJourneyLoaded = useRef(false)
   useEffect(() => {
-    loadRoute(DEFAULT_START, DEFAULT_END);
-  }, [loadRoute]);
+    if (initialJourneyLoaded.current) return
+    initialJourneyLoaded.current = true
+    const stored = readStoredJourney()
+    if (stored?.route) {
+      applyStoredJourney(stored)
+    } else {
+      loadRoute(DEFAULT_START, DEFAULT_END)
+    }
+  }, [applyStoredJourney, loadRoute])
 
   useEffect(() => {
     if (initialReport) {
@@ -658,6 +720,46 @@ export function Dashboard({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialReport]);
+
+  const resumeOriginal = useCallback(async () => {
+    if (!activeJourney) return
+    if (!geo.position) {
+      setJourneyError("Enable GPS to resume the original journey.")
+      return
+    }
+    setJourneyError(null)
+    try {
+      const res = await api.journeyResume(
+        activeJourney.state.session_id,
+        geo.position.lat,
+        geo.position.lon,
+      )
+      const nextRoute = res.route_response ?? null
+      setActiveJourney({ state: res.state, route: nextRoute })
+      if (nextRoute) {
+        setRoute(nextRoute)
+        const mid = nextRoute.geometry[Math.floor(nextRoute.geometry.length / 2)]
+        if (mid) {
+          api.getHazards(mid[0], mid[1], 3000, 8).then(setHazards).catch(() => {})
+        }
+        setEnd({
+          label:
+            res.state.temporary_destination?.title ??
+            res.state.original_destination ??
+            "Destination",
+          sublabel: "",
+          lat: nextRoute.end[0],
+          lon: nextRoute.end[1],
+          city: "",
+        })
+      }
+      simReset()
+    } catch (err) {
+      setJourneyError(
+        err instanceof Error ? err.message : "Could not resume the original journey.",
+      )
+    }
+  }, [activeJourney, geo.position, simReset])
 
   const onPickMapLocation = useCallback(
     async (lat: number, lon: number) => {
@@ -866,6 +968,72 @@ export function Dashboard({
           onToggleDark={onToggleDark}
         />
       </div>
+
+      {activeJourney && (
+        <div
+          className="absolute right-3 top-[52px] z-[1050] w-72 rounded-xl p-3 shadow-xl backdrop-blur-md"
+          style={{
+            background: "rgba(20,23,31,0.9)",
+            border: `1px solid ${C.borderStrong}`,
+          }}
+        >
+          <div
+            className="text-[9px] font-extrabold uppercase tracking-widest"
+            style={{ color: C.faint }}
+          >
+            {activeJourney.state.temporary_destination
+              ? "Temporary stop"
+              : "Journey"}
+          </div>
+          <div className="mt-1 truncate text-sm font-black text-white">
+            {activeJourney.state.temporary_destination?.title ??
+              activeJourney.state.original_destination ??
+              "Destination"}
+          </div>
+          <div className="mt-0.5 text-[11px]" style={{ color: C.muted }}>
+            {activeJourney.state.temporary_destination ? (
+              <>
+                To {activeJourney.state.temporary_destination.title}
+                {activeJourney.state.active_route
+                  ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
+                  : ""}
+                {activeJourney.state.stop_status === "arrived" ? " · arrived" : ""}
+                {" · original: "}
+                {activeJourney.state.original_destination ?? "—"}
+              </>
+            ) : (
+              <>
+                Original destination:{" "}
+                {activeJourney.state.original_destination ?? "—"}
+                {activeJourney.state.active_route
+                  ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
+                  : ""}
+              </>
+            )}
+          </div>
+          {activeJourney.state.pending_permanent_change && (
+            <div className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] font-bold text-amber-300">
+              Pending permanent: {activeJourney.state.pending_permanent_change}{" "}
+              — say yes to confirm.
+            </div>
+          )}
+          {activeJourney.state.temporary_destination &&
+            activeJourney.state.stop_status !== "ended" && (
+              <button
+                onClick={resumeOriginal}
+                disabled={!geo.position}
+                className="mt-2 w-full rounded-full bg-white px-3 py-2 text-[11px] font-black text-black disabled:opacity-50"
+              >
+                Resume original journey
+              </button>
+            )}
+          {journeyError && (
+            <div className="mt-2 text-[11px] font-semibold text-red-400">
+              {journeyError}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── Risk-colour legend ── */}
       {route && (

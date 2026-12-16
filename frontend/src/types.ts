@@ -323,6 +323,9 @@ export interface RoadContext {
   lat?: number
   lon?: number
   location_hint?: string
+  /** normalized browser GPS outcome: available | denied | unavailable |
+   *  timeout | unsupported | unknown */
+  gps_status?: string
   route_start?: [number, number]
   route_end?: [number, number]
   route_geometry?: [number, number][]
@@ -335,6 +338,67 @@ export interface RoadContext {
   remaining_min?: number
 }
 
+export interface PlaceResult {
+  title: string
+  address?: string
+  lat?: number | null
+  lon?: number | null
+  rating?: number | null
+  review_count?: number | null
+  types?: string[]
+  open_now?: boolean | null
+  drive_through?: boolean | null
+  distance_km?: number | null
+  route_detour_km?: number | null
+  relevance_score?: number
+  notes?: string[]
+}
+
+export interface RouteSnapshot {
+  start: [number, number]
+  end: [number, number]
+  geometry: [number, number][]
+  distance_km: number
+  duration_min: number
+  overall_score: number
+  overall_risk: string
+  overall_color: string
+  source?: string
+  provider?: string
+  computed_at?: string
+}
+
+/** Original vs temporary journey state. The original destination/route are
+ * never overwritten by a temporary stop; resuming recalculates the original
+ * route from the latest GPS position. */
+export interface JourneyState {
+  session_id: string
+  original_destination?: string | null
+  original_destination_coordinates?: [number, number] | null
+  original_route?: RouteSnapshot | null
+  temporary_destination?: PlaceResult | null
+  temporary_route?: RouteSnapshot | null
+  active_route?: RouteSnapshot | null
+  journey_status: 'original' | 'visiting_stop' | 'resuming'
+  stop_status: 'not_active' | 'en_route' | 'arrived' | 'ended'
+  search_context: PlaceResult[]
+  search_context_query?: string
+  search_context_at?: string
+  pending_permanent_change?: string | null
+  updated_at?: string
+}
+
+export interface JourneyUpdateResponse {
+  reply: string
+  state: JourneyState
+  action: string
+  route?: RouteSnapshot | null
+  route_response?: RouteResponse | null
+  arrived?: boolean
+  error_code?: string | null
+  original_destination_preserved?: boolean
+}
+
 export interface FatigueChatRequest {
   intent: 'question' | 'reply' | 'freeform' | 'driver_initiated'
   session_id?: string
@@ -342,6 +406,9 @@ export interface FatigueChatRequest {
   driver_text?: string
   language?: string
   road_context?: RoadContext | null
+  /** Latest journey snapshot, so a reloaded/reconnected client restores the
+   * original + temporary destinations instead of losing them. */
+  journey?: JourneyState | null
 }
 
 export interface FatigueChatResponse {
@@ -355,6 +422,10 @@ export interface FatigueChatResponse {
     severity?: 'tired' | 'severe'
     fatigue_severity?: 'tired' | 'severe'
   } | null
+  /** Temporary-stop / journey-resumption state from the backend. */
+  journey?: JourneyState | null
+  journey_action?: string | null
+  journey_route?: RouteResponse | null
 }
 
 export interface TTSResponse {

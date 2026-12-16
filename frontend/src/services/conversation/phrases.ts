@@ -260,6 +260,14 @@ export function scriptedForIntent(intent: string, fallbackPrompt: string): strin
       return "Sure — I'll switch."
     case 'PLACE_SEARCH':
       return "I couldn't check live places right now. Please try again in a moment."
+    case 'PLACE_SELECTION':
+      return "Which one would you like? Say the name or the position from the list."
+    case 'RESUME_JOURNEY':
+      return "I couldn't reach the routing service, so I haven't changed your navigation. Check your connection and try again."
+    case 'CANCEL_STOP':
+      return "Okay — I'll cancel the temporary stop and go back to your original destination."
+    case 'DESTINATION_CHANGE':
+      return "What's the new permanent destination? I'll ask you to confirm before replacing your original journey."
     case 'DESTINATION_QUERY':
       return "I don't have an active route with a destination yet, so I can't tell how far you are from your destination."
     case 'RESPONSE':
@@ -327,11 +335,42 @@ export function fatigueSeverityClient(text: string): 'tired' | 'severe' | null {
   return null
 }
 
-const PLACE_RE =
-  /\b(find|search|look(?:ing)? for|show|suggest|recommend|need|want|get me|take me to)\b.*\b(shop|store|restaurant|cafe|coffee|tea|fuel|petrol|diesel|charging|atm|pharmacy|medical|hospital|hotel|motel|parking|washroom|toilet|bakery|dhaba|food|snack|breakfast|lunch|dinner|drive.?through|rest stop|rest area|service area|lay-?by|truck stop)\b|\b(coffee shop|cafe|restaurant|petrol pump|fuel station|charging station|drive.?through|dhaba|pharmacy|atm)\b|\b(rest stop|rest area|service area|lay-?by|truck stop|place to rest|somewhere to (?:stop|rest))\b|\b(open now|nearby|near me|on my route|along my route|ahead on my route)\b|\b(take|need|want)\b.*\b(a\s+)?break\b/
+// Mirrors backend/app/services/intent.py place-search patterns. Category +
+// natural-language request/locative framing (plurals, "on the way",
+// "near my destination", "around here", ...) rather than rigid keywords.
+const PLACE_CATEGORY = String.raw`caf(?:e|é)s?|coffee(?:\s+shops?)?|tea\s*(?:shops?|stalls?)?|chai|restaurants?|dhabas?|eater(?:y|ies)|food(?:\s+(?:joints?|places?))?|snacks?|breakfast|lunch|dinner|meals?|eat(?:ing)?|khana|rest\s+stops?|rest\s+areas?|service\s+areas?|lay-?bys?|truck\s+stops?|places?\s+to\s+(?:rest|stop|eat)|somewhere\s+to\s+(?:rest|stop|eat)|something\s+to\s+eat|anything\s+to\s+eat|petrol\s+pumps?|petrol\s+bunks?|fuel\s+stations?|gas\s+stations?|petrol|diesel|fuel|charging\s+stations?|ev\s+chargers?|chargers?|pharmac(?:y|ies)|medical\s+stores?|chemists?|dawai|atms?|hotels?|motels?|lodges?|parking|washrooms?|toilets?|restrooms?|baker(?:y|ies)|shops?|stores?|supermarkets?|grocer(?:y|ies)|hospitals?|clinics?|drive[\s-]?throughs?`
+const PLACE_REQUEST_VERB = String.raw`find|search(?:ing)?|look(?:ing)?\s+for|show|suggest|recommend|need|want|get\s+me|give\s+me|take\s+me\s+to|where(?:\s+(?:can|could|should|do|is|are|will|might|to))?|grab|stop\s+(?:at|by)|pull\s+over\s+(?:at|by)|do\s+you\s+have|can\s+i\s+get|could\s+i\s+get`
+const PLACE_QUALIFIER = String.raw`nearby|near\s+me|near\s+us|around\s+here|around\s+me|close\s+by|close\s+to\s+(?:me|here)|near\s+(?:my\s+|the\s+|our\s+)?destination|close\s+to\s+(?:my\s+|the\s+|our\s+)?destination|on\s+(?:my\s+|the\s+|our\s+)?(?:route|way)|along\s+(?:my\s+|the\s+|our\s+)?(?:route|way)|ahead(?:\s+on\s+(?:my\s+|the\s+|our\s+)?(?:route|way))?|open\s+now|right\s+now|near\s+[a-z][a-z\s'.-]{1,30}`
+const PLACE_RE = new RegExp(
+  [
+    String.raw`\b(?:${PLACE_REQUEST_VERB})\b.*\b(?:${PLACE_CATEGORY})\b`,
+    String.raw`\b(?:${PLACE_CATEGORY})\b.*\b(?:${PLACE_QUALIFIER})\b`,
+    String.raw`\b(?:${PLACE_QUALIFIER})\b.*\b(?:${PLACE_CATEGORY})\b`,
+    String.raw`^\s*(?:(?:any|some|good|best|are\s+there|is\s+there|do\s+you\s+know|do\s+you\s+have|please|can\s+you|could\s+you|suggest|recommend)\s+)*(?:${PLACE_CATEGORY})\s*(?:please|around|nearby|near\s+me|around\s+here)?\s*[?.!]*\s*$`,
+    String.raw`\b(?:open now|nearby|near me|near us|on my route|along my route|ahead on my route|on the way|along the way|near destination|near my destination)\b`,
+    String.raw`\b(take|need|want|have)\b.*\b(a\s+)?(?:break|rest|nap)\b`,
+    String.raw`\b(hungry|starving)\b`,
+    String.raw`\b(coffee|chai|khana|petrol|dawai|dukaan|hotel)\b.*\b(kahan|paas|aage|dhoondo|dikhao)\b`,
+  ].join('|'),
+)
 
 /** True when the utterance asks for live place/business discovery. */
+const SELECTION_REFERENCE_RE = new RegExp(
+  [
+    String.raw`\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:first|second|third|fourth|fifth|last|\d+(?:st|nd|rd|th)?)\b`,
+    String.raw`\b(?:go there|take me there|let'?s go there|head there|navigate there)\b`,
+    String.raw`\b(?:that|this)\s+(?:one|place|cafe|restaurant|stop|shop)\b`,
+    String.raw`\b(?:that'?s the one|sounds good,? let'?s go|okay,? let'?s go|yes,? let'?s go)\b`,
+  ].join('|'),
+)
+
+/** True when the utterance only points at a previously listed place. */
+export function isPlaceSelectionClient(text: string): boolean {
+  return SELECTION_REFERENCE_RE.test((text || '').toLowerCase())
+}
+
 export function isPlaceSearchClient(text: string): boolean {
+  if (isPlaceSelectionClient(text)) return false
   return PLACE_RE.test((text || '').toLowerCase())
 }
 
@@ -369,6 +408,39 @@ export function classifyIntentClient(text: string): string {
     /\b(hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|english)\b.*\b(mein|me|la|il|le|please)\b/.test(t)
   ) {
     return 'LANGUAGE_SWITCH'
+  }
+  if (
+    /\b(?:resume|continue|go back|head back|return)\b.*\b(?:journey|trip|drive|route|destination|original\s+(?:destination|route|journey))\b/.test(t) ||
+    /\blet'?s\s+(?:continue|resume|go back|head back|keep going|move on)\b/.test(t) ||
+    /\b(?:ready|good|okay|ok|time)\s+to\s+(?:continue|resume|go|leave|move)\b/.test(t) ||
+    /\bresume\s+(?:my\s+)?(?:journey|drive|trip|route|navigation)\b/.test(t) ||
+    /\bcontinue\s+to\s+(?:my|the|our)\s+(?:original\s+)?destination\b/.test(t) ||
+    /\bback\s+to\s+(?:my|the|our)\s+(?:original\s+)?(?:destination|journey|route|trip)\b/.test(t)
+  ) {
+    return 'RESUME_JOURNEY'
+  }
+  if (
+    /\b(?:cancel|skip|forget|dismiss)\s+(?:the\s+|this\s+|my\s+)?(?:temporary\s+)?(?:cafe|cafe\s+stop|restaurant|stop|place|detour|break)\b/.test(t) ||
+    /\b(?:stop|break)\s+(?:is\s+)?(?:cancelled|cancel(?:led)?)\b/.test(t)
+  ) {
+    return 'CANCEL_STOP'
+  }
+  if (
+    /\b(?:change|set|make|update|replace)\b.*\b(?:destination|journey|trip)\b.*\bto\b/.test(t) ||
+    /\bnew\s+(?:permanent\s+)?destination\b/.test(t)
+  ) {
+    return 'DESTINATION_CHANGE'
+  }
+  // Place selections are list references (position/pronoun), never a plain
+  // named destination: a new name may be a permanent destination and is
+  // resolved against the latest search results by the backend.
+  if (
+    /\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:first|second|third|fourth|fifth|last|\d+(?:st|nd|rd|th)?)\b/.test(t) ||
+    /\b(?:go there|take me there|let'?s go there|head there|navigate there)\b/.test(t) ||
+    /\b(?:that|this)\s+(?:one|place|cafe|restaurant|stop|shop)\b/.test(t) ||
+    /\b(?:that'?s the one|sounds good,? let'?s go|okay,? let'?s go|yes,? let'?s go)\b/.test(t)
+  ) {
+    return 'PLACE_SELECTION'
   }
   if (PLACE_RE.test(t)) {
     return 'PLACE_SEARCH'

@@ -74,6 +74,7 @@ const INITIAL_MANAGER_STATE: ManagerState = {
   speaking: false,
   lastIntent: '',
   lastAction: null,
+  journey: null,
 }
 
 export function useFatigue(onGoEmergency?: () => void) {
@@ -296,6 +297,7 @@ export function useFatigue(onGoEmergency?: () => void) {
   const offerMusic = useCallback(() => manager.offerMusic(), [manager])
   const stopMusic = useCallback(() => manager.stopMusic(), [manager])
   const demoReply = useCallback((text?: string) => manager.demoReply(text), [manager])
+  const driverSays = useCallback((text: string) => manager.driverSays(text), [manager])
   const simulateDelayedReply = useCallback(
     (text: string, delayMs: number) => manager.simulateDelayedReply(text, delayMs),
     [manager],
@@ -387,7 +389,9 @@ export function useFatigue(onGoEmergency?: () => void) {
     speaking: managerState.speaking,
     lastIntent: managerState.lastIntent,
     lastAction: managerState.lastAction,
+    journey: managerState.journey,
     setRoadContext,
+    driverSays,
     pushToTalk,
     // controls
     start,

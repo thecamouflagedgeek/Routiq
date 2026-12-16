@@ -97,7 +97,9 @@ import type {
   DriverState,
   FatigueEventType,
   FatigueThresholds,
+  JourneyState,
   RoadContext,
+  RouteResponse,
 } from '../../types'
 
 export interface EventInput {
@@ -160,6 +162,11 @@ export class ConversationManager {
   private speaking = false
   private lastIntent = ''
   private lastAction: ManagerState['lastAction'] = null
+  /** Original vs temporary journey state (backend source of truth). */
+  private journey: JourneyState | null = null
+  /** Last full scored route (for the map); snapshots live in the state. */
+  private storedRoute: RouteResponse | null = null
+  private arrivalPollInterval: number | null = null
   /** dev diagnostics: total turns pushed into history this session */
   private turnCount = 0
   /** the opening language-selection step is active (start of each session) */
@@ -230,11 +237,124 @@ export class ConversationManager {
       speaking: this.speaking,
       lastIntent: this.lastIntent,
       lastAction: this.lastAction,
+      journey: this.journey,
     }
   }
 
   private emit() {
     this.deps.onState(this.snapshot())
+  }
+
+  // ------------------------------------------------------- journey / stops
+  /** Mirror the backend's journey state (and the full active route for the
+   * map) into the manager and persist it for reloads/new sessions. */
+  private syncJourney(
+    next: JourneyState | null | undefined,
+    routeResponse?: RouteResponse | null,
+  ) {
+    if (!next) return
+    this.journey = next
+    if (routeResponse) this.storedRoute = routeResponse
+    try {
+      localStorage.setItem(
+        'roadsafe.activeJourney',
+        JSON.stringify({ state: next, route: this.storedRoute }),
+      )
+    } catch {
+      /* storage unavailable — in-memory journey still works */
+    }
+    this.emit()
+    this.syncArrivalPolling()
+  }
+
+  private loadPersistedJourney() {
+    try {
+      const raw = localStorage.getItem('roadsafe.activeJourney')
+      if (!raw) return
+      const parsed = JSON.parse(raw) as
+        | { state?: JourneyState; route?: RouteResponse | null }
+        | JourneyState
+      const state = (parsed as { state?: JourneyState }).state ?? (parsed as JourneyState)
+      if (state && typeof state.session_id === 'string') {
+        this.journey = state
+        this.storedRoute =
+          (parsed as { route?: RouteResponse | null }).route ?? null
+        this.emit()
+        this.syncArrivalPolling()
+      }
+    } catch {
+      /* noop */
+    }
+  }
+
+  private syncArrivalPolling() {
+    const j = this.journey
+    const active =
+      Boolean(j?.temporary_destination) &&
+      j?.journey_status === 'visiting_stop' &&
+      j?.stop_status !== 'arrived' &&
+      this.deps.mode() === 'live'
+    if (active && this.arrivalPollInterval == null) {
+      this.arrivalPollInterval = window.setInterval(
+        () => void this.checkArrival(),
+        15000,
+      )
+    } else if (!active && this.arrivalPollInterval != null) {
+      window.clearInterval(this.arrivalPollInterval)
+      this.arrivalPollInterval = null
+    }
+  }
+
+  private stopArrivalPolling() {
+    if (this.arrivalPollInterval != null) {
+      window.clearInterval(this.arrivalPollInterval)
+      this.arrivalPollInterval = null
+    }
+  }
+
+  /** Poll live GPS for arrival at the temporary stop. Best-effort and
+   * silent unless the driver has actually arrived; arrival is transition-based
+   * on the backend so the announcement is not repeated. */
+  private async checkArrival() {
+    const j = this.journey
+    if (!this.deps.isActive() || this.deps.mode() === 'demo') return
+    if (!j?.temporary_destination) return
+    if (j.journey_status !== 'visiting_stop' || j.stop_status === 'arrived') return
+    if (this.handlingTurn || this.speaking || this.phase !== 'quiet') return
+    const ctx = this.deps.roadContext()
+    const lat = ctx?.lat
+    const lon = ctx?.lon
+    if (typeof lat !== 'number' || typeof lon !== 'number') return
+    if (ctx?.gps_status && ctx.gps_status !== 'available') return
+    try {
+      const res = await api.journeyArrival({
+        session_id: this.deps.sessionId(),
+        lat,
+        lon,
+        gps_status: ctx?.gps_status,
+      })
+      if (!res?.state) return
+      this.syncJourney(res.state, res.route_response ?? null)
+      if (res.arrived && res.reply) {
+        this.pushTurn('routiq', res.reply)
+        this.emit()
+        this.speakText(res.reply, {
+          onComplete: () => {
+            if (this.phase === 'quiet') this.setPhase('quiet')
+          },
+        })
+      }
+    } catch {
+      /* polling failures never interrupt the drive */
+    }
+  }
+
+  /** Driver-initiated text from a UI control (e.g. the journey banner). */
+  driverSays(text: string) {
+    const t = text.trim()
+    if (!t || !this.deps.isActive() || this.handlingTurn) return
+    if (this.phase === 'waiting' || this.phase === 'analyzing' || this.phase === 'alert') return
+    void this.handleDriverInitiated(t)
   }
 
   private setPhase(p: SleepPhase) {
@@ -848,6 +968,7 @@ export class ConversationManager {
             driver_text: text || undefined,
             language: this.language,
             road_context: this.deps.roadContext(),
+            journey: this.journey ?? undefined,
           })
           .catch(() => null),
         new Promise<null>((res) => this.later(() => res(null), 7000)),
@@ -863,6 +984,7 @@ export class ConversationManager {
         }
         this.lastIntent = res.intent || localIntent
         this.lastAction = res.action ?? null
+        this.syncJourney(res.journey, res.journey_route ?? null)
         this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
         this.emit()
         if (res.action?.type === 'emergency') {
@@ -983,6 +1105,7 @@ export class ConversationManager {
         driver_text: transcript,
         language: this.language,
         road_context: this.deps.roadContext(),
+        journey: this.journey ?? undefined,
       })
       if (!this.deps.isActive()) return
 
@@ -993,6 +1116,7 @@ export class ConversationManager {
       }
       this.lastIntent = res.intent || intent
       this.lastAction = res.action ?? null
+      this.syncJourney(res.journey, res.journey_route ?? null)
       this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
       this.emit()
 
@@ -1171,6 +1295,9 @@ export class ConversationManager {
     this.musicConsent = 'idle'
     this.history = []
     this.turnCount = 0
+    // Restore a temporary stop / original journey from a previous page view
+    // or backend restart before the first turn.
+    this.loadPersistedJourney()
     this.lastLatency = null
     this.lastIntent = ''
     this.lastAction = null
@@ -1238,6 +1365,7 @@ export class ConversationManager {
     this.deps.transport()?.stop()
     this.clearTimers()
     this.clearDemoTimers()
+    this.stopArrivalPolling()
     this.disarmBargeIn()
     this.currentTtsText = ''
     this.lastTtsEndAt = 0

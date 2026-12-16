@@ -53,7 +53,8 @@ export function SleepDrive({
   // "rest stop on my route" and "how far to my destination?" all work here.
   useEffect(() => {
     const base = storedCtxRef.current;
-    if (!base && !geo.position) {
+    const hasStatus = geo.status !== "unknown";
+    if (!base && !geo.position && !hasStatus) {
       setRoadContext(null);
       return;
     }
@@ -62,8 +63,11 @@ export function SleepDrive({
       merged.lat = geo.position.lat;
       merged.lon = geo.position.lon;
     }
+    if (hasStatus) {
+      merged.gps_status = geo.status;
+    }
     setRoadContext(merged);
-  }, [geo.position, setRoadContext]);
+  }, [geo.position, geo.status, setRoadContext]);
 
   const waiting = f.phase === "waiting";
   const analyzing = f.phase === "analyzing";
@@ -90,6 +94,17 @@ export function SleepDrive({
             : f.sttSource === "none"
               ? "Microphone starting…"
               : "Microphone ready — tap the mic to talk.";
+
+  const journey = f.journey
+  const temp = journey?.temporary_destination
+  const showJourney = Boolean(journey?.original_destination || temp)
+  const activeDistance =
+    temp && journey?.active_route?.distance_km != null
+      ? `${journey.active_route.distance_km.toFixed(1)} km`
+      : !temp && journey?.active_route?.distance_km != null
+        ? `${journey.active_route.distance_km.toFixed(1)} km`
+        : null
+  const controlsLocked = waiting || analyzing || critical;
   return (
     <div
       className="min-h-screen pb-24 transition-colors"
@@ -137,6 +152,88 @@ export function SleepDrive({
                 {voiceStatus}
               </span>
             )}
+          </div>
+        )}
+
+        {showJourney && (
+          <div
+            className="mb-3 rounded-2xl border p-3"
+            style={{
+              background: "var(--surface)",
+              borderColor: "var(--border)",
+            }}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div
+                  className="text-[9px] font-black uppercase tracking-[0.18em]"
+                  style={{ color: "var(--text-4)" }}
+                >
+                  {temp
+                    ? journey?.stop_status === "arrived"
+                      ? "Temporary stop · arrived"
+                      : "Temporary stop"
+                    : "Journey"}
+                </div>
+                <div className="mt-1 truncate text-sm font-black tracking-tight">
+                  {temp ? temp.title : journey?.original_destination}
+                </div>
+                <div
+                  className="mt-0.5 text-[11px] leading-relaxed"
+                  style={{ color: "var(--text-3)" }}
+                >
+                  {temp ? (
+                    <>
+                      To <span className="font-bold">{temp.title}</span>
+                      {activeDistance ? ` · ${activeDistance}` : ""}
+                      {" · "}
+                      {journey?.stop_status === "arrived"
+                        ? "arrived"
+                        : journey?.journey_status === "visiting_stop"
+                          ? "en route"
+                          : ""}
+                      {journey?.original_destination
+                        ? ` · original: ${journey.original_destination}`
+                        : ""}
+                    </>
+                  ) : (
+                    <>
+                      Original destination:{" "}
+                      <span className="font-bold">
+                        {journey?.original_destination}
+                      </span>
+                      {activeDistance ? ` · ${activeDistance}` : ""}
+                    </>
+                  )}
+                </div>
+                {journey?.pending_permanent_change && (
+                  <div className="mt-1.5 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] font-bold">
+                    Pending permanent destination:{" "}
+                    {journey.pending_permanent_change} — say “yes” to confirm.
+                  </div>
+                )}
+              </div>
+              {temp && journey?.stop_status !== "ended" && (
+                <div className="flex shrink-0 flex-col gap-1.5">
+                  <PillButton
+                    variant="black"
+                    className="px-3 py-1.5 text-[10px]"
+                    disabled={controlsLocked}
+                    onClick={() => f.driverSays("Resume my journey")}
+                  >
+                    Resume
+                  </PillButton>
+                  <PillButton
+                    variant="outline"
+                    className="px-3 py-1.5 text-[10px]"
+                    disabled={controlsLocked}
+                    onClick={() => f.driverSays("Cancel the cafe stop")}
+                  >
+                    Cancel stop
+                  </PillButton>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
