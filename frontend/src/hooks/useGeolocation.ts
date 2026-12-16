@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 export interface GeoPosition {
   lat: number
   lon: number
+  heading?: number | null
+  timestamp?: number
 }
 
 export function useGeolocation() {
   const [position, setPosition] = useState<GeoPosition | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const watching = useRef(false)
 
   const getPosition = useCallback((): Promise<GeoPosition | null> => {
     return new Promise((resolve) => {
@@ -21,7 +22,7 @@ export function useGeolocation() {
       setLoading(true)
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude }
+          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude, heading: pos.coords.heading, timestamp: pos.timestamp }
           setPosition(p)
           setError(null)
           setLoading(false)
@@ -38,15 +39,13 @@ export function useGeolocation() {
   }, [])
 
   useEffect(() => {
-    if (watching.current) return
-    watching.current = true
     if (!('geolocation' in navigator)) {
       setError('Geolocation not available in this browser.')
       return
     }
     const id = navigator.geolocation.watchPosition(
       (pos) => {
-        setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude })
+        setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude, heading: pos.coords.heading, timestamp: pos.timestamp })
         setError(null)
       },
       (err) => {

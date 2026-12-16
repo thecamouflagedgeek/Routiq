@@ -97,8 +97,7 @@ class SarvamService:
             resp.raise_for_status()
             data = resp.json()
             transcript = (data.get("transcript") or "").strip()
-            if not transcript:
-                return None
+            # A successful silent clip is distinct from a provider failure.
             return {
                 "transcript": transcript,
                 "language_code": data.get("language_code"),

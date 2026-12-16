@@ -113,28 +113,33 @@ class GroqConversationService:
     def available(self) -> bool:
         return settings.has_groq
 
+    async def completion(self, messages: list[dict], temperature: float = 0.1,
+                         max_tokens: int = 180, **options) -> dict:
+        if not self.available:
+            return {}
+        payload = {"model": self.model, "messages": messages, "temperature": temperature,
+                   "max_tokens": max_tokens, **options}
+        if self.model.startswith("openai/gpt-oss"):
+            payload.update(reasoning_effort="low", max_tokens=max(1024, max_tokens))
+        response = await request_with_retry(
+            "POST", self.url, headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            json=payload, timeout=self.timeout, tag="groq",
+        )
+        if (response.status_code == 404 and payload["model"] != "openai/gpt-oss-20b"
+                and response.json().get("error", {}).get("code") == "model_not_found"):
+            self.model = "openai/gpt-oss-20b"
+            return await self.completion(messages, temperature, max_tokens, **options)
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]
+
     async def _chat(self, messages: list[dict], temperature: float = 0.6, max_tokens: int = 180) -> str | None:
         """Single chat round-trip with retry + backoff. Returns None on any
         failure so the caller falls back to scripted conversation."""
         if not self.available:
             return None
         try:
-            resp = await request_with_retry(
-                "POST",
-                self.url,
-                headers={"Authorization": f"Bearer {settings.groq_api_key}"},
-                json={
-                    "model": self.model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                },
-                timeout=self.timeout,
-                tag="groq",
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            message = await self.completion(messages, temperature, max_tokens)
+            return (message.get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001 — fail soft, fall back to scripted
             # Log WITHOUT the key: only tag + error class. Never the message.
             Log.warn("groq", f"request failed ({safe_exc(exc)}) — falling back to scripted")

@@ -395,7 +395,7 @@ async def get_osrm_durations_batch(
     return await osrm.durations_matrix(source, destinations)
 
 
-async def get_route_alternatives(start: Point, end: Point, max_alts: int = 3) -> list[dict]:
+async def get_route_alternatives(start: Point, end: Point, max_alts: int = 3, *, live_only: bool = False) -> list[dict]:
     """Real route alternatives for the ride bottom sheet (fastest first).
 
     Tries live routing (TomTom single route, then OSRM alternatives=true) and
@@ -417,11 +417,15 @@ async def get_route_alternatives(start: Point, end: Point, max_alts: int = 3) ->
                 "source": "live",
                 "provider": "tomtom",
             })
-    if not out:
+    if not out or live_only:
         osrm = OsrmRoutingProvider()
         alt = await osrm.route_with_alternatives(start, end, max_alts)
         if alt:
-            out.extend(alt)
+            for candidate in alt:
+                if not any(candidate["geometry"] == r["geometry"] for r in out):
+                    out.append(candidate)
+    if live_only:
+        return sorted(out, key=lambda r: r["duration_min"])[:max_alts]
 
     # Pad with deterministic demo variants until we have max_alts options.
     while len(out) < max_alts:
