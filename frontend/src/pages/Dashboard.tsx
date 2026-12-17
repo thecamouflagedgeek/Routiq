@@ -31,7 +31,7 @@ import {
   SEVERITY_META,
 } from "../config";
 import { useFatigue } from "../hooks/useFatigue";
-import { useGeolocation } from "../hooks/useGeolocation";
+import { useGeolocation, type GeoPosition } from "../hooks/useGeolocation";
 import { useSimulation } from "../hooks/useSimulation";
 import { api } from "../services/api";
 import type {
@@ -431,6 +431,7 @@ export function Dashboard({
   const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const mapRef = useRef<L.Map | null>(null);
   const geo = useGeolocation();
+  const { position: geoPosition, status: geoStatus, getPosition: getGeoPosition } = geo;
 
   // last segment's risk level, to detect route colour changes mid-drive
   const prevRiskRef = useRef<RiskLevel | null>(null);
@@ -577,12 +578,35 @@ export function Dashboard({
     yieldMicrophone,
     resume: resumeFatigue,
   } = fatigue;
-  const { error: geoError, position: geoPosition, getPosition } = geo;
   const [assisting, setAssisting] = useState(false);
   const safetyPriority = fatigue.phase === "alert" ||
     ["ELEVATED", "HIGH_CONCERN"].includes(fatigue.driver.state) ||
     riskAlert?.risk_level === "CRITICAL";
   const resumeSleep = useRef(false);
+  const assistLocationRequest = useRef<Promise<GeoPosition | null> | null>(null);
+  const lastAssistLocationRequest = useRef(0);
+
+  const refreshAssistLocation = useCallback((): Promise<GeoPosition | null> => {
+    if (geoStatus === "denied" || geoStatus === "unsupported") {
+      return Promise.resolve(null);
+    }
+    if (assistLocationRequest.current) return assistLocationRequest.current;
+    if (Date.now() - lastAssistLocationRequest.current < 30000) {
+      return Promise.resolve(geoPosition);
+    }
+    lastAssistLocationRequest.current = Date.now();
+    const request = getGeoPosition();
+    assistLocationRequest.current = request;
+    void request.then(
+      () => {
+        if (assistLocationRequest.current === request) assistLocationRequest.current = null;
+      },
+      () => {
+        if (assistLocationRequest.current === request) assistLocationRequest.current = null;
+      },
+    );
+    return request;
+  }, [getGeoPosition, geoPosition, geoStatus]);
 
   /** End the demo drive: reset the simulation and stop fatigue monitoring. */
   const handleEndDrive = useCallback(() => {
@@ -594,14 +618,10 @@ export function Dashboard({
   }, [simReset, fatigue]);
 
   useEffect(() => {
-    if (!assisting || geoError) return;
-    const refresh = () => {
-      if (Date.now() - (geoPosition?.timestamp ?? 0) > 30000) void getPosition();
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 10000);
-    return () => window.clearInterval(timer);
-  }, [assisting, geoError, geoPosition, getPosition]);
+    if (!assisting) return;
+    const age = Date.now() - (geoPosition?.timestamp ?? 0);
+    if (age < 0 || age > 30000) void refreshAssistLocation();
+  }, [assisting, geoPosition, refreshAssistLocation]);
   useEffect(() => {
     if (assisting && !safetyPriority && fatiguePhase !== "idle" && fatiguePhase !== "paused") {
       resumeSleep.current = true;
@@ -959,7 +979,9 @@ export function Dashboard({
       <RoutiqAssist active={assisting} setActive={setAssisting}
         blocked={safetyPriority || loading || sim.phase === "finished"}
         map={mapRef.current}
-        journey={{ route, position: geo.error ? null : geo.position, hazards, selected,
+        journey={{ route, position: geo.position, geoStatus: geo.status,
+          journeyState: activeJourney?.state ?? null, refreshLocation: refreshAssistLocation,
+          hazards, selected,
           destination: end?.label ?? "", simulation: sim.currentSegment,
           driver: fatigue.phase === "idle" ? null : fatigue.driver }}
         apply={(next, target) => {
@@ -973,6 +995,17 @@ export function Dashboard({
           if (!target.route) setEnd(place(next.end, target.name));
           setRoute(next);
           setHazards(next.hazards.filter(h => h.source !== "demo"));
+        }}
+        syncJourney={(state, nextRoute) => {
+          if (!state.original_route && !state.original_destination &&
+              !state.temporary_destination && !state.active_route) return;
+          const stored = { state, route: nextRoute ?? route };
+          setActiveJourney(stored);
+          try {
+            localStorage.setItem("roadsafe.activeJourney", JSON.stringify(stored));
+          } catch {
+            /* storage unavailable — in-memory journey still works */
+          }
         }}
       />
       {/* ── Map ── below lg it fills the screen; at lg+ the frame and the
@@ -1033,7 +1066,10 @@ export function Dashboard({
             className="text-[9px] font-extrabold uppercase tracking-widest"
             style={{ color: C.faint }}
           >
-            {activeJourney.state.temporary_destination
+            {activeJourney.state.temporary_destination &&
+            (activeJourney.state.original_destination ||
+              activeJourney.state.original_route ||
+              activeJourney.state.original_destination_coordinates)
               ? "Temporary stop"
               : "Journey"}
           </div>
@@ -1050,8 +1086,9 @@ export function Dashboard({
                   ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
                   : ""}
                 {activeJourney.state.stop_status === "arrived" ? " · arrived" : ""}
-                {" · original: "}
-                {activeJourney.state.original_destination ?? "—"}
+                {activeJourney.state.original_destination
+                  ? ` · original: ${activeJourney.state.original_destination}`
+                  : ""}
               </>
             ) : (
               <>
@@ -1070,6 +1107,9 @@ export function Dashboard({
             </div>
           )}
           {activeJourney.state.temporary_destination &&
+            (activeJourney.state.original_destination ||
+              activeJourney.state.original_route ||
+              activeJourney.state.original_destination_coordinates) &&
             activeJourney.state.stop_status !== "ended" && (
               <button
                 onClick={resumeOriginal}
