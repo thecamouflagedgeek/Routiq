@@ -1,7 +1,7 @@
 import { Room, RoomEvent, ConnectionState } from 'livekit-client'
 import { request } from '../api'
-import type { RouteResponse, LatLng, Hazard, DriverState, Segment } from '../../types'
-import type { GeoPosition } from '../../hooks/useGeolocation'
+import type { RouteResponse, LatLng, Hazard, DriverState, Segment, JourneyState } from '../../types'
+import type { GeoPosition, GeoStatus } from '../../hooks/useGeolocation'
 
 export interface Target {
   name: string
@@ -10,16 +10,30 @@ export interface Target {
   route?: RouteResponse
   straight_km?: number
   drive_min?: number
+  address?: string
+  rating?: number | null
+  review_count?: number | null
+  types?: string[]
+  open_now?: boolean | null
+  distance_km?: number | null
+  route_detour_km?: number | null
 }
 interface Answer {
   tools: string[]
   reply: string
   places: Target[]
   proposal: Target | null
+  journey?: JourneyState | null
+  journey_action?: string | null
+  journey_route?: RouteResponse | null
+  action?: { type: string; search?: Record<string, unknown> } | null
 }
 export interface Journey {
   route: RouteResponse | null
   position: GeoPosition | null
+  geoStatus: GeoStatus
+  journeyState: JourneyState | null
+  refreshLocation: () => Promise<GeoPosition | null>
   destination: string
   hazards: Hazard[]
   driver: DriverState | null
@@ -28,8 +42,11 @@ export interface Journey {
 }
 
 export function fix(position: GeoPosition | null): LatLng | null {
-  return position?.timestamp && Date.now() - position.timestamp < 45000
-    ? [position.lat, position.lon] : null
+  const timestamp = position?.timestamp
+  if (!position || typeof timestamp !== 'number' || !Number.isFinite(timestamp)) return null
+  const age = Date.now() - timestamp
+  if (age < 0 || age > 45000 || !Number.isFinite(position.lat) || !Number.isFinite(position.lon)) return null
+  return [position.lat, position.lon]
 }
 
 function segmentInfo(s: Segment) {
@@ -41,6 +58,7 @@ function segmentInfo(s: Segment) {
 export function snapshot(j: Journey) {
   const { route, position, driver } = j
   const gps = fix(position)
+  const gpsStatus = gps ? 'available' : position?.timestamp != null ? 'stale' : j.geoStatus
   let distance = Infinity
   let index = 0
   if (route && gps) {
@@ -55,7 +73,49 @@ export function snapshot(j: Journey) {
   const onRoute = distance < 250
   if (!onRoute) index = 0
   const live = route?.source === 'live'
+  const step = route ? Math.max(1, Math.ceil(route.geometry.length / 120)) : 1
+  const routeGeometry = route?.geometry.filter(
+    (_, i) => i % step === 0 || i === route.geometry.length - 1,
+  ) ?? []
+  const progress = onRoute && route && route.distance_km > 0
+    ? Math.max(0, Math.min(1,
+        route.segments.slice(0, index).reduce((sum, segment) => sum + segment.distance_km, 0) /
+        route.distance_km))
+    : undefined
+  const roadContext = {
+    ...(route ? {
+      overall_risk: route.overall_risk,
+      overall_score: route.overall_score,
+      distance_km: route.distance_km,
+      duration_min: route.duration_min,
+      route_start: route.start,
+      route_end: route.end,
+      route_geometry: routeGeometry,
+      destination: j.destination || undefined,
+      source: route.source,
+      provider: route.provider,
+      computed_at: route.computed_at,
+      progress,
+    } : {}),
+    gps_status: gpsStatus,
+    ...(gps ? {
+      lat: gps[0],
+      lon: gps[1],
+      location_accuracy_m: position?.accuracy_m,
+      location_timestamp: position?.timestamp,
+    } : {}),
+  }
   return { gps, heading: gps ? position?.heading : null, destination: route?.end,
+    session_id: j.journeyState?.session_id,
+    gps_status: gpsStatus,
+    location_accuracy_m: gps ? position?.accuracy_m : undefined,
+    location_timestamp: position?.timestamp,
+    route_start: route?.start,
+    route_end: route?.end,
+    route_geometry: routeGeometry,
+    destination_name: j.destination || undefined,
+    journey_state: j.journeyState,
+    road_context: roadContext,
     journey: {
       destinationName: j.destination, source: route?.source, onRoute,
       computedAt: route?.computed_at, stale: !route || !(Date.now() - Date.parse(route.computed_at) < 900000),
