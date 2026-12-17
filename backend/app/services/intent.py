@@ -190,7 +190,9 @@ PLACE_SELECTION_PATTERNS = [
     # ("take me to Bandra West") is NOT a selection here: it may be a new
     # permanent destination, and the chat layer resolves it against the
     # latest search results with context instead of guessing.
-    rf"\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:{_POSITION_WORD})(?:\s+(?:one|place|option|cafe|restaurant|stop))?\b",
+    rf"\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:{_POSITION_WORD}|one|two|three|four|five)(?:\s+(?:one|place|option|cafe|restaurant|stop))?\b",
+    rf"\b(?:option|number|choice)\s*(?:#|number)?\s*(?:{_POSITION_WORD}|one|two|three|four|five)\b",
+    rf"^\s*(?:the\s+)?(?:{_POSITION_WORD}|one|two|three|four|five)(?:\s+(?:one|place|option|cafe|restaurant|stop))?\s*[.!?]*\s*$",
     r"\b(?:go there|take me there|let'?s go there|head there|navigate there)\b",
     r"\b(?:that|this)\s+(?:one|place|cafe|restaurant|stop|shop)\b",
     r"\b(?:that'?s the one|sounds good,? let'?s go|okay,? let'?s go|yes,? let'?s go)\b",

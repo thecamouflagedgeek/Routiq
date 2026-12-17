@@ -150,8 +150,8 @@ _ORDINAL = r"(?:first|1st|one|1|second|2nd|two|2|third|3rd|three|3|fourth|4th|fo
 def _position_index(text: str, total: int) -> tuple[bool, int | None]:
     t = _norm(text)
     patterns = [
-        rf"\b(?:number|option|place|choice)\s*#?\s*{_ORDINAL}\b",
-        rf"\b(?:the|go with|choose|select|take me to|let'?s go to|let us go to)\s+{_ORDINAL}(?:\s+(?:one|place|option|cafe|restaurant|stop))?\b",
+        rf"\b(?:number|option|place|choice)\s*(?:#|number)?\s*{_ORDINAL}(?=\s*(?:$|[.,!?]|one\b|place\b|option\b|cafe\b|restaurant\b|stop\b|please\b|now\b))",
+        rf"\b(?:the|go with|choose|select|take me to|let'?s go to|let us go to)\s+{_ORDINAL}(?:\s+(?:one|place|option|cafe|restaurant|stop))?(?=\s*(?:$|[.,!?]|please\b|now\b))",
         rf"^\s*{_ORDINAL}(?:\s+(?:one|place|option|cafe|restaurant|stop))?\s*[.!?]*$",
     ]
     for pattern in patterns:
