@@ -4,7 +4,7 @@ import L from 'leaflet'
 import { request } from '../services/api'
 import { SarvamVadCapture } from '../services/audio/sarvamCapture'
 import { AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
-import type { RouteResponse, TTSResponse } from '../types'
+import type { JourneyState, RouteResponse, TTSResponse } from '../types'
 
 interface Props {
   journey: Journey
@@ -13,11 +13,17 @@ interface Props {
   active: boolean
   setActive: (active: boolean) => void
   apply: (route: RouteResponse, target: Target) => void
+  syncJourney: (state: JourneyState, route: RouteResponse | null) => void
 }
 
 export function RoutiqAssist(props: Props) {
   const latest = useRef(props)
-  useEffect(() => { latest.current = props })
+  const sessionId = useRef(crypto.randomUUID())
+  const journeyState = useRef(props.journey.journeyState)
+  useEffect(() => {
+    latest.current = props
+    if (props.journey.journeyState) journeyState.current = props.journey.journeyState
+  })
   const [status, setStatus] = useState('Disconnected')
   const [heard, setHeard] = useState('')
   const [reply, setReply] = useState('')
@@ -28,6 +34,9 @@ export function RoutiqAssist(props: Props) {
 
   function start() {
     if (blocked) return
+    if (!fix(latest.current.journey.position)) {
+      void latest.current.journey.refreshLocation()
+    }
     setOpen(true)
     setHeard('')
     setReply('')
@@ -114,15 +123,15 @@ export function RoutiqAssist(props: Props) {
       const confirm = /^(yes( please| go ahead| take me there)?|confirm|go ahead|हाँ|हां|हाँ चलो|जी हाँ|haan)$/.test(command)
       const cancel = /^(no|cancel|no thanks|नहीं|रद्द करो)$/.test(command)
       const choice = pending
-      if (!repeat) pending = undefined
+      if (!repeat && choice) pending = undefined
       let proposal: Target | null = null
       let answer = ''
       try {
         if (repeat) answer = last || (hindi ? 'अभी कोई जवाब नहीं है।' : 'Nothing to repeat yet.')
-        else if (cancel) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
-        else if (confirm) {
+        else if (cancel && choice) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
+        else if (confirm && choice) {
           const gps = fix(journey.position)
-          if (!choice || !gps || choice.route !== journey.route || Date.now() > choice.expires) {
+          if (!gps || choice.route !== journey.route || Date.now() > choice.expires) {
             answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'No current confirmation or GPS fix. Route unchanged.'
           } else {
             const target = choice.target
@@ -144,12 +153,43 @@ export function RoutiqAssist(props: Props) {
             history = []
             markers.clearLayers()
           }
-          const result = await session.ask({ text, language, history, previous, ...snapshot(journey) }, signal)
+          let context = { ...latest.current.journey, journeyState: journeyState.current }
+          if (!fix(context.position)) {
+            const refreshed = await latest.current.journey.refreshLocation()
+            if (refreshed) context = { ...context, position: refreshed }
+          }
+          const result = await session.ask({
+            text,
+            language,
+            history,
+            previous,
+            ...snapshot(context),
+            session_id: context.journeyState?.session_id ?? sessionId.current,
+            journey_state: context.journeyState,
+          }, signal)
           if (signal.aborted || latest.current.journey.route !== journey.route) {
             if (!signal.aborted) setStatus('Listening')
             return
           }
           answer = result.reply
+          if (result.journey) {
+            journeyState.current = result.journey
+            latest.current.syncJourney(result.journey, result.journey_route ?? null)
+          }
+          if (result.journey_route) {
+            const selected = result.journey?.temporary_destination
+            const original = result.journey?.original_destination_coordinates
+            const target: Target = selected?.lat != null && selected.lon != null
+              ? { name: selected.title, lat: selected.lat, lon: selected.lon }
+              : {
+                  name: result.journey?.original_destination ?? journey.destination,
+                  lat: original?.[0] ?? result.journey_route.end[0],
+                  lon: original?.[1] ?? result.journey_route.end[1],
+                }
+            latest.current.apply(result.journey_route, target)
+            previous = []
+            markers.clearLayers()
+          }
           if (result.tools.includes('nearby') && !result.places.length) {
             previous = []
             markers.clearLayers()
@@ -268,7 +308,13 @@ export function RoutiqAssist(props: Props) {
       </div>
       {heard && <p className="mt-1 line-clamp-2 text-blue-200">{heard}</p>}
       {reply && <p className="mt-1 max-h-24 overflow-auto">{reply}</p>}
-      {!fix(props.journey.position) && <small className="text-amber-300">GPS unavailable · route context only</small>}
+      {!fix(props.journey.position) && <small className="text-amber-300">
+        {props.journey.geoStatus === 'denied' ? 'Location permission denied · name an area instead.'
+          : props.journey.geoStatus === 'timeout' ? 'GPS timed out · name an area instead.'
+          : props.journey.position ? 'GPS fix is stale · name an area instead.'
+          : props.journey.geoStatus === 'unknown' ? 'Waiting for GPS · name an area instead.'
+          : 'Location unavailable · name an area instead.'}
+      </small>}
     </div>}
   </aside>
 }
