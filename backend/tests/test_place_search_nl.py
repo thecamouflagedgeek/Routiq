@@ -281,9 +281,9 @@ class LiveSearchFlowMockTests(unittest.IsolatedAsyncioTestCase):
         geocode.assert_not_awaited()
         self.assertTrue(res.params["near_destination"])
 
-    async def test_named_area_with_gps_avoids_geocoding(self):
+    async def test_named_area_overrides_gps_with_geocoding(self):
         serp = AsyncMock(return_value=self._places())
-        geocode = AsyncMock()
+        geocode = AsyncMock(return_value={"name": "Bandra West", "lat": 19.06, "lon": 72.83})
         with patch.object(settings, "serpapi_api_key", "test-key"), patch(
             "app.services.assistant_search.groq_service.extract_place_search", return_value=None
         ), patch("app.services.assistant_search.serpapi_provider.search", serp), patch(
@@ -297,10 +297,11 @@ class LiveSearchFlowMockTests(unittest.IsolatedAsyncioTestCase):
                     gps_status="available",
                 )
             )
-        geocode.assert_not_awaited()
+        geocode.assert_awaited_once_with("Bandra West")
         args, kwargs = serp.call_args
         self.assertIn("near Bandra West", args[0])
-        self.assertEqual(kwargs["lat"], 19.0760)
+        self.assertEqual(kwargs["lat"], 19.06)
+        self.assertEqual(kwargs["lon"], 72.83)
         self.assertIsNone(res.error_code)
 
     async def test_permission_denied_is_distinct_failure_without_serp_call(self):
