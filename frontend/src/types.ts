@@ -324,8 +324,10 @@ export interface RoadContext {
   lon?: number
   location_hint?: string
   /** normalized browser GPS outcome: available | denied | unavailable |
-   *  timeout | unsupported | unknown */
+   *  timeout | unsupported | stale | unknown */
   gps_status?: string
+  location_accuracy_m?: number
+  location_timestamp?: number
   route_start?: [number, number]
   route_end?: [number, number]
   route_geometry?: [number, number][]
@@ -420,6 +422,16 @@ export interface FatigueChatRequest {
   /** Latest journey snapshot, so a reloaded/reconnected client restores the
    * original + temporary destinations instead of losing them. */
   journey?: JourneyState | null
+  lat?: number | null
+  lon?: number | null
+  location_hint?: string
+  route_start?: [number, number]
+  route_end?: [number, number]
+  route_geometry?: [number, number][]
+  destination?: string
+  gps_status?: string
+  location_accuracy_m?: number
+  location_timestamp?: number
 }
 
 export interface FatigueChatResponse {
