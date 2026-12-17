@@ -59,9 +59,15 @@ class FakeRecognition {
 }
 
 globalThis.SpeechRecognition = FakeRecognition
+globalThis.SpeechSynthesisUtterance = class FakeUtterance {
+  constructor(text) {
+    this.text = text
+    this.rate = 1
+  }
+}
 globalThis.speechSynthesis = {
   cancel() {},
-  speak() {},
+  speak(utterance) { globalThis._lastUtterance = utterance },
   getVoices: () => [],
   onvoiceschanged: null,
 }
@@ -128,5 +134,23 @@ test('browser transport re-arms the recognizer after stopListening/ask and accep
   await tick(30)
 
   assert.deepEqual(speeches, ['first turn', 'second turn'])
+  transport.stop()
+})
+
+test('browser transport suspends capture during TTS and re-arms after completion and settling', async () => {
+  FakeRecognition.instances = []
+  const transport = createBrowserAudioTransport()
+  transport.start()
+
+  transport.stopListening()
+  transport.speak('Please answer now', { lang: 'en-US' })
+  await tick(30)
+  assert.equal(FakeRecognition.instances.length, 0)
+
+  globalThis._lastUtterance?.onend?.()
+  await tick(450)
+  assert.equal(FakeRecognition.instances.length, 1)
+  assert.equal(FakeRecognition.instances[0].started, true)
+
   transport.stop()
 })

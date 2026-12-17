@@ -539,6 +539,9 @@ export class ConversationManager {
       return
     }
     const seq = ++this.ttsSeq
+    // Half-duplex: suspend microphone capture before any playback request.
+    // The transport alone owns re-arming after real playback completion.
+    t.stopListening()
     this.currentTtsText = text
     this.speechStartDuringTts = false
     voiceDiag('tts:start', { chars: text.length, language: this.language })
@@ -585,8 +588,6 @@ export class ConversationManager {
       voiceDiag('tts:fallback', { reason })
       this.lastAction = { type: 'tts_browser_fallback' }
       this.emit()
-      // Mic stays alive for barge-in while the browser voice speaks.
-      if (this.deps.mode() === 'live') t.ask()
       t.speak(text, { rate: opts?.rate ?? 1.0, lang: language, onEnd: complete })
       // Never let a browser voice that fails to fire `onend` wedge the loop.
       this.ttsLater(() => complete(), 20000)
@@ -615,9 +616,6 @@ export class ConversationManager {
           this.deps
             .emitEvent({ event_type: 'tts_started', transcript: text, language })
             .catch(() => {})
-          // Mic stays alive through playback — MIC and TTS are separate
-          // lifecycles. t.ask() re-arms listening for barge-in immediately.
-          t.ask()
           t.playRemoteAudio(
             res.audio_base64,
             res.format,
@@ -637,22 +635,6 @@ export class ConversationManager {
 
   /** Driver began speaking while we were talking — interrupt TTS.
    *  Only called after a confirmed (non-echo) driver result or non-echo interim. */
-  private bargeIn() {
-    if (!this.speaking) return
-    const t = this.deps.transport()
-    this.ttsSeq += 1
-    this.clearTtsTimers()
-    this.speaking = false
-    this.currentTtsText = ''
-    this.lastTtsEndAt = 0
-    this.speechStartDuringTts = false
-    this.touchActivity()
-    this.emit()
-    this.deps.emitEvent({ event_type: 'tts_interrupted' }).catch(() => {})
-    t?.stopSpeaking()
-    if (this.deps.mode() === 'live') t?.ask()
-  }
-
   // ------------------------------------------------------------ prompts
   private async pickQuestion(): Promise<{ text: string; source: QuestionSource }> {
     const scripted = this.deps.scriptedNextPrompt()
@@ -1751,10 +1733,8 @@ export class ConversationManager {
           ttsActive: this.speaking,
           speechEvidence,
         })
-        if (verdict === 'genuine') {
-          voiceDiag('turn:interim_barge_in', { chars: interim.length })
-          this.bargeIn()
-        }
+        // Strict turn-taking is deliberately half-duplex: no barge-in.
+        if (verdict === 'genuine') voiceDiag('turn:interim_ignored_playback', { chars: interim.length })
         return
       }
       const text = e.finalText?.trim()
@@ -1774,25 +1754,13 @@ export class ConversationManager {
         phase: this.phase,
       })
       if (this.speaking) {
-        if (classifyTtsEcho(text, this.currentTtsText, { speechStartDuringTts: speechEvidence }) === 'echo') {
-          voiceDiag('turn:transcript_rejected', {
-            reason: 'tts_echo',
-            chars: text.length,
-            ttsActive: true,
-            speechEvidence,
-          })
-          // our own voice — ignore, keep speaking
-          return
-        }
-        // real driver speech: interrupt TTS, then process the utterance
-        voiceDiag('turn:transcript_accepted', {
+        // Capture should already be suspended. Ignore any stale/late result
+        // instead of interrupting or extending the assistant turn.
+        voiceDiag('turn:transcript_rejected', {
+          reason: 'playback_active',
           chars: text.length,
-          speechEvidence,
           ttsActive: true,
-          phase: this.phase,
         })
-        this.bargeIn()
-        this.onDriverSpeech(text, e.confidence)
         return
       }
       // The assistant's voice echoes back through the mic even AFTER it

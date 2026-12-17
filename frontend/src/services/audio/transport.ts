@@ -298,6 +298,60 @@ export function createBrowserAudioTransport(): AudioTransport {
   let lastFinalNorm = ''
   const FINAL_DEDUPE_MS = 1500
   let deviceChangeHandler: (() => void) | null = null
+  let micSuppressed = false
+  let playbackSeq = 0
+  let settlingTimer: number | null = null
+  let playbackTimeout: number | null = null
+  const DEFAULT_TTS_SETTLING_MS = 350
+  const TTS_PLAYBACK_TIMEOUT_MS = 20000
+  let settlingMs = DEFAULT_TTS_SETTLING_MS
+  try {
+    const configured = Number(localStorage.getItem('roadsafe.ttsSettlingMs'))
+    if (Number.isFinite(configured) && configured >= 0 && configured <= 3000) {
+      settlingMs = configured
+    }
+  } catch {
+    /* use the safe default */
+  }
+
+  const clearPlaybackTimers = () => {
+    if (settlingTimer != null) {
+      window.clearTimeout(settlingTimer)
+      settlingTimer = null
+    }
+    if (playbackTimeout != null) {
+      window.clearTimeout(playbackTimeout)
+      playbackTimeout = null
+    }
+  }
+
+  const suppressCapture = () => {
+    micSuppressed = true
+    if (useSarvamStt) {
+      sarvam?.stop()
+    } else {
+      rec?.stop()
+    }
+    setStatus({ listening: false })
+  }
+
+  const armCaptureAfterPlayback = (seq: number) => {
+    if (!started || seq !== playbackSeq) return
+    clearPlaybackTimers()
+    settlingTimer = window.setTimeout(() => {
+      settlingTimer = null
+      if (!started || seq !== playbackSeq) return
+      micSuppressed = false
+      if (useSarvamStt) ensureSarvamCapture()
+      else {
+        if (!rec) ensureRecognition()
+        if (rec?.isSupported) {
+          setStatus({ listening: true })
+          try { rec.start() } catch { /* recognizer is already settling */ }
+        }
+      }
+    }, settlingMs)
+  }
 
   const setStatus = (patch: Partial<AudioStatus>) => {
     status = { ...status, ...patch }
@@ -420,8 +474,8 @@ export function createBrowserAudioTransport(): AudioTransport {
       lastFinalNorm = ''
       playback.start()
       initVoices()
-      if (useSarvamStt) ensureSarvamCapture()
-      else ensureRecognition()
+      // Strict turn-taking owns capture activation. Opening TTS will call
+      // speak(), which suspends capture, and capture starts only after completion.
       if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener && !deviceChangeHandler) {
         deviceChangeHandler = () => {
           if (!started) return
@@ -442,6 +496,9 @@ export function createBrowserAudioTransport(): AudioTransport {
     stop() {
       started = false
       sessionSeq += 1
+      playbackSeq += 1
+      micSuppressed = false
+      clearPlaybackTimers()
       if (deviceChangeHandler && typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener) {
         navigator.mediaDevices.removeEventListener('devicechange', deviceChangeHandler)
         deviceChangeHandler = null
@@ -458,6 +515,7 @@ export function createBrowserAudioTransport(): AudioTransport {
     stopMusic: () => music.stop(),
     ask() {
       if (!started) return
+      if (micSuppressed || status.speaking) return
       if (useSarvamStt) {
         ensureSarvamCapture()
         return
@@ -483,7 +541,13 @@ export function createBrowserAudioTransport(): AudioTransport {
       }
     },
     stopListening() {
-      if (useSarvamStt) return // continuous VAD — the capture owns listening
+      micSuppressed = true
+      if (useSarvamStt) {
+        sarvam?.stop()
+        sarvam = null
+        setStatus({ listening: false })
+        return
+      }
       // Pause, do not dispose: ask() re-arms the same recognizer. The old
       // handle disposed on stopListening and could never restart, which left
       // the mic dead after the first driver turn.
@@ -495,43 +559,77 @@ export function createBrowserAudioTransport(): AudioTransport {
         opts?.onEnd?.()
         return
       }
+      suppressCapture()
+      clearPlaybackTimers()
+      const seq = ++playbackSeq
       playback.enqueue({
         kind: 'browser',
         text,
         rate: opts?.rate,
         lang: opts?.lang,
         onEnd: () => {
+          if (!started || seq !== playbackSeq) return
+          clearPlaybackTimers()
           setStatus({ speaking: false })
+          armCaptureAfterPlayback(seq)
           opts?.onEnd?.()
         },
         onError: () => {
+          if (!started || seq !== playbackSeq) return
+          clearPlaybackTimers()
           setStatus({ speaking: false })
+          armCaptureAfterPlayback(seq)
           opts?.onEnd?.()
         },
       })
       setStatus({ speaking: true })
+      playbackTimeout = window.setTimeout(() => {
+        if (!started || seq !== playbackSeq) return
+        playback.interrupt()
+        setStatus({ speaking: false })
+        armCaptureAfterPlayback(seq)
+        opts?.onEnd?.()
+      }, TTS_PLAYBACK_TIMEOUT_MS)
     },
     playRemoteAudio(base64, format, onEnd, onError) {
       if (!started) {
         onEnd?.()
         return
       }
+      suppressCapture()
+      clearPlaybackTimers()
+      const seq = ++playbackSeq
       playback.enqueue({
         kind: 'remote',
         base64,
         format,
         onEnd: () => {
+          if (!started || seq !== playbackSeq) return
+          clearPlaybackTimers()
           setStatus({ speaking: false })
+          armCaptureAfterPlayback(seq)
           onEnd?.()
         },
         onError: () => {
+          if (!started || seq !== playbackSeq) return
+          clearPlaybackTimers()
           setStatus({ speaking: false })
+          armCaptureAfterPlayback(seq)
           onError?.()
         },
       })
       setStatus({ speaking: true })
+      playbackTimeout = window.setTimeout(() => {
+        if (!started || seq !== playbackSeq) return
+        playback.interrupt()
+        setStatus({ speaking: false })
+        armCaptureAfterPlayback(seq)
+        onError?.()
+      }, TTS_PLAYBACK_TIMEOUT_MS)
     },
     stopSpeaking() {
+      playbackSeq += 1
+      clearPlaybackTimers()
       playback.interrupt()
       setStatus({ speaking: false })
     },
