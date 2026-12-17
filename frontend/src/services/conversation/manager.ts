@@ -136,9 +136,14 @@ export interface ManagerDeps {
   onState: (s: ManagerState) => void
   roadContext: () => RoadContext | null
   onEmergency: () => void
+  /** Optional overrides for inactivity check-in timing (defaults: 120s / 60s). */
+  inactivityCheckInMs?: number
+  checkInCooldownMs?: number
 }
 
 const MAX_HISTORY = 12
+const DEFAULT_INACTIVITY_CHECKIN_MS = 120_000
+const DEFAULT_CHECKIN_COOLDOWN_MS = 60_000
 
 export class ConversationManager {
   private pushTurn(role: 'driver' | 'routiq', text: string, intent?: string) {
@@ -210,9 +215,16 @@ export class ConversationManager {
   private lastTranscriptNorm = ''
   private lastTranscriptAt = 0
   private lastSttRecoveryAt = 0
+  private lastActivityAt = Date.now()
+  private lastCheckInAt = 0
+  private driverSpeaking = false
+  private inactivityMs: number
+  private checkInCooldownMs: number
 
   constructor(deps: ManagerDeps) {
     this.deps = deps
+    this.inactivityMs = deps.inactivityCheckInMs ?? DEFAULT_INACTIVITY_CHECKIN_MS
+    this.checkInCooldownMs = deps.checkInCooldownMs ?? DEFAULT_CHECKIN_COOLDOWN_MS
     let saved = 'auto'
     try {
       saved = localStorage.getItem('roadsafe.language') || 'auto'
@@ -403,6 +415,38 @@ export class ConversationManager {
     return 'idle'
   }
 
+  private touchActivity() {
+    const now = Date.now()
+    this.lastActivityAt = now
+    const minNext = now + this.inactivityMs
+    if (this.nextPromptAt == null || this.nextPromptAt < minNext) {
+      this.nextPromptAt = minNext
+    }
+  }
+
+  private canIssueOrdinaryCheckIn(now = Date.now()): boolean {
+    if (!this.deps.isActive() || this.deps.mode() !== 'live') return false
+    if (this.phase !== 'quiet') return false
+    if (this.speaking || this.driverSpeaking || this.handlingTurn) return false
+    if (this.musicConsent === 'pending' || this.languagePromptActive) return false
+    const exp = this.expectedResponse()
+    if (
+      exp === 'language_selection' ||
+      exp === 'place_search' ||
+      exp === 'place_selection' ||
+      exp === 'destination_confirmation' ||
+      exp === 'journey_resume_confirmation'
+    ) {
+      return false
+    }
+    if (this.journey?.journey_status === 'resuming') return false
+    if (!this.deps.getDriver().audio_healthy) return false
+    if (now - this.lastActivityAt < this.inactivityMs) return false
+    if (this.lastCheckInAt > 0 && now - this.lastCheckInAt < this.checkInCooldownMs) return false
+    if (this.nextPromptAt != null && now < this.nextPromptAt) return false
+    return true
+  }
+
   /** Rich conversation state for the UI label (Listening / speaking / quiet…). */
   private conversationState(): ManagerState['conversationState'] {
     if (this.phase === 'idle') return 'IDLE'
@@ -496,6 +540,7 @@ export class ConversationManager {
       this.clearTtsTimers()
       this.speaking = false
       this.lastTtsEndAt = performance.now()
+      this.touchActivity()
       this.emit()
       opts?.onComplete?.()
     }
@@ -587,6 +632,7 @@ export class ConversationManager {
     this.speaking = false
     this.currentTtsText = ''
     this.lastTtsEndAt = 0
+    this.touchActivity()
     this.emit()
     this.deps.emitEvent({ event_type: 'tts_interrupted' }).catch(() => {})
     t?.stopSpeaking()
@@ -783,10 +829,9 @@ export class ConversationManager {
         if (this.deps.mode() === 'demo') {
           this.startDemo()
         } else {
-          // Accept a driver-initiated turn immediately while the first
-          // proactive check-in is being chosen.
+          // Enter quiet monitoring; ordinary check-ins wait for genuine inactivity.
+          this.touchActivity()
           this.setPhase('quiet')
-          void this.askQuestion()
         }
       },
     })
@@ -801,34 +846,22 @@ export class ConversationManager {
    * never nag a driver whose mic is down.
    */
   private async askQuestion() {
-    if (!this.deps.isActive() || this.deps.mode() === 'demo') return
-    if (this.musicConsent === 'pending') return
-    if (this.phase === 'waiting' || this.phase === 'analyzing' || this.phase === 'starting') return
-    if (this.speaking || this.handlingTurn) return
-    // Never prompt before the cooldown is up — long quiet periods are by design.
-    if (this.nextPromptAt != null && Date.now() < this.nextPromptAt) return
+    if (!this.canIssueOrdinaryCheckIn()) return
     const sess = this.sessionSeq
     const { text, source } = await this.pickQuestion()
-    if (sess !== this.sessionSeq || !this.deps.isActive()) return
-    const phaseNow = this.getPhase()
-    if (phaseNow === 'waiting' || phaseNow === 'analyzing' || this.speaking || this.handlingTurn) return
+    if (sess !== this.sessionSeq || !this.canIssueOrdinaryCheckIn()) return
+    this.lastCheckInAt = Date.now()
     this.issuePrompt(text, source)
   }
 
   /**
    * Every 2s, from QUIET_MONITORING, check whether a proactive check-in is
-   * due (risk-adaptive interval). This is what makes live mode a closed loop:
-   * respond -> quiet -> long interval -> gentle check-in -> respond.
+   * due after genuine inactivity and cooldown.
    */
   private startCheckInScheduler() {
     if (this.checkInInterval != null) return
     this.checkInInterval = window.setInterval(() => {
-      if (!this.deps.isActive() || this.deps.mode() !== 'live') return
-      if (this.phase !== 'quiet') return
-      if (this.musicConsent === 'pending') return
-      if (this.nextPromptAt == null || Date.now() < this.nextPromptAt) return
-      if (!this.deps.getDriver().audio_healthy) return
-      if (this.speaking || this.handlingTurn) return
+      if (!this.canIssueOrdinaryCheckIn()) return
       void this.askQuestion()
     }, 2000)
   }
@@ -843,6 +876,7 @@ export class ConversationManager {
     this.clearTimers()
     this.clearDemoTimers()
     this.speaking = false
+    this.driverSpeaking = false
     this.handlingTurn = false
     this.setPhase('alert')
     t?.alert()
@@ -867,6 +901,8 @@ export class ConversationManager {
       return
     }
     this.handlingTurn = true
+    this.driverSpeaking = false
+    this.touchActivity()
     const t = this.deps.transport()
     t?.stopListening()
     this.clearTimers()
@@ -1322,6 +1358,9 @@ export class ConversationManager {
     this.turnSeq += 1
     this.lastTranscriptNorm = ''
     this.lastTranscriptAt = 0
+    this.driverSpeaking = false
+    this.lastCheckInAt = 0
+    this.touchActivity()
     this.clearTimers()
     this.clearDemoTimers()
     this.handlingTurn = false
@@ -1402,6 +1441,7 @@ export class ConversationManager {
     this.deps.setActive(false)
     this.ttsSeq += 1
     this.speaking = false
+    this.driverSpeaking = false
     this.handlingTurn = false
     this.noResponseCount = 0
     this.deps.transport()?.stopListening()
@@ -1431,6 +1471,7 @@ export class ConversationManager {
     this.deps.setActive(false)
     this.ttsSeq += 1
     this.speaking = false
+    this.driverSpeaking = false
     this.handlingTurn = false
     this.deps.transport()?.stopListening()
     this.deps.transport()?.stopSpeaking()
@@ -1458,11 +1499,12 @@ export class ConversationManager {
       this.startDemo()
       return
     }
-    this.nextPromptAt = Date.now()
+    this.nextPromptAt = Date.now() + this.inactivityMs
+    this.lastActivityAt = Date.now()
+    this.driverSpeaking = false
     this.deps.transport()?.start()
     this.setPhase('quiet')
     this.startCheckInScheduler()
-    void this.askQuestion()
   }
 
   recover() {
@@ -1472,6 +1514,7 @@ export class ConversationManager {
     this.clearDemoTimers()
     this.ttsSeq += 1
     this.speaking = false
+    this.driverSpeaking = false
     this.handlingTurn = false
     this.noResponseCount = 0
     this.currentTtsText = ''
@@ -1480,7 +1523,9 @@ export class ConversationManager {
     this.lastIntent = ''
     this.lastAction = null
     this.musicConsent = 'idle'
-    this.nextPromptAt = Date.now()
+    this.nextPromptAt = Date.now() + this.inactivityMs
+    this.lastActivityAt = Date.now()
+    this.driverSpeaking = false
     this.deps.setActive(true)
     this.deps.emitEvent({ event_type: 'reset' }).catch(() => {})
     if (this.deps.mode() === 'demo') {
@@ -1490,11 +1535,9 @@ export class ConversationManager {
       return
     }
     this.deps.transport()?.start()
-    // Re-enter quiet monitoring immediately and issue a fresh check-in; the
-    // response window starts after the prompt's TTS completes.
+    // Re-enter quiet monitoring immediately; check-in waits for inactivity.
     this.setPhase('quiet')
     this.startCheckInScheduler()
-    void this.askQuestion()
   }
 
   // ------------------------------------------------------------ controls
@@ -1617,6 +1660,8 @@ export class ConversationManager {
     error?: string
   }) {
     if (e.kind === 'speechstart') {
+      this.driverSpeaking = true
+      this.touchActivity()
       if (!this.speaking && this.deps.isActive()) {
         // genuine driver speech while we were quiet — start the response
         // timing window
@@ -1624,6 +1669,7 @@ export class ConversationManager {
       }
     } else if (e.kind === 'result') {
       const interim = e.interimText?.trim()
+      if (interim) this.touchActivity()
       if (interim && !e.finalText && this.speaking && interim.length >= 3) {
         const isLangChoice = this.languagePromptActive && Boolean(detectLanguage(interim))
         if (isLangChoice || !isInterimTtsEcho(interim, this.currentTtsText)) {
@@ -1632,6 +1678,7 @@ export class ConversationManager {
         return
       }
       const text = e.finalText?.trim()
+      this.driverSpeaking = false
       if (!text) return
       const norm = text.toLowerCase().replace(/\s+/g, ' ')
       const now = performance.now()
@@ -1664,6 +1711,7 @@ export class ConversationManager {
       }
       this.onDriverSpeech(text, e.confidence)
     } else if (e.kind === 'error' && e.error && this.deps.isActive()) {
+      this.driverSpeaking = false
       const kind = classifyRecognitionError(e.error)
       if (!kind) return
       this.handlingTurn = false
