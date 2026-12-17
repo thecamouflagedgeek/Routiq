@@ -2,9 +2,9 @@
 
 Workflow for a place request:
     driver text -> Groq extracts structured parameters (deterministic fallback)
-    -> ONE SerpApi Google Maps search near the driver's latest GPS (or the
-       active route's current/destination point for route-scoped requests)
-    -> Geoapify geocoding only when coordinates are genuinely missing
+    -> ONE SerpApi Google Maps search scoped to an explicit area, fresh GPS,
+       or active route
+    -> Geoapify geocoding for named areas or when geographic context is missing
     -> Routiq ranks by relevance, distance or route detour
     -> concise spoken recommendation, transparent about unverified details.
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from typing import Any
 
 from app.config import settings
@@ -67,6 +68,11 @@ _PLACE_TYPES: list[tuple[str, str]] = [
     ("parking", r"\bparking\b"),
     ("washroom", r"\bwashrooms?\b|\btoilets?\b|\brestrooms?\b"),
     ("bakery", r"\bbaker(?:y|ies)\b"),
+    (
+        "tourist attraction",
+        r"\battractions?\b|\bplaces?\s+to\s+visit\b|\bthings?\s+to\s+do\b"
+        r"|\bsightseeing\b|\binteresting\s+places\b",
+    ),
     ("shop", r"\bshops?\b|\bstores?\b|\bsupermarkets?\b|\bgrocer(?:y|ies)\b"),
 ]
 
@@ -93,6 +99,10 @@ _GENERIC_LOCATIONS = {
     "way",
     "the area",
     "this area",
+}
+_GPS_FAILURE_STATUSES = {
+    "denied", "permission_denied", "blocked", "unavailable", "timeout",
+    "unsupported", "error", "stale",
 }
 
 
@@ -354,6 +364,7 @@ _CATEGORY_TYPES: dict[str, set[str]] = {
     "parking": {"parking lot", "parking garage"},
     "washroom": {"public bathroom", "restroom", "public toilet"},
     "bakery": {"bakery", "cake shop"},
+    "tourist attraction": {"tourist attraction", "tourist destination", "landmark", "museum"},
 }
 
 
@@ -508,10 +519,10 @@ def build_recommendation(
     if not results:
         place = params.get("place_type") or "place"
         if params.get("near_destination"):
-            return f"I couldn't find a {place} near your destination right now."
+            return f"I couldn't find a {place} near your destination right now. Would you like a broader search?"
         if params.get("along_route"):
-            return f"I couldn't find a {place} along your route right now."
-        return f"I couldn't find a {place} near you right now."
+            return f"I couldn't find a {place} along your route right now. Would you like a broader search?"
+        return f"I couldn't find a {place} near you right now. Would you like a broader search?"
 
     if len(results) == 1:
         top = results[0]
@@ -571,6 +582,12 @@ def _location_failure_response(
             "I don't have location permission, so I can't find places near you. "
             "Please allow location access and try again."
         )
+    elif status == "stale":
+        code = "location_stale"
+        message = (
+            "My last GPS fix is stale, so I can't describe it as your current location. "
+            "Please wait for a fresh fix or tell me an area."
+        )
     elif status in {"unavailable", "timeout", "unsupported", "not_available"}:
         code = "location_unavailable"
         message = (
@@ -601,14 +618,27 @@ async def run_assistant_search(req: PlaceSearchRequest) -> AssistantSearchRespon
             query="", error="Empty query", error_code="empty_query"
         )
 
-    req_params = await extract_search_params(query, req.language)
+    if req.exact_place:
+        req_params = {
+            "place_type": "place",
+            "open_now": False,
+            "drive_through": False,
+            "along_route": False,
+            "near_destination": False,
+            "nearby": False,
+            "location_hint": _extract_location_hint(query),
+        }
+    else:
+        req_params = await extract_search_params(query, req.language)
     geoapify_used = False
     notes: list[str] = []
 
     # An unrecognized category must not be sent to Google Maps as the literal
     # word "place" — that produces unrelated name matches.
     place_type = str(req_params.get("place_type") or "").strip().lower()
-    if not place_type or place_type in {"place", "places", "anywhere", "somewhere"}:
+    if not req.exact_place and (
+        not place_type or place_type in {"place", "places", "anywhere", "somewhere"}
+    ):
         return AssistantSearchResponse(
             query=query,
             search_query="",
@@ -625,25 +655,45 @@ async def run_assistant_search(req: PlaceSearchRequest) -> AssistantSearchRespon
     gps_status = (getattr(req, "gps_status", None) or "").strip().lower()
     near_destination = bool(req_params.get("near_destination"))
     along_route = bool(req_params.get("along_route"))
+    raw_location = (req.location_hint or req_params.get("location_hint") or "").strip()
+    location_label = _clean_location_label(raw_location)
 
     current = _parse_coord_list([req.lat, req.lon]) if req.lat is not None and req.lon is not None else None
+    if gps_status in _GPS_FAILURE_STATUSES:
+        current = None
+    if current is not None and req.location_timestamp is not None:
+        age_ms = time.time() * 1000 - req.location_timestamp
+        if age_ms < 0 or age_ms > 45000:
+            current = None
+            if not location_label:
+                gps_status = "stale"
     start = _parse_coord_list(req.route_start)
     end = _parse_coord_list(req.route_end)
 
-    if near_destination:
-        reference = end or current or start
+    if location_label:
+        reference = None
+    elif near_destination:
+        reference = end
+        if destination:
+            location_label = _clean_location_label(destination)
+    elif along_route:
+        route_points = [p for p in (_parse_coord_list(g) for g in req.route_geometry) if p is not None]
+        if len(route_points) < 2:
+            return AssistantSearchResponse(
+                query=query,
+                params=req_params,
+                error="No active route geometry",
+                error_code="route_context_unavailable",
+                recommendation="I don't have an active route to search along. Ask for places nearby or tell me an area.",
+            )
+        reference = current or start or route_points[0]
     elif current is not None:
         reference = current
     else:
-        reference = start or end
-
-    raw_location = (req.location_hint or req_params.get("location_hint") or "").strip()
-    location_label = _clean_location_label(raw_location)
-    if near_destination and not location_label and destination:
-        location_label = _clean_location_label(destination)
+        reference = None
 
     if not settings.has_serpapi:
-        search_query = build_search_query(req_params, location_label)
+        search_query = query if req.exact_place else build_search_query(req_params, location_label)
         return AssistantSearchResponse(
             query=query,
             search_query=search_query,
@@ -663,8 +713,8 @@ async def run_assistant_search(req: PlaceSearchRequest) -> AssistantSearchRespon
             geoapify_used = True
             location_label = resolved.get("name") or location_label
 
-    search_query = build_search_query(req_params, location_label)
-    if reference is None and not location_label:
+    search_query = query if req.exact_place else build_search_query(req_params, location_label)
+    if reference is None and not location_label and not req.exact_place:
         return _location_failure_response(
             query=query,
             search_query=search_query,
@@ -714,7 +764,15 @@ async def run_assistant_search(req: PlaceSearchRequest) -> AssistantSearchRespon
         route_geometry=route_geometry,
     )
     results = results[: max(1, min(req.limit, 10))]
-    recommendation = build_recommendation(results, req_params)
+    recommendation = (
+        f"I couldn't find {query} in live place results. Would you like me to broaden the search?"
+        if req.exact_place and not results
+        else build_recommendation(results, req_params)
+    )
+    if current is not None and reference == current and req.location_accuracy_m is not None:
+        accuracy = round(req.location_accuracy_m)
+        recommendation = f"Your GPS reports about {accuracy} m accuracy. {recommendation}"
+        notes.append(f"Current location accuracy is about {accuracy} m.")
     if any(r.drive_through is None for r in results) and req_params.get("drive_through"):
         notes.append("Drive-through availability was not confirmed by the data source.")
     if any(r.open_now is None for r in results) and req_params.get("open_now"):
