@@ -115,6 +115,24 @@ class VoiceOverhaulBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r3.journey.temporary_destination.title, "Third Wave Coffee, Bandra")
             self.assertEqual(r3.journey.original_destination, "Pune")
 
+    async def test_bare_business_name_selects_from_recent_search(self) -> None:
+        search_res = AssistantSearchResponse(
+            query="cafes",
+            recommendation="Blue Tokai Coffee is nearby.",
+            results=[_place("Blue Tokai Coffee", 19.11, 72.91)],
+            source="mock",
+        )
+        search = AsyncMock(return_value=search_res)
+        with patch("app.main.run_assistant_search", search):
+            await fatigue_chat(self._req("vo-bare-name", "Suggest me some nearby cafes."))
+            selected = await fatigue_chat(
+                self._req("vo-bare-name", "Blue Tokai Coffee")
+            )
+        self.assertEqual(search.await_count, 1)
+        self.assertEqual(selected.journey_action, "select_place")
+        self.assertEqual(selected.journey.temporary_destination.title, "Blue Tokai Coffee")
+        self.assertEqual(selected.journey.original_destination, "Pune")
+
     async def test_named_place_with_no_active_search_verifies_and_installs_temp_stop(self) -> None:
         borivali = _place("Third Wave Coffee, Borivali West", 19.23, 72.85)
         search_res = AssistantSearchResponse(
