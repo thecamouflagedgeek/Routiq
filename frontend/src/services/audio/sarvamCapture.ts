@@ -18,16 +18,26 @@
 import { api } from '../api'
 import type { SpeechEvent } from './transport'
 
-/** RMS threshold (0..1 normalized). Speech above this is "voice". */
-const RMS_THRESHOLD = 0.02
+/** Minimum RMS threshold (0..1 normalized) to start speech in a quiet cabin. */
+const MIN_START_RMS = 0.015
+/** Maximum adaptive RMS threshold so loud cabin noise doesn't block speech. */
+const MAX_START_RMS = 0.06
+/** Adaptive noise-floor multiplier for speech onset. */
+const NOISE_MULTIPLIER = 2.5
+/** Hysteresis ratio for continuing active speech (avoids clipping soft endings). */
+const CONTINUE_RATIO = 0.65
 /** sustained loudness (ms) before speech is considered started */
-const SPEECH_START_MS = 350
+const SPEECH_START_MS = 200
+/** pre-roll audio (ms) kept before speech onset so short words aren't clipped */
+const PRE_ROLL_MS = 300
 /** sustained silence (ms) before the segment is finalized */
-const SPEECH_END_MS = 1100
+const SPEECH_END_MS = 1200
 /** hard cap on a single segment (ms) — a long utterance is still sent */
-const MAX_SEGMENT_MS = 15000
-/** rolling buffer cap (ms) so memory stays bounded */
-const ROLLING_CAP_MS = 15000
+const MAX_SEGMENT_MS = 18000
+/** rolling buffer cap (ms) — larger than MAX_SEGMENT_MS + PRE_ROLL_MS */
+const ROLLING_CAP_MS = 22000
+/** pad (ms) preserved when trimming leading/trailing silence */
+const TRIM_PAD_MS = 150
 
 interface Chunk {
   at: number // samples written before this chunk
@@ -45,19 +55,23 @@ export class SarvamVadCapture {
   private source: MediaStreamAudioSourceNode | null = null
   private processor: ScriptProcessorNode | null = null
   private running = false
+  private starting = false
   private micBlocked = false
   private sampleRate = 16000
   private chunks: Chunk[] = []
   private totalSamples = 0
   private segmentStart: number | null = null
+  private pendingStartSample: number | null = null
   private speechActive = false
+  private noiseFloor = 0.006
   private speechStartTimer: number | null = null
   private silenceTimer: number | null = null
   private segmentTimer: number | null = null
-  private transcribing = false
+  private transcribeQueue: Promise<void> = Promise.resolve()
   private language = 'auto'
   /** incremented on stop() so in-flight transcription results are ignored */
   private runToken = 0
+  private deviceChangeHandler: (() => void) | null = null
   private handlers: SarvamCaptureHandlers
 
   constructor(handlers: SarvamCaptureHandlers) {
@@ -71,24 +85,34 @@ export class SarvamVadCapture {
   /** Open the mic and start continuous VAD. Returns true when the mic is up. */
   async start(): Promise<boolean> {
     if (this.running) return true
+    if (this.starting) return false
     if (this.micBlocked) return false
     if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.micBlocked = true
       this.handlers.onStatus?.({ listening: false, micBlocked: true })
       return false
     }
+    this.starting = true
+    const token = this.runToken
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       })
     } catch {
+      this.starting = false
       this.micBlocked = true
       this.handlers.onStatus?.({ listening: false, micBlocked: true })
       this.handlers.onEvent({ kind: 'error', error: 'not-allowed' })
       return false
     }
+    if (token !== this.runToken) {
+      this.starting = false
+      this.teardownStream()
+      return false
+    }
     const Ctor = window.AudioContext || (window as any).webkitAudioContext
     if (!Ctor) {
+      this.starting = false
       this.teardownStream()
       this.micBlocked = true
       this.handlers.onStatus?.({ listening: false, micBlocked: true })
@@ -114,7 +138,27 @@ export class SarvamVadCapture {
     this.source.connect(this.processor)
     this.processor.connect(this.ctx.destination)
     this.processor.onaudioprocess = (e) => this.onAudio(e.inputBuffer.getChannelData(0))
+    this.stream.getAudioTracks().forEach((track) => {
+      track.onended = () => {
+        if (this.running && token === this.runToken) {
+          this.stop()
+          this.handlers.onEvent({ kind: 'error', error: 'audio-capture' })
+        }
+      }
+    })
+    if (navigator.mediaDevices?.addEventListener && !this.deviceChangeHandler) {
+      this.deviceChangeHandler = () => {
+        if (!this.running) return
+        const alive = this.stream?.getAudioTracks().some((t) => t.readyState === 'live') ?? false
+        if (!alive) {
+          this.stop()
+          this.handlers.onEvent({ kind: 'error', error: 'audio-capture' })
+        }
+      }
+      navigator.mediaDevices.addEventListener('devicechange', this.deviceChangeHandler)
+    }
     this.running = true
+    this.starting = false
     this.handlers.onStatus?.({ listening: true, micBlocked: false })
     return true
   }
@@ -143,10 +187,22 @@ export class SarvamVadCapture {
       out[oi] = Math.max(-32768, Math.min(32767, Math.round(avg * 32767)))
     }
     const rms = count > 0 ? Math.sqrt(sum / count) : 0
+    const startThreshold = Math.max(
+      MIN_START_RMS,
+      Math.min(MAX_START_RMS, this.noiseFloor * NOISE_MULTIPLIER),
+    )
+    const activeThreshold = startThreshold * CONTINUE_RATIO
+    if (!this.speechActive && rms <= startThreshold) {
+      this.noiseFloor = 0.95 * this.noiseFloor + 0.05 * Math.min(rms, 0.05)
+    }
     this.pushChunk(out)
 
-    if (rms > RMS_THRESHOLD) {
+    if (rms > (this.speechActive ? activeThreshold : startThreshold)) {
       if (!this.speechActive) {
+        if (this.pendingStartSample == null) {
+          const preRollSamples = Math.round((PRE_ROLL_MS / 1000) * 16000)
+          this.pendingStartSample = Math.max(0, this.totalSamples - out.length - preRollSamples)
+        }
         if (this.speechStartTimer == null) {
           this.speechStartTimer = window.setTimeout(() => {
             this.speechStartTimer = null
@@ -162,7 +218,9 @@ export class SarvamVadCapture {
         window.clearTimeout(this.speechStartTimer)
         this.speechStartTimer = null
       }
-      if (this.speechActive && this.silenceTimer == null) {
+      if (!this.speechActive) {
+        this.pendingStartSample = null
+      } else if (this.silenceTimer == null) {
         this.silenceTimer = window.setTimeout(() => this.endSpeech(), SPEECH_END_MS)
       }
     }
@@ -183,9 +241,11 @@ export class SarvamVadCapture {
   }
 
   private beginSpeech() {
-    if (this.speechActive || this.transcribing) return
+    if (this.speechActive) return
     this.speechActive = true
-    this.segmentStart = this.totalSamples
+    const earliest = this.chunks[0]?.at ?? this.totalSamples
+    this.segmentStart = Math.max(earliest, this.pendingStartSample ?? this.totalSamples)
+    this.pendingStartSample = null
     this.handlers.onEvent({ kind: 'speechstart' })
     this.segmentTimer = window.setTimeout(() => this.endSpeech(), MAX_SEGMENT_MS)
   }
@@ -203,17 +263,23 @@ export class SarvamVadCapture {
     this.speechActive = false
     const start = this.segmentStart ?? this.totalSamples
     this.segmentStart = null
-    const pcm = this.collect(start, this.totalSamples)
+    const rawPcm = this.collect(start, this.totalSamples)
+    const pcm = trimSilence(rawPcm, 16000, Math.max(0.008, this.noiseFloor * 1.5))
     if (pcm.length < 1600) return // < 100ms — too short to be speech
-    this.transcribing = true
-    void this.transcribe(pcm)
+    const token = this.runToken
+    this.transcribeQueue = this.transcribeQueue
+      .then(() => this.transcribe(pcm, token))
+      .catch(() => {})
   }
 
   private collect(from: number, to: number): Int16Array {
-    const out = new Int16Array(to - from)
+    const earliest = this.chunks[0]?.at ?? to
+    const safeFrom = Math.max(from, earliest)
+    if (to <= safeFrom) return new Int16Array(0)
+    const out = new Int16Array(to - safeFrom)
     let o = 0
     for (const c of this.chunks) {
-      const cFrom = Math.max(c.at, from)
+      const cFrom = Math.max(c.at, safeFrom)
       const cTo = Math.min(c.at + c.data.length, to)
       if (cTo > cFrom) out.set(c.data.subarray(cFrom - c.at, cTo - c.at), o)
       o += Math.max(0, cTo - cFrom)
@@ -221,8 +287,8 @@ export class SarvamVadCapture {
     return out
   }
 
-  private async transcribe(pcm: Int16Array) {
-    const token = this.runToken
+  private async transcribe(pcm: Int16Array, token: number) {
+    if (token !== this.runToken || !this.running) return
     const wav = encodeWav(pcm, 16000)
     try {
       const res = await api.fatigueTranscribe(wav, this.language)
@@ -239,18 +305,33 @@ export class SarvamVadCapture {
       if (token === this.runToken && this.running) {
         this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
       }
-    } finally {
-      if (token === this.runToken) this.transcribing = false
     }
   }
 
   stop() {
     this.runToken += 1
     this.running = false
-    if (this.speechStartTimer != null) window.clearTimeout(this.speechStartTimer)
-    if (this.silenceTimer != null) window.clearTimeout(this.silenceTimer)
-    if (this.segmentTimer != null) window.clearTimeout(this.segmentTimer)
-    this.processor?.disconnect()
+    this.starting = false
+    if (this.speechStartTimer != null) {
+      window.clearTimeout(this.speechStartTimer)
+      this.speechStartTimer = null
+    }
+    if (this.silenceTimer != null) {
+      window.clearTimeout(this.silenceTimer)
+      this.silenceTimer = null
+    }
+    if (this.segmentTimer != null) {
+      window.clearTimeout(this.segmentTimer)
+      this.segmentTimer = null
+    }
+    if (this.deviceChangeHandler && navigator.mediaDevices?.removeEventListener) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.deviceChangeHandler)
+      this.deviceChangeHandler = null
+    }
+    if (this.processor) {
+      this.processor.onaudioprocess = null
+      this.processor.disconnect()
+    }
     this.source?.disconnect()
     this.ctx?.close().catch(() => {})
     this.teardownStream()
@@ -259,8 +340,9 @@ export class SarvamVadCapture {
     this.ctx = null
     this.chunks = []
     this.totalSamples = 0
+    this.segmentStart = null
+    this.pendingStartSample = null
     this.speechActive = false
-    this.transcribing = false
     this.handlers.onStatus?.({ listening: false, micBlocked: this.micBlocked })
   }
 
@@ -292,4 +374,35 @@ export function encodeWav(samples: Int16Array, sampleRate: number): Blob {
   view.setUint32(40, samples.length * 2, true)
   new Int16Array(buffer, 44).set(samples)
   return new Blob([buffer], { type: 'audio/wav' })
+}
+
+/** Trim leading and trailing near-silence while keeping a short pad. */
+export function trimSilence(
+  samples: Int16Array,
+  sampleRate: number,
+  rmsThreshold: number,
+): Int16Array {
+  if (samples.length === 0) return samples
+  const win = Math.max(160, Math.round(sampleRate * 0.02)) // 20ms windows
+  const ampThresh = rmsThreshold * 32767
+  let first = -1
+  let last = -1
+  for (let i = 0; i < samples.length; i += win) {
+    const end = Math.min(samples.length, i + win)
+    let sum = 0
+    for (let j = i; j < end; j++) {
+      const v = samples[j]
+      sum += v * v
+    }
+    const rms = Math.sqrt(sum / (end - i))
+    if (rms >= ampThresh) {
+      if (first === -1) first = i
+      last = end
+    }
+  }
+  if (first === -1) return new Int16Array(0)
+  const pad = Math.round((TRIM_PAD_MS / 1000) * sampleRate)
+  const from = Math.max(0, first - pad)
+  const to = Math.min(samples.length, last + pad)
+  return samples.subarray(from, to)
 }

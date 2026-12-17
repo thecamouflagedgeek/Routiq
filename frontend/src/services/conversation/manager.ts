@@ -64,7 +64,7 @@
  *    before falling back — the session can never wedge on onboarding.
  */
 import { api } from '../api'
-import type { AudioTransport } from '../audio/transport'
+import { classifyRecognitionError, type AudioTransport } from '../audio/transport'
 import { CRITICAL_MESSAGE, promptIntervalFor } from '../fatigue/engine'
 import { DEMO_SILENCE_PROMPT } from '../fatigue/demoScript'
 import type { DemoStep } from '../fatigue/demoScript'
@@ -203,6 +203,12 @@ export class ConversationManager {
   private ttsSeq = 0
   /** timers owned by the currently active TTS utterance (cleared on barge-in) */
   private ttsTimers: number[] = []
+  /** session & turn generation counters to drop stale async callbacks */
+  private sessionSeq = 0
+  private turnSeq = 0
+  private lastTranscriptNorm = ''
+  private lastTranscriptAt = 0
+  private lastSttRecoveryAt = 0
 
   constructor(deps: ManagerDeps) {
     this.deps = deps
@@ -776,8 +782,9 @@ export class ConversationManager {
     if (this.speaking || this.handlingTurn) return
     // Never prompt before the cooldown is up — long quiet periods are by design.
     if (this.nextPromptAt != null && Date.now() < this.nextPromptAt) return
+    const sess = this.sessionSeq
     const { text, source } = await this.pickQuestion()
-    if (!this.deps.isActive()) return
+    if (sess !== this.sessionSeq || !this.deps.isActive()) return
     const phaseNow = this.getPhase()
     if (phaseNow === 'waiting' || phaseNow === 'analyzing' || this.speaking || this.handlingTurn) return
     this.issuePrompt(text, source)
@@ -874,6 +881,8 @@ export class ConversationManager {
     const durationMs = Math.max(0, performance.now() - (this.questionStartRef + safeLatency * 1000))
     const words = text ? text.trim().split(/\s+/).filter(Boolean).length : 0
     const wpm = durationMs > 800 && words > 2 ? words / (durationMs / 60000) : undefined
+    const sess = this.sessionSeq
+    const turn = ++this.turnSeq
 
     this.deps
       .emitEvent({
@@ -887,6 +896,7 @@ export class ConversationManager {
         simulated: !text,
       })
       .then((d) => {
+        if (sess !== this.sessionSeq || turn !== this.turnSeq) return
         this.handlingTurn = false
         if (!this.deps.isActive()) return
         // Risk-adaptive pacing: healthy responses earn a long quiet period;
@@ -928,6 +938,7 @@ export class ConversationManager {
         }
       })
       .catch(() => {
+        if (sess !== this.sessionSeq || turn !== this.turnSeq) return
         this.handlingTurn = false
         if (this.deps.isActive()) this.setPhase('quiet')
       })
@@ -1096,6 +1107,9 @@ export class ConversationManager {
       this.setPhase('quiet')
     }
 
+    const sess = this.sessionSeq
+    const turn = ++this.turnSeq
+
     try {
       const res = await api.fatigueChat({
         intent: 'driver_initiated',
@@ -1106,7 +1120,7 @@ export class ConversationManager {
         road_context: this.deps.roadContext(),
         journey: this.journey ?? undefined,
       })
-      if (!this.deps.isActive()) return
+      if (sess !== this.sessionSeq || turn !== this.turnSeq || !this.deps.isActive()) return
 
       // natural language switching — backend tells us the new language
       if (res.language && res.language !== this.language) {
@@ -1138,7 +1152,7 @@ export class ConversationManager {
       this.emit()
       this.speakText(reply, { onComplete: returnToListening })
     } catch {
-      if (!this.deps.isActive()) return
+      if (sess !== this.sessionSeq || turn !== this.turnSeq || !this.deps.isActive()) return
       const reply =
         (intent === 'DESTINATION_QUERY'
           ? destinationReplyFromContext(this.deps.roadContext())
@@ -1279,6 +1293,10 @@ export class ConversationManager {
   // ----------------------------------------------------------- lifecycle
   start(mode: 'live' | 'demo') {
     if (this.deps.isActive()) return
+    this.sessionSeq += 1
+    this.turnSeq += 1
+    this.lastTranscriptNorm = ''
+    this.lastTranscriptAt = 0
     this.clearTimers()
     this.clearDemoTimers()
     this.handlingTurn = false
@@ -1354,6 +1372,8 @@ export class ConversationManager {
   }
 
   stop() {
+    this.sessionSeq += 1
+    this.turnSeq += 1
     this.deps.setActive(false)
     this.ttsSeq += 1
     this.speaking = false
@@ -1381,6 +1401,8 @@ export class ConversationManager {
   }
 
   pause() {
+    this.sessionSeq += 1
+    this.turnSeq += 1
     this.deps.setActive(false)
     this.ttsSeq += 1
     this.speaking = false
@@ -1396,6 +1418,8 @@ export class ConversationManager {
 
   resume() {
     if (this.deps.isActive()) return
+    this.sessionSeq += 1
+    this.turnSeq += 1
     this.clearTimers()
     this.clearDemoTimers()
     this.handlingTurn = false
@@ -1417,6 +1441,8 @@ export class ConversationManager {
   }
 
   recover() {
+    this.sessionSeq += 1
+    this.turnSeq += 1
     this.clearTimers()
     this.clearDemoTimers()
     this.ttsSeq += 1
@@ -1582,6 +1608,13 @@ export class ConversationManager {
       }
       const text = e.finalText?.trim()
       if (!text) return
+      const norm = text.toLowerCase().replace(/\s+/g, ' ')
+      const now = performance.now()
+      if (norm && norm === this.lastTranscriptNorm && now - this.lastTranscriptAt < 1500) {
+        return
+      }
+      this.lastTranscriptNorm = norm
+      this.lastTranscriptAt = now
       if (this.speaking) {
         if (isTtsEcho(text, this.currentTtsText)) {
           // our own voice — ignore, keep speaking
@@ -1605,6 +1638,33 @@ export class ConversationManager {
         return
       }
       this.onDriverSpeech(text, e.confidence)
+    } else if (e.kind === 'error' && e.error && this.deps.isActive()) {
+      const kind = classifyRecognitionError(e.error)
+      if (!kind) return
+      this.handlingTurn = false
+      if (kind === 'microphone_error') {
+        this.lastAction = { type: 'mic_unavailable' }
+        if (this.phase === 'analyzing') this.setPhase('quiet')
+        else this.emit()
+        return
+      }
+      // ASR error: recover cleanly so we never get stuck in speaking/analyzing.
+      const wasAnalyzing = this.phase === 'analyzing'
+      if (wasAnalyzing) this.setPhase('quiet')
+      const now = performance.now()
+      if (!this.speaking && now - this.lastSttRecoveryAt > 10000) {
+        this.lastSttRecoveryAt = now
+        const recovery = "Sorry, I didn't catch that. Please say that again."
+        this.speakText(recovery, {
+          onComplete: () => {
+            if (this.deps.isActive() && this.deps.mode() === 'live') {
+              this.deps.transport()?.ask()
+            }
+          },
+        })
+      } else if (this.deps.mode() === 'live') {
+        this.deps.transport()?.ask()
+      }
     }
   }
 }

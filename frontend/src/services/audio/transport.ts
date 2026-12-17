@@ -287,11 +287,14 @@ export function createBrowserAudioTransport(): AudioTransport {
   const speechCbs = new Set<(e: SpeechEvent) => void>()
   let rec: ReturnType<typeof createRecognition> | null = null
   let started = false
+  let sessionSeq = 0
   let currentLang = 'en-US'
   /** Chrome can re-deliver the same final result when a recognizer restarts.
-   *  Ignore a final result that lands within this window of the previous one. */
+   *  Ignore an identical normalized final result within this window. */
   let lastFinalAt = 0
-  const FINAL_DEDUPE_MS = 900
+  let lastFinalNorm = ''
+  const FINAL_DEDUPE_MS = 1500
+  let deviceChangeHandler: (() => void) | null = null
 
   const setStatus = (patch: Partial<AudioStatus>) => {
     status = { ...status, ...patch }
@@ -301,12 +304,20 @@ export function createBrowserAudioTransport(): AudioTransport {
   const emit = (e: SpeechEvent) => speechCbs.forEach((cb) => cb(e))
 
   const ensureSarvamCapture = () => {
-    if (!useSarvamStt || sarvam) return
+    if (!useSarvamStt || sarvam || !started) return
+    const seq = sessionSeq
     sarvam = new SarvamVadCapture({
-      onEvent: emit,
-      onStatus: (s) => setStatus({ listening: s.listening, micBlocked: s.micBlocked }),
+      onEvent: (e) => {
+        if (seq === sessionSeq && started) emit(e)
+      },
+      onStatus: (s) => {
+        if (seq === sessionSeq && started) {
+          setStatus({ listening: s.listening, micBlocked: s.micBlocked })
+        }
+      },
     })
     void sarvam.start().then((ok) => {
+      if (seq !== sessionSeq || !started) return
       if (ok) setStatus({ sttSource: 'sarvam', listening: true })
       else setStatus({ sttSource: 'none', micBlocked: true })
     })
@@ -336,22 +347,35 @@ export function createBrowserAudioTransport(): AudioTransport {
     emit({ kind: 'error', error: code })
   }
 
-  const makeRecognition = () =>
-    createRecognition({
+  const makeRecognition = () => {
+    const seq = sessionSeq
+    return createRecognition({
       language: currentLang,
-      onStart: () => setStatus({ listening: true }),
-      onEnd: () => setStatus({ listening: false }),
-      onSpeechStart: () => emit({ kind: 'speechstart' }),
+      onStart: () => {
+        if (seq === sessionSeq && started) setStatus({ listening: true })
+      },
+      onEnd: () => {
+        if (seq === sessionSeq && started) setStatus({ listening: false })
+      },
+      onSpeechStart: () => {
+        if (seq === sessionSeq && started) emit({ kind: 'speechstart' })
+      },
       onResult: (finalText, interimText, confidence) => {
+        if (seq !== sessionSeq || !started) return
         if (finalText) {
+          const norm = finalText.trim().toLowerCase().replace(/\s+/g, ' ')
           const now = performance.now()
-          if (now - lastFinalAt < FINAL_DEDUPE_MS) return
+          if (norm && norm === lastFinalNorm && now - lastFinalAt < FINAL_DEDUPE_MS) return
           lastFinalAt = now
+          lastFinalNorm = norm
         }
         emit({ kind: 'result', finalText, interimText, confidence })
       },
-      onError: handleRecognitionError,
+      onError: (code) => {
+        if (seq === sessionSeq && started) handleRecognitionError(code)
+      },
     })
+  }
 
   const ensureRecognition = () => {
     if (!rec) {
@@ -372,15 +396,39 @@ export function createBrowserAudioTransport(): AudioTransport {
     start() {
       if (started) return
       started = true
+      sessionSeq += 1
+      lastFinalAt = 0
+      lastFinalNorm = ''
       playback.start()
       initVoices()
       if (useSarvamStt) ensureSarvamCapture()
       else ensureRecognition()
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener && !deviceChangeHandler) {
+        deviceChangeHandler = () => {
+          if (!started) return
+          if (!useSarvamStt && rec) {
+            rec.stop()
+            rec = makeRecognition()
+            try {
+              rec.start()
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        navigator.mediaDevices.addEventListener('devicechange', deviceChangeHandler)
+      }
       setStatus({ supported: true, micBlocked: false, lastError: null })
     },
     stop() {
       started = false
+      sessionSeq += 1
+      if (deviceChangeHandler && typeof navigator !== 'undefined' && navigator.mediaDevices?.removeEventListener) {
+        navigator.mediaDevices.removeEventListener('devicechange', deviceChangeHandler)
+        deviceChangeHandler = null
+      }
       rec?.stop()
+      rec = null
       sarvam?.stop()
       sarvam = null
       playback.stop()
