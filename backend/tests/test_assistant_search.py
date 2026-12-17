@@ -5,8 +5,9 @@ scripts/smoke_providers.py (one request per provider).
 """
 from __future__ import annotations
 
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app.config import settings
 from app.models import PlaceSearchRequest
@@ -171,6 +172,95 @@ class AssistantSearchMockTests(unittest.IsolatedAsyncioTestCase):
             res = await run_assistant_search(PlaceSearchRequest(query="Find me a coffee shop", lat=19.05, lon=72.82))
         self.assertEqual(res.results, [])
         self.assertIn("Invalid API key", res.error or "")
+
+    async def test_explicit_area_overrides_current_gps(self):
+        serp = AsyncMock(return_value=[])
+        geo = AsyncMock(return_value={"name": "Bandra West", "lat": 19.06, "lon": 72.83})
+        with patch.object(settings, "serpapi_api_key", "test-key"), \
+             patch.object(settings, "geoapify_api_key", "geo-key"), \
+             patch("app.services.assistant_search.groq_service.extract_place_search", return_value=None), \
+             patch("app.services.assistant_search.GeoapifyProvider.geocode", geo), \
+             patch("app.services.assistant_search.serpapi_provider.search", serp):
+            await run_assistant_search(
+                PlaceSearchRequest(
+                    query="Find cafes near Bandra West",
+                    lat=19.10,
+                    lon=72.90,
+                    gps_status="available",
+                )
+            )
+        geo.assert_awaited_once_with("Bandra West")
+        self.assertEqual(serp.await_args.kwargs["lat"], 19.06)
+        self.assertEqual(serp.await_args.kwargs["lon"], 72.83)
+
+    async def test_stale_gps_does_not_fall_back_to_route_origin(self):
+        serp = AsyncMock(return_value=[])
+        with patch.object(settings, "serpapi_api_key", "test-key"), \
+             patch("app.services.assistant_search.groq_service.extract_place_search", return_value=None), \
+             patch("app.services.assistant_search.serpapi_provider.search", serp):
+            result = await run_assistant_search(
+                PlaceSearchRequest(
+                    query="Suggest cafes nearby",
+                    lat=19.10,
+                    lon=72.90,
+                    gps_status="available",
+                    location_timestamp=time.time() * 1000 - 60000,
+                    route_start=[19.0, 72.8],
+                    route_end=[18.5, 73.8],
+                )
+            )
+        self.assertEqual(result.error_code, "location_stale")
+        serp.assert_not_awaited()
+
+    async def test_near_destination_uses_destination_not_current_gps(self):
+        serp = AsyncMock(return_value=[])
+        with patch.object(settings, "serpapi_api_key", "test-key"), \
+             patch("app.services.assistant_search.groq_service.extract_place_search", return_value=None), \
+             patch("app.services.assistant_search.serpapi_provider.search", serp):
+            await run_assistant_search(
+                PlaceSearchRequest(
+                    query="Find cafes near my destination",
+                    lat=19.10,
+                    lon=72.90,
+                    route_start=[19.0, 72.8],
+                    route_end=[18.5, 73.8],
+                    destination="Pune",
+                    gps_status="available",
+                )
+            )
+        self.assertEqual(serp.await_args.kwargs["lat"], 18.5)
+        self.assertEqual(serp.await_args.kwargs["lon"], 73.8)
+
+    async def test_exact_place_keeps_business_name_and_does_not_parse_category(self):
+        serp = AsyncMock(return_value=[])
+        extract = AsyncMock()
+        with patch.object(settings, "serpapi_api_key", "test-key"), \
+             patch("app.services.assistant_search.groq_service.extract_place_search", extract), \
+             patch("app.services.assistant_search.serpapi_provider.search", serp):
+            await run_assistant_search(
+                PlaceSearchRequest(
+                    query="Third Wave Coffee, Borivali",
+                    lat=19.10,
+                    lon=72.90,
+                    gps_status="available",
+                    exact_place=True,
+                )
+            )
+        extract.assert_not_awaited()
+        self.assertEqual(serp.await_args.args[0], "Third Wave Coffee, Borivali")
+        self.assertEqual(serp.await_args.kwargs["lat"], 19.10)
+        self.assertEqual(serp.await_args.kwargs["lon"], 72.90)
+
+    async def test_route_search_without_route_geometry_does_not_search_nearby(self):
+        serp = AsyncMock(return_value=[])
+        with patch.object(settings, "serpapi_api_key", "test-key"), \
+             patch("app.services.assistant_search.groq_service.extract_place_search", return_value=None), \
+             patch("app.services.assistant_search.serpapi_provider.search", serp):
+            result = await run_assistant_search(
+                PlaceSearchRequest(query="Find restaurants on my route", lat=19.1, lon=72.9)
+            )
+        self.assertEqual(result.error_code, "route_context_unavailable")
+        serp.assert_not_awaited()
 
 
 if __name__ == "__main__":
