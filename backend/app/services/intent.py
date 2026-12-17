@@ -151,6 +151,7 @@ _PLACE_CATEGORY = (
     r"|atms?|hotels?|motels?|lodges?|parking|washrooms?|toilets?|restrooms?"
     r"|baker(?:y|ies)|shops?|stores?|supermarkets?|grocer(?:y|ies)"
     r"|hospitals?|clinics?|drive[\s-]?throughs?"
+    r"|tourist\s+attractions?|places?\s+to\s+visit|things?\s+to\s+do|sightseeing"
 )
 _PLACE_REQUEST_VERB = (
     r"find|search(?:ing)?|look(?:ing)?\s+for|show|suggest|recommend|need|want"
@@ -173,6 +174,7 @@ PLACE_PATTERNS = [
     rf"\b(?:{_PLACE_CATEGORY})\b.*\b(?:{_PLACE_QUALIFIER})\b",
     rf"\b(?:{_PLACE_QUALIFIER})\b.*\b(?:{_PLACE_CATEGORY})\b",
     rf"^\s*(?:(?:any|some|good|best|are\s+there|is\s+there|do\s+you\s+know|do\s+you\s+have|please|can\s+you|could\s+you|suggest|recommend)\s+)*(?:{_PLACE_CATEGORY})\s*(?:please|around|nearby|near\s+me|around\s+here)?\s*[?.!]*\s*$",
+    r"\b(?:interesting|popular|tourist)\s+(?:places|spots|attractions)\b|\bthings?\s+to\s+do\b|\bsightseeing\b",
     r"\b(?:open now|nearby|near me|near us|on my route|along my route|ahead on my route|on the way|along the way|near destination|near my destination)\b",
     r"\b(take|need|want|have)\b.*\b(a\s+)?(?:break|rest|nap)\b",
     r"\b(hungry|starving)\b",
@@ -343,6 +345,18 @@ def is_place_selection(text: str) -> bool:
     if not text or not text.strip():
         return False
     return _any(PLACE_SELECTION_PATTERNS, text.strip())
+
+
+def is_location_identification_request(text: str) -> bool:
+    """True for questions that ask what is at the driver's current position."""
+    return bool(
+        re.search(
+            r"\b(?:what(?:'s| is) (?:this|that) place|what place is this|"
+            r"identify (?:this|that) place|where am i)\b",
+            (text or "").strip(),
+            flags=re.I,
+        )
+    )
 
 
 def is_resume_journey(text: str) -> bool:
