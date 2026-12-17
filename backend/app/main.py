@@ -84,6 +84,7 @@ from app.services.place_selection import (
     extract_named_destination,
     is_affirmative,
     is_negative,
+    is_place_name_selection,
     is_pure_selection_reference,
     is_stop_detour_request,
     resolve_place_selection,
@@ -93,6 +94,7 @@ from app.services.assistant_search import place_query_text, run_assistant_search
 from app.services.intent import (
     classify_intent,
     fatigue_severity,
+    is_location_identification_request,
     is_place_search,
     is_cancel_stop,
     is_resume_journey,
@@ -457,6 +459,7 @@ _GPS_FAILURE_STATUSES = {
     "timeout",
     "unsupported",
     "error",
+    "stale",
 }
 
 
@@ -486,6 +489,10 @@ def _current_position(req: FatigueChatRequest) -> Optional[tuple[float, float]]:
     gps = (req.gps_status or ctx.get("gps_status") or "").strip().lower()
     if gps in _GPS_FAILURE_STATUSES:
         return None
+    if req.location_timestamp is not None:
+        age_ms = time.time() * 1000 - req.location_timestamp
+        if age_ms < 0 or age_ms > 45000:
+            return None
     lat = req.lat if req.lat is not None else ctx.get("lat")
     lon = req.lon if req.lon is not None else ctx.get("lon")
     return _coord_pair((lat, lon))
@@ -557,8 +564,13 @@ def _journey_for_request(req: FatigueChatRequest) -> Optional[JourneyState]:
             if _has_original_state(req.journey):
                 return journeys.restore(req.session_id, req.journey)
         return state
-    if req.journey is not None and _has_original_state(req.journey):
-        return journeys.restore(req.session_id, req.journey)
+    if req.journey is not None:
+        restored = journeys.restore(req.session_id, req.journey)
+        if not _has_original_state(restored) and not restored.temporary_destination:
+            captured = _capture_original_from_context(req)
+            if captured is not None:
+                restored = journeys.capture_original(restored, *captured)
+        return restored
     captured = _capture_original_from_context(req)
     if captured is not None:
         state = journeys.create(req.session_id)
@@ -868,7 +880,13 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             is_resume = intent == "RESUME_JOURNEY" or is_resume_journey(driver_text)
             is_change = intent == "DESTINATION_CHANGE"
             named_dest = extract_named_destination(driver_text)
-            is_selection = intent == "PLACE_SELECTION" or bool(named_dest)
+            place_context = {
+                "results": [place.model_dump() for place in journey_state.search_context]
+            }
+            direct_name_selection = bool(journey_state.search_context) and is_place_name_selection(
+                driver_text, place_context
+            )
+            is_selection = intent == "PLACE_SELECTION" or bool(named_dest) or direct_name_selection
             if is_resume:
                 result = await journeys.resume(journey_state, current)
                 journeys.save(result.state)
@@ -920,6 +938,9 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                                 or ctx.get("destination_name")
                                 or ctx.get("route_end_label"),
                                 gps_status=req.gps_status or ctx.get("gps_status"),
+                                location_accuracy_m=req.location_accuracy_m,
+                                location_timestamp=req.location_timestamp,
+                                exact_place=True,
                             )
                         )
                     except Exception:
@@ -1061,6 +1082,8 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                     or ctx.get("destination_name")
                     or ctx.get("route_end_label"),
                     gps_status=req.gps_status or ctx.get("gps_status"),
+                    location_accuracy_m=req.location_accuracy_m,
+                    location_timestamp=req.location_timestamp,
                 )
             )
             if journey_state is not None and search.results:
@@ -1098,6 +1121,46 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                     "type": "place_search",
                     "search": {"error_code": "place_search_failed"},
                 }
+
+    if driver_text and is_location_identification_request(driver_text) and intent not in (
+        "EMERGENCY",
+        "FATIGUE_DISCLOSURE",
+    ):
+        if current is None:
+            reply = (
+                "ताज़ा GPS लोकेशन नहीं मिली। कृपया जगह का नाम या क्षेत्र बताएं।"
+                if language.startswith("hi")
+                else "I don't have a fresh GPS fix to identify this place. Tell me its name or area."
+            )
+        else:
+            try:
+                location = await geocode_svc.reverse_geocode(*current)
+            except Exception as exc:
+                Log.warn("assist", f"reverse geocode failed ({type(exc).__name__})")
+                location = None
+            address = location.formattedAddress if location else ""
+            name = location.name if location else ""
+            if address and not re.fullmatch(r"-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?", name):
+                reply = (
+                    f"आप {address} के पास हैं। GPS से सटीक जगह की पुष्टि नहीं हो सकी।"
+                    if language.startswith("hi")
+                    else f"You're near {address}. GPS alone can't confirm the exact place or business."
+                )
+            else:
+                reply = (
+                    "GPS से इस जगह की पहचान की पुष्टि नहीं हो सकी।"
+                    if language.startswith("hi")
+                    else "I couldn't identify the exact place from GPS alone."
+                )
+            if req.location_accuracy_m is not None:
+                accuracy = round(req.location_accuracy_m)
+                reply += (
+                    f" GPS सटीकता लगभग {accuracy} मीटर है।"
+                    if language.startswith("hi")
+                    else f" GPS reports about {accuracy} m accuracy."
+                )
+        source = "scripted"
+        action = {"type": "location_identification"}
 
     if session and driver_text:
         fatigue.handle_event(
