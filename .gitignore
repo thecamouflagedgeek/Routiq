@@ -25,6 +25,7 @@ build/
 
 # --- Freebuff ---
 .freebuff/
+.cloud-attachments/
 
 # --- Markdown documentation ---
 # Ignore all Markdown files
