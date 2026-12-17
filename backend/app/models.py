@@ -544,7 +544,9 @@ class FatigueChatRequest(BaseModel):
     route_end: Optional[list[float]] = None  # [lat, lon]
     route_geometry: list[list[float]] = Field(default_factory=list)  # [lat, lon] pairs
     destination: Optional[str] = None
-    gps_status: Optional[str] = None  # available | denied | unavailable | timeout | unsupported
+    gps_status: Optional[str] = None  # available | denied | unavailable | timeout | unsupported | stale
+    location_accuracy_m: Optional[float] = Field(default=None, ge=0)
+    location_timestamp: Optional[float] = None  # browser timestamp in milliseconds
 
 
 class PlaceSearchRequest(BaseModel):
@@ -558,6 +560,9 @@ class PlaceSearchRequest(BaseModel):
     route_geometry: list[list[float]] = Field(default_factory=list)
     destination: Optional[str] = None
     gps_status: Optional[str] = None
+    location_accuracy_m: Optional[float] = Field(default=None, ge=0)
+    location_timestamp: Optional[float] = None
+    exact_place: bool = False
     limit: int = 5
 
 
