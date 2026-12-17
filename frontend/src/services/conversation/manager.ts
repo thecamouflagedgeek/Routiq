@@ -78,6 +78,7 @@ import {
   fatigueReply,
   fatigueSeverityClient,
   introFor,
+  isInterimTtsEcho,
   isMusicOffer,
   isTtsEcho,
   languageConfirm,
@@ -194,16 +195,14 @@ export class ConversationManager {
   /** when the last TTS utterance finished — the echo lingers in the room and
    *  the mic keeps hearing it, so the echo filter stays armed briefly after */
   private lastTtsEndAt = 0
-  /** speechstart during TTS arms a barge-in candidate; only a real driver
-   *  result (not the echo) confirms it */
-  private bargeCandidate = false
-  private bargeDebounce: number | null = null
   /** consecutive missed responses for the current prompt: retry once, then
    *  escalate with an audible pull-over warning. */
   private noResponseCount = 0
   /** monotonically increasing TTS generation; stale callbacks are ignored so
    *  interrupted audio can never invoke a previous turn's onComplete. */
   private ttsSeq = 0
+  /** timers owned by the currently active TTS utterance (cleared on barge-in) */
+  private ttsTimers: number[] = []
 
   constructor(deps: ManagerDeps) {
     this.deps = deps
@@ -402,7 +401,19 @@ export class ConversationManager {
     this.demoTimers.push(id)
   }
 
+  private clearTtsTimers() {
+    this.ttsTimers.forEach((id) => window.clearTimeout(id))
+    this.ttsTimers = []
+  }
+
+  private ttsLater(fn: () => void, ms: number) {
+    const id = window.setTimeout(fn, ms)
+    this.ttsTimers.push(id)
+    return id
+  }
+
   private clearTimers() {
+    this.clearTtsTimers()
     this.timers.forEach((id) => window.clearTimeout(id))
     this.timers = []
     if (this.waitingInterval != null) {
@@ -425,22 +436,6 @@ export class ConversationManager {
   }
 
   // ------------------------------------------------------------- speech
-  private armBargeIn() {
-    this.bargeCandidate = true
-    if (this.bargeDebounce != null) window.clearTimeout(this.bargeDebounce)
-    this.bargeDebounce = window.setTimeout(() => {
-      this.bargeCandidate = false
-      this.bargeDebounce = null
-    }, 700)
-  }
-
-  private disarmBargeIn() {
-    this.bargeCandidate = false
-    if (this.bargeDebounce != null) {
-      window.clearTimeout(this.bargeDebounce)
-      this.bargeDebounce = null
-    }
-  }
 
   /**
    * TTS output path. Server-side preferred + failover provider audio is played
@@ -467,15 +462,20 @@ export class ConversationManager {
       if (done) return
       done = true
       if (seq !== this.ttsSeq) return
+      this.clearTtsTimers()
       this.speaking = false
       this.lastTtsEndAt = performance.now()
       this.emit()
       opts?.onComplete?.()
     }
     // Interrupt any previous utterance; its callback is now stale (seq bump).
+    this.clearTtsTimers()
     t.stopSpeaking()
     this.speaking = true
     this.emit()
+    // Keep the mic listening immediately during synthesis and playback so
+    // the driver can barge in at any point (e.g. saying "English" early).
+    if (this.deps.mode() === 'live') t.ask()
 
     const fallbackToBrowser = (reason: string) => {
       if (done || seq !== this.ttsSeq) return
@@ -497,19 +497,18 @@ export class ConversationManager {
       this.lastAction = { type: 'tts_browser_fallback' }
       this.emit()
       // Mic stays alive for barge-in while the browser voice speaks.
-      t.ask()
+      if (this.deps.mode() === 'live') t.ask()
       t.speak(text, { rate: opts?.rate ?? 1.0, lang: language, onEnd: complete })
       // Never let a browser voice that fails to fire `onend` wedge the loop.
-      this.later(() => complete(), 20000)
+      this.ttsLater(() => complete(), 20000)
     }
 
     let settled = false
-    const timer = window.setTimeout(() => {
-      if (settled) return
+    this.ttsLater(() => {
+      if (settled || seq !== this.ttsSeq) return
       settled = true
       fallbackToBrowser('request-timeout')
     }, 12000)
-    this.timers.push(timer)
     api
       .fatigueTTS(text, language)
       .then((res) => {
@@ -548,17 +547,19 @@ export class ConversationManager {
   }
 
   /** Driver began speaking while we were talking — interrupt TTS.
-   *  Only called after a confirmed (non-echo) driver result. */
+   *  Only called after a confirmed (non-echo) driver result or non-echo interim. */
   private bargeIn() {
     if (!this.speaking) return
     const t = this.deps.transport()
     this.ttsSeq += 1
+    this.clearTtsTimers()
     this.speaking = false
-    this.disarmBargeIn()
     this.currentTtsText = ''
+    this.lastTtsEndAt = 0
     this.emit()
     this.deps.emitEvent({ event_type: 'tts_interrupted' }).catch(() => {})
     t?.stopSpeaking()
+    if (this.deps.mode() === 'live') t?.ask()
   }
 
   // ------------------------------------------------------------ prompts
@@ -809,7 +810,6 @@ export class ConversationManager {
     t?.stopSpeaking()
     this.clearTimers()
     this.clearDemoTimers()
-    this.disarmBargeIn()
     this.speaking = false
     this.handlingTurn = false
     this.setPhase('alert')
@@ -829,7 +829,6 @@ export class ConversationManager {
       this.phase === 'analyzing' ||
       this.phase === 'alert' ||
       this.phase === 'starting' ||
-      this.phase === 'intro' ||
       this.phase === 'idle' ||
       this.phase === 'paused'
     ) {
@@ -1366,7 +1365,6 @@ export class ConversationManager {
     this.clearTimers()
     this.clearDemoTimers()
     this.stopArrivalPolling()
-    this.disarmBargeIn()
     this.currentTtsText = ''
     this.lastTtsEndAt = 0
     this.setPhase('idle')
@@ -1391,7 +1389,6 @@ export class ConversationManager {
     this.deps.transport()?.stopSpeaking()
     this.clearTimers()
     this.clearDemoTimers()
-    this.disarmBargeIn()
     this.currentTtsText = ''
     this.lastTtsEndAt = 0
     this.setPhase('paused')
@@ -1426,7 +1423,6 @@ export class ConversationManager {
     this.speaking = false
     this.handlingTurn = false
     this.noResponseCount = 0
-    this.disarmBargeIn()
     this.currentTtsText = ''
     this.lastTtsEndAt = 0
     this.lastLatency = null
@@ -1570,25 +1566,28 @@ export class ConversationManager {
     error?: string
   }) {
     if (e.kind === 'speechstart') {
-      if (this.speaking) {
-        // The assistant's own voice echoes back through the mic and fires
-        // speechstart — never cut TTS on that. Arm a candidate; only a
-        // FINAL result that is not the echo confirms a real barge-in.
-        this.armBargeIn()
-      } else if (this.deps.isActive()) {
+      if (!this.speaking && this.deps.isActive()) {
         // genuine driver speech while we were quiet — start the response
         // timing window
         this.deps.emitEvent({ event_type: 'speech_started' }).catch(() => {})
       }
-    } else if (e.kind === 'result' && e.finalText && e.finalText.trim()) {
-      const text = e.finalText.trim()
-      if (this.speaking && this.bargeCandidate) {
-        this.disarmBargeIn()
+    } else if (e.kind === 'result') {
+      const interim = e.interimText?.trim()
+      if (interim && !e.finalText && this.speaking && interim.length >= 3) {
+        const isLangChoice = this.languagePromptActive && Boolean(detectLanguage(interim))
+        if (isLangChoice || !isInterimTtsEcho(interim, this.currentTtsText)) {
+          this.bargeIn()
+        }
+        return
+      }
+      const text = e.finalText?.trim()
+      if (!text) return
+      if (this.speaking) {
         if (isTtsEcho(text, this.currentTtsText)) {
           // our own voice — ignore, keep speaking
           return
         }
-        // real driver speech: interrupt TTS, then treat as driver-initiated
+        // real driver speech: interrupt TTS, then process the utterance
         this.bargeIn()
         this.onDriverSpeech(text, e.confidence)
         return
@@ -1600,7 +1599,7 @@ export class ConversationManager {
       const echoWindowMs = 6000
       if (
         this.currentTtsText &&
-        (this.speaking || performance.now() - this.lastTtsEndAt < echoWindowMs) &&
+        performance.now() - this.lastTtsEndAt < echoWindowMs &&
         isTtsEcho(text, this.currentTtsText)
       ) {
         return

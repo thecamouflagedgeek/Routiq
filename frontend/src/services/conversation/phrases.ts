@@ -494,6 +494,25 @@ export function isTtsEcho(driverText: string, ttsText: string): boolean {
   return false
 }
 
+/**
+ * True when an interim (partial) transcript looks like the assistant's own
+ * voice echoing back while TTS is playing. Shorter than final transcripts,
+ * so we treat any multi-character substring of the current TTS prompt as
+ * potential echo unless it's an explicit language choice during onboarding.
+ */
+export function isInterimTtsEcho(interimText: string, ttsText: string): boolean {
+  const norm = (t: string) =>
+    (t || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  const interim = norm(interimText)
+  const tts = norm(ttsText)
+  if (interim.length < 2 || tts.length === 0) return false
+  return tts.includes(interim)
+}
+
 /** BCP-47 target when the utterance is a language switch. */
 const LANGUAGE_ALIASES: Record<string, string> = {
   english: 'en-IN',

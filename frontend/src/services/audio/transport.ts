@@ -256,10 +256,15 @@ export class AudioPlaybackManager {
     const current = this.active
     this.active = null
     if (current?.kind === 'remote' && current.handle instanceof HTMLAudioElement) {
+      current.handle.onended = null
+      current.handle.onerror = null
       current.handle.pause()
+      current.handle.removeAttribute('src')
+    } else if (current?.kind === 'browser' && current.handle && !(current.handle instanceof HTMLAudioElement)) {
+      current.handle.onend = null
+      current.handle.onerror = null
     }
     this.queue = []
-    current?.onEnd?.()
   }
 }
 
