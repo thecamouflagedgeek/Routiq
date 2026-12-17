@@ -83,6 +83,9 @@ from app.services.place_selection import (
     extract_named_destination,
     is_affirmative,
     is_negative,
+    is_pure_selection_reference,
+    is_stop_detour_request,
+    resolve_place_selection,
     short_place_name,
 )
 from app.services.assistant_search import place_query_text, run_assistant_search
@@ -812,6 +815,26 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                 journey_action = "arrival"
 
         if driver_text and journey_state is not None:
+            pending_stop = journey_state.pending_stop_candidate
+            if pending_stop is not None:
+                lowered_reply = driver_text.lower()
+                if is_negative(driver_text):
+                    result = journeys.cancel_pending_change(journey_state)
+                    journeys.save(result.state)
+                    return _journey_chat_response(result, req, intent, language)
+                if any(w in lowered_reply for w in ("replace", "permanent", "original", "change destination")):
+                    journey_state.pending_stop_candidate = None
+                    journey_state.pending_permanent_change = short_place_name(pending_stop.title or "")
+                    result = await journeys.confirm_permanent_change(journey_state, current)
+                    journeys.save(result.state)
+                    return _journey_chat_response(result, req, intent, language)
+                if any(w in lowered_reply for w in ("stop", "temporary", "temp", "detour", "on the way")) or is_affirmative(driver_text):
+                    journey_state.pending_stop_candidate = None
+                    if not journey_state.search_context:
+                        journey_state = journeys.apply_search(journey_state, [pending_stop], pending_stop.title or "")
+                    result = await journeys.select(journey_state, pending_stop.title or driver_text, current)
+                    journeys.save(result.state)
+                    return _journey_chat_response(result, req, intent, language)
             pending = journey_state.pending_permanent_change
             if pending and is_affirmative(driver_text):
                 result = await journeys.confirm_permanent_change(journey_state, current)
@@ -827,9 +850,8 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                 return _journey_chat_response(result, req, intent, language)
             is_resume = intent == "RESUME_JOURNEY" or is_resume_journey(driver_text)
             is_change = intent == "DESTINATION_CHANGE"
-            is_selection = intent == "PLACE_SELECTION" or bool(
-                extract_named_destination(driver_text)
-            )
+            named_dest = extract_named_destination(driver_text)
+            is_selection = intent == "PLACE_SELECTION" or bool(named_dest)
             if is_resume:
                 result = await journeys.resume(journey_state, current)
                 journeys.save(result.state)
@@ -842,6 +864,97 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                 journeys.save(result.state)
                 return _journey_chat_response(result, req, intent, language)
             if is_selection:
+                matched_in_context = False
+                if journey_state.search_context:
+                    ctx_outcome = resolve_place_selection(
+                        driver_text,
+                        {"results": [p.model_dump() for p in journey_state.search_context]},
+                    )
+                    matched_in_context = ctx_outcome.status in (
+                        "selected",
+                        "ambiguous",
+                        "incomplete_coordinates",
+                    )
+                should_verify_named = (
+                    bool(named_dest)
+                    and not matched_in_context
+                    and not is_pure_selection_reference(driver_text)
+                    and (
+                        is_stop_detour_request(driver_text)
+                        or not journey_state.search_context
+                        or len(named_dest.split()) >= 2
+                    )
+                )
+                if should_verify_named:
+                    ctx = req.road_context or {}
+                    try:
+                        verified = await run_assistant_search(
+                            PlaceSearchRequest(
+                                query=named_dest,
+                                language=language,
+                                lat=req.lat if req.lat is not None else ctx.get("lat"),
+                                lon=req.lon if req.lon is not None else ctx.get("lon"),
+                                location_hint=req.location_hint or ctx.get("location_hint"),
+                                route_start=req.route_start or ctx.get("route_start"),
+                                route_end=req.route_end or ctx.get("route_end"),
+                                route_geometry=req.route_geometry or ctx.get("route_geometry") or [],
+                                destination=req.destination
+                                or ctx.get("destination")
+                                or ctx.get("destination_name")
+                                or ctx.get("route_end_label"),
+                                gps_status=req.gps_status or ctx.get("gps_status"),
+                            )
+                        )
+                    except Exception:
+                        verified = None
+                    if verified is None or not verified.results:
+                        journeys.save(journey_state)
+                        return FatigueChatResponse(
+                            reply=f"I couldn't find {named_dest}. Please check the name or try another place.",
+                            source="scripted",
+                            intent=intent,
+                            language=language,
+                            journey=journey_state,
+                            journey_action="none",
+                        )
+                    journey_state = journeys.apply_search(journey_state, verified.results, named_dest)
+                    v_outcome = resolve_place_selection(
+                        named_dest,
+                        {"results": [p.model_dump() for p in verified.results]},
+                    )
+                    if v_outcome.status == "ambiguous" or (v_outcome.status != "selected" and len(verified.results) > 1):
+                        journeys.save(journey_state)
+                        names = ", ".join(short_place_name(r.title) for r in verified.results[:3] if r.title)
+                        return FatigueChatResponse(
+                            reply=v_outcome.reply or f"I found a few matches: {names}. Which one would you like?",
+                            source="scripted",
+                            intent=intent,
+                            language=language,
+                            journey=journey_state,
+                            journey_action="none",
+                        )
+                    if v_outcome.status == "selected" and v_outcome.place is not None:
+                        if is_stop_detour_request(driver_text) or not _has_original_state(journey_state):
+                            result = await journeys.select(journey_state, named_dest, current)
+                            journeys.save(result.state)
+                            return _journey_chat_response(result, req, intent, language)
+                        # Ambiguous "Take me to <place>" while an original destination is active:
+                        # ask whether it's a temporary stop or permanent destination change.
+                        candidate = PlaceResult(**v_outcome.place)
+                        journey_state.pending_stop_candidate = candidate
+                        journey_state.expected_response = "destination_confirmation"
+                        journeys.save(journey_state)
+                        return FatigueChatResponse(
+                            reply=(
+                                f"I found {short_place_name(candidate.title or named_dest)}. "
+                                "Add it as a temporary stop, or replace your destination?"
+                            ),
+                            source="scripted",
+                            intent=intent,
+                            language=language,
+                            journey=journey_state,
+                            journey_action="none",
+                        )
                 result = await journeys.select(journey_state, driver_text, current)
                 journeys.save(result.state)
                 return _journey_chat_response(result, req, intent, language)

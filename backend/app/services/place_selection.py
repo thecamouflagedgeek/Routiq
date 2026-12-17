@@ -464,13 +464,27 @@ def is_pure_selection_reference(text: str) -> bool:
     return False
 
 
+def is_stop_detour_request(text: str) -> bool:
+    """True when the driver explicitly asks for a stop/detour rather than a
+    permanent destination change (e.g. 'Can I go to Third Wave Coffee Borivali?')."""
+    t = _norm(text)
+    if not t:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:can i go to|can we go to|could we go to|can i stop at|can we stop at|"
+            r"stop at|stop by|drop by|detour to|pit stop at|on the way)\b",
+            t,
+        )
+    )
+
+
 def extract_named_destination(text: str) -> str:
     """Extract a named place from a destination-style utterance.
 
     Returns an empty string for pure list references ("the second one",
     "that cafe", "there") and for ambiguous category-only requests
-    ("take me to a restaurant"). Used to propose a *permanent* destination
-    change after a selection fails to match the latest search results.
+    ("take me to a restaurant").
     """
     raw = re.sub(r"\s+", " ", (text or "").strip())
     if not raw:
@@ -480,7 +494,7 @@ def extract_named_destination(text: str) -> str:
         return _clean_named_destination(explicit)
 
     patterns = [
-        r"\b(?:i want to visit|i'd like to visit|let'?s go to|take me to|take me|drive me to|drive me|navigate to|navigate|head to|head|go to|go)\s+(.+)$",
+        r"\b(?:i want to visit|i'd like to visit|can i go to|can we go to|can i stop at|can we stop at|stop at|stop by|drop by|detour to|let'?s go to|take me to|take me|drive me to|drive me|navigate to|navigate|head to|head|go to|go)\s+(.+)$",
         r"\b(?:i want to go|i'd like to go)\b[^\n]{0,40}?\b(?:to|towards)\s+(.+)$",
     ]
     for pattern in patterns:

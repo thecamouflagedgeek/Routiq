@@ -435,7 +435,8 @@ export function classifyIntentClient(text: string): string {
   // named destination: a new name may be a permanent destination and is
   // resolved against the latest search results by the backend.
   if (
-    /\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:first|second|third|fourth|fifth|last|\d+(?:st|nd|rd|th)?)\b/.test(t) ||
+    /\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:first|second|third|fourth|fifth|last|one|two|three|four|five|\d+(?:st|nd|rd|th)?)\b/.test(t) ||
+    /\b(?:option|number|choice)\s*(?:#|number)?\s*(?:one|two|three|four|five|first|second|third|fourth|fifth|last|\d+(?:st|nd|rd|th)?)\b/.test(t) ||
     /\b(?:go there|take me there|let'?s go there|head there|navigate there)\b/.test(t) ||
     /\b(?:that|this)\s+(?:one|place|cafe|restaurant|stop|shop)\b/.test(t) ||
     /\b(?:that'?s the one|sounds good,? let'?s go|okay,? let'?s go|yes,? let'?s go)\b/.test(t)
