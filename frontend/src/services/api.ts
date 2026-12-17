@@ -25,10 +25,10 @@ const API_BASE_URL = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
  * conversational turn or leave a promise dangling forever. Long-running
  * calls (TTS synthesis) get a larger budget than chat.
  */
-async function request<T>(path: string, init?: RequestInit, timeoutMs = 20000): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit, timeoutMs = 20000): Promise<T> {
   const controller = new AbortController()
   const timer = window.setTimeout(() => controller.abort(), timeoutMs)
-  const signal = init?.signal ? init.signal : controller.signal
+  const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
   const url = `${API_BASE_URL}${path.startsWith('/api') ? path : `/api${path}`}`
   try {
     const res = await fetch(url, {
@@ -173,7 +173,7 @@ export const api = {
 
   /** Sarvam Saaras v3 STT — returns transcript + detected language, or
    *  source="error" so the caller falls back to browser speech. */
-  async fatigueTranscribe(blob: Blob, languageHint = 'auto'): Promise<TranscribeResponse> {
+  async fatigueTranscribe(blob: Blob, languageHint = 'auto', signal?: AbortSignal): Promise<TranscribeResponse> {
     const form = new FormData()
     form.append('file', blob, 'speech.wav')
     form.append('language_hint', languageHint)
@@ -183,7 +183,7 @@ export const api = {
       const res = await fetch(`${API_BASE_URL}/api/fatigue/audio/transcribe`, {
         method: 'POST',
         body: form,
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       })
       if (!res.ok) {
         const body = await res.text().catch(() => '')

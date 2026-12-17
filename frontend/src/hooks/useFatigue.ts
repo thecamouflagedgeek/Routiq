@@ -295,6 +295,11 @@ export function useFatigue(onGoEmergency?: () => void) {
     setManagerState(INITIAL_MANAGER_STATE)
   }, [manager])
 
+  const yieldMicrophone = useCallback(() => {
+    manager.pause()
+    transportRef.current?.stop()
+  }, [manager])
+
   const pause = useCallback(() => manager.pause(), [manager])
   const resume = useCallback(() => manager.resume(), [manager])
   const recover = useCallback(() => manager.recover(), [manager])
@@ -401,6 +406,7 @@ export function useFatigue(onGoEmergency?: () => void) {
     start,
     stop,
     pause,
+    yieldMicrophone,
     resume,
     recover,
     offerMusic,

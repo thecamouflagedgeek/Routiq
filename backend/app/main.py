@@ -99,6 +99,8 @@ from app.services.intent import (
     merge_intent,
     target_language_for,
 )
+from app.services.assist import Turn, recommend
+from app.services.livekit_agent import recommendation_room
 from app.services.livekit import livekit_service
 from app.services.rate_limit import RateLimiter
 from app.services.safety_engine import SafetyEngine, overall_score
@@ -131,6 +133,12 @@ _search_limiter = RateLimiter(20, 60, "assistant_search")
 
 
 def _limiter_for(path: str) -> RateLimiter | None:
+    if path == "/api/assist/room":
+        return _token_limiter
+    if path == "/api/assist/turn":
+        return _ai_limiter
+    if path == "/api/assist/tts":
+        return _tts_limiter
     if path == "/api/elevenlabs/token":
         return _token_limiter
     if path == "/api/assistant/search":
@@ -351,7 +359,11 @@ async def route_alternatives(
     """Up to 3 selectable route options (fastest first), each with its own
     scored, color-coded geometry for the ride bottom sheet + map."""
     start, end = (start_lat, start_lon), (end_lat, end_lon)
-    raw = await get_route_alternatives(start, end)
+    return await scored_alternatives(start, end)
+
+
+async def scored_alternatives(start, end, *, live_only=False) -> list[RouteAlternative]:
+    raw = await get_route_alternatives(start, end, live_only=live_only)
     out: list[RouteAlternative] = []
     for i, alt in enumerate(raw):
         geometry = alt["geometry"]
@@ -359,9 +371,13 @@ async def route_alternatives(
             continue
         segments_geo = segment_route(geometry)
         weather = await get_weather(geometry[len(geometry) // 2])
+        if live_only and weather and weather.get("source") != "live":
+            weather = None
         segments = await safety.score_route_async(geometry, segments_geo, weather=weather)
         score, risk, color = overall_score(segments)
         hazards = hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40)
+        if live_only:
+            hazards = [h for h in hazards if h.source != "demo"]
         out.append(RouteAlternative(
             id=f"alt-{i}",
             name="Fastest Route" if i == 0 else f"Alt Route {i}",
@@ -1396,6 +1412,37 @@ async def get_elevenlabs_token():
             ) from exc
 
 
+_assist_room_retry_at = 0.0
+
+
+@app.post("/api/assist/room")
+async def assist_room():
+    global _assist_room_retry_at
+    if settings.has_livekit and time.monotonic() >= _assist_room_retry_at:
+        try:
+            return await recommendation_room()
+        except Exception as exc:
+            _assist_room_retry_at = time.monotonic() + 60
+            Log.warn("assist", f"LiveKit unavailable ({type(exc).__name__}); using HTTP for 60s")
+    return None
+
+
+@app.post("/api/assist/turn")
+async def assist_turn(turn: Turn):
+    try:
+        return await recommend(turn)
+    except Exception as exc:
+        raise HTTPException(503, "Recommendation unavailable") from exc
+
+
+@app.post("/api/assist/tts")
+async def assist_tts(req: TTSRequest):
+    audio = await sarvam_service.synthesize(req.text, req.language or "en-IN")
+    if not audio:
+        raise HTTPException(503, "Voice unavailable")
+    return audio
+
+
 @app.post("/api/livekit/token")
 async def get_livekit_token(payload: dict | None = None):
     """Issue a short-lived LiveKit room token for Sleep Drive's voice session."""
@@ -1405,6 +1452,8 @@ async def get_livekit_token(payload: dict | None = None):
     body = payload or {}
     identity = str(body.get("identity") or f"{settings.livekit_identity_prefix}-{int(time.time() * 1000)}")
     room_name = str(body.get("room_name") or settings.livekit_room_name)
+    if room_name.startswith("assist-"):
+        raise HTTPException(403, "Private recommendation room")
     try:
         token = livekit_service.create_token(identity=identity, room_name=room_name)
         return {

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import L from "leaflet";
 import { HazardForm } from "../components/HazardForm";
+import { RoutiqAssist } from "../components/RoutiqAssist";
 import { MapView } from "../components/map/MapView";
 import { DesktopColumnNav, type Page } from "../components/Navbar";
 import { PlaceAutocomplete } from "../components/PlaceAutocomplete";
@@ -569,6 +570,19 @@ export function Dashboard({
   // ── fatigue (Sleep Drive running in background during sim) ───────────────
   const fatigue = useFatigue(onOpenEmergency);
   const setRoadContext = fatigue.setRoadContext;
+  const {
+    phase: fatiguePhase,
+    start: startFatigue,
+    stop: stopFatigue,
+    yieldMicrophone,
+    resume: resumeFatigue,
+  } = fatigue;
+  const { error: geoError, position: geoPosition, getPosition } = geo;
+  const [assisting, setAssisting] = useState(false);
+  const safetyPriority = fatigue.phase === "alert" ||
+    ["ELEVATED", "HIGH_CONCERN"].includes(fatigue.driver.state) ||
+    riskAlert?.risk_level === "CRITICAL";
+  const resumeSleep = useRef(false);
 
   /** End the demo drive: reset the simulation and stop fatigue monitoring. */
   const handleEndDrive = useCallback(() => {
@@ -579,15 +593,34 @@ export function Dashboard({
     alertedHazardIdsRef.current.clear();
   }, [simReset, fatigue]);
 
+  useEffect(() => {
+    if (!assisting || geoError) return;
+    const refresh = () => {
+      if (Date.now() - (geoPosition?.timestamp ?? 0) > 30000) void getPosition();
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 10000);
+    return () => window.clearInterval(timer);
+  }, [assisting, geoError, geoPosition, getPosition]);
+  useEffect(() => {
+    if (assisting && !safetyPriority && fatiguePhase !== "idle" && fatiguePhase !== "paused") {
+      resumeSleep.current = true;
+      yieldMicrophone();
+    } else if ((!assisting || safetyPriority) && resumeSleep.current) {
+      resumeSleep.current = false;
+      if (fatiguePhase === "paused" && isSimulating) resumeFatigue();
+    }
+  }, [assisting, safetyPriority, isSimulating, fatiguePhase, yieldMicrophone, resumeFatigue]);
+
   // auto-start/stop fatigue with simulation
   useEffect(() => {
-    if (sim.phase === "running" && fatigue.phase === "idle") {
-      fatigue.start();
+    if (sim.phase === "running" && fatiguePhase === "idle" && !assisting) {
+      startFatigue();
     }
-    if (sim.phase === "idle" && fatigue.phase !== "idle") {
-      fatigue.stop();
+    if (sim.phase === "idle" && fatiguePhase !== "idle") {
+      stopFatigue();
     }
-  }, [sim.phase]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sim.phase, assisting, fatiguePhase, startFatigue, stopFatigue]);
 
   // Give the in-drive assistant the live route + position context so
   // "near me / on my route" place search, road-safety replies and journey
@@ -923,6 +956,25 @@ export function Dashboard({
       className="relative h-screen w-full overflow-hidden"
       style={{ background: "var(--bg-2)" }}
     >
+      <RoutiqAssist active={assisting} setActive={setAssisting}
+        blocked={safetyPriority || loading || sim.phase === "finished"}
+        map={mapRef.current}
+        journey={{ route, position: geo.error ? null : geo.position, hazards, selected,
+          destination: end?.label ?? "", simulation: sim.currentSegment,
+          driver: fatigue.phase === "idle" ? null : fatigue.driver }}
+        apply={(next, target) => {
+          const place = (point: [number, number], label: string): Place => ({
+            lat: point[0], lon: point[1], name: label, label, sublabel: "Routiq Assist", city: "",
+          });
+          simReset();
+          setSelected(null);
+          setShowList(false);
+          setStart(place(next.start, "Current location"));
+          if (!target.route) setEnd(place(next.end, target.name));
+          setRoute(next);
+          setHazards(next.hazards.filter(h => h.source !== "demo"));
+        }}
+      />
       {/* ── Map ── below lg it fills the screen; at lg+ the frame and the
           column nav form one flush flex-col beside the left panel ── */}
       <div

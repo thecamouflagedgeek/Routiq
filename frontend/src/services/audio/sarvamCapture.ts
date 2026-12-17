@@ -63,11 +63,17 @@ interface Chunk {
 }
 
 export interface SarvamCaptureHandlers {
+  onLevel?: (level: number) => void
+  onTranscriptionError?: () => void
+  onPartial?: (text: string) => void
+  onFinal?: (text: string, language: string | null) => void
   onEvent: (e: SpeechEvent) => void
   onStatus?: (s: { listening: boolean; micBlocked: boolean; phase?: CapturePhase }) => void
 }
 
 export class SarvamVadCapture {
+  private lifetime = new AbortController()
+  private preview = 0
   private stream: MediaStream | null = null
   private ctx: AudioContext | null = null
   private source: MediaStreamAudioSourceNode | null = null
@@ -145,6 +151,8 @@ export class SarvamVadCapture {
   async start(): Promise<boolean> {
     if (this.running) return true
     if (this.starting) return false
+    if (this.lifetime.signal.aborted) this.lifetime = new AbortController()
+    const lifetime = this.lifetime
     if (this.micBlocked) return false
     if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.micBlocked = true
@@ -153,11 +161,13 @@ export class SarvamVadCapture {
     }
     this.starting = true
     const token = this.runToken
+    let stream: MediaStream
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       })
     } catch {
+      if (lifetime.signal.aborted || token !== this.runToken) return false
       this.starting = false
       this.micBlocked = true
       this.setPhase('error')
@@ -165,11 +175,11 @@ export class SarvamVadCapture {
       this.handlers.onEvent({ kind: 'error', error: 'not-allowed' })
       return false
     }
-    if (token !== this.runToken) {
-      this.starting = false
-      this.teardownStream()
+    if (lifetime.signal.aborted || token !== this.runToken) {
+      stream.getTracks().forEach((track) => track.stop())
       return false
     }
+    this.stream = stream
     const Ctor = window.AudioContext || (window as any).webkitAudioContext
     if (!Ctor) {
       this.starting = false
@@ -255,6 +265,7 @@ export class SarvamVadCapture {
       out[oi] = Math.max(-32768, Math.min(32767, Math.round(avg * 32767)))
     }
     const rms = count > 0 ? Math.sqrt(sum / count) : 0
+    this.handlers.onLevel?.(rms)
     this.lastRms = rms
     if (!this.firstAudioLogged) {
       this.firstAudioLogged = true
@@ -285,7 +296,7 @@ export class SarvamVadCapture {
           this.speechStartTimer = window.setTimeout(() => {
             this.speechStartTimer = null
             if (this.running && !this.speechActive) this.beginSpeech()
-          }, SPEECH_START_MS)
+          }, this.handlers.onFinal ? 120 : SPEECH_START_MS)
         }
       } else if (this.silenceTimer != null) {
         window.clearTimeout(this.silenceTimer)
@@ -299,7 +310,10 @@ export class SarvamVadCapture {
       if (!this.speechActive) {
         this.pendingStartSample = null
       } else if (this.silenceTimer == null) {
-        this.silenceTimer = window.setTimeout(() => this.endSpeech(), SPEECH_END_MS)
+        this.silenceTimer = window.setTimeout(
+          () => this.endSpeech(),
+          this.handlers.onFinal ? 650 : SPEECH_END_MS,
+        )
       }
     }
   }
@@ -330,6 +344,25 @@ export class SarvamVadCapture {
       preRollMs: PRE_ROLL_MS,
     })
     this.setPhase('recording')
+    const start = this.segmentStart ?? this.totalSamples
+    if (this.handlers.onPartial) {
+      let inFlight = false
+      this.preview = window.setInterval(async () => {
+        if (inFlight) return
+        inFlight = true
+        const wav = encodeWav(this.collect(start, this.totalSamples), 16000)
+        try {
+          const res = await api.fatigueTranscribe(wav, this.language, this.lifetime.signal)
+          if (this.running && this.segmentStart === start && res.transcript) {
+            this.handlers.onPartial?.(res.transcript)
+          }
+        } catch {
+          /* final transcript supersedes partials */
+        } finally {
+          inFlight = false
+        }
+      }, 1900)
+    }
     this.handlers.onEvent({ kind: 'speechstart' })
     this.segmentTimer = window.setTimeout(() => this.endSpeech(), MAX_SEGMENT_MS)
   }
@@ -344,6 +377,7 @@ export class SarvamVadCapture {
       this.segmentTimer = null
     }
     if (!this.speechActive) return
+    window.clearInterval(this.preview)
     this.speechActive = false
     this.setPhase('finalizing')
     const start = this.segmentStart ?? this.totalSamples
@@ -400,14 +434,28 @@ export class SarvamVadCapture {
     const started = performance.now()
     try {
       const res = await this.withTimeout(
-        api.fatigueTranscribe(wav, this.language),
+        api.fatigueTranscribe(wav, this.language, this.lifetime.signal),
         STT_TIMEOUT_MS,
         'transcribe',
       )
       if (token !== this.runToken || !this.running) return
       const text = (res.transcript || '').trim()
       const elapsedMs = Math.round(performance.now() - started)
-      if (text) {
+      if (this.handlers.onFinal) {
+        if (res.source === 'sarvam') {
+          this.handlers.onFinal(text, res.language_code)
+        } else {
+          voiceDiag('capture:transcript_rejected', {
+            reason: res.source === 'error' ? 'asr_error' : 'empty_transcript',
+            elapsedMs,
+          })
+          if (this.handlers.onTranscriptionError) {
+            this.handlers.onTranscriptionError()
+          } else {
+            this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
+          }
+        }
+      } else if (text) {
         voiceDiag('capture:transcript_accepted', { chars: text.length, elapsedMs })
         this.handlers.onEvent({ kind: 'result', finalText: text })
       } else {
@@ -426,7 +474,11 @@ export class SarvamVadCapture {
           reason: timedOut ? 'stt_timeout' : 'stt_error',
           elapsedMs: Math.round(performance.now() - started),
         })
-        this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
+        if (this.handlers.onTranscriptionError) {
+          this.handlers.onTranscriptionError()
+        } else {
+          this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
+        }
       }
     } finally {
       if (token === this.runToken && this.running) {
@@ -436,10 +488,13 @@ export class SarvamVadCapture {
   }
 
   stop() {
+    this.lifetime.abort()
     this.runToken += 1
     this.running = false
     this.starting = false
     this.setPhase('idle')
+    window.clearInterval(this.preview)
+    this.preview = 0
     if (this.speechStartTimer != null) {
       window.clearTimeout(this.speechStartTimer)
       this.speechStartTimer = null

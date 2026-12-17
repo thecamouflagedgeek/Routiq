@@ -65,7 +65,10 @@ class GeoapifyProvider:
     async def find_hospitals(
         self, point: Point, radius_km: float, limit: int = 50
     ) -> list[dict]:
-        """Find hospitals using Geoapify Places API.
+        return await self.find_places(point, radius_km, limit, "healthcare.hospital")
+
+    async def find_places(self, point: Point, radius_km: float, limit: int, categories: str) -> list[dict]:
+        """Find places using Geoapify Places API.
         
         Returns list of dicts with: id, name, address, lat, lon, phone.
         Much faster than Overpass and doesn't rate-limit.
@@ -85,7 +88,7 @@ class GeoapifyProvider:
         # and bias=proximity + sort=distance for nearest-first ordering.
         url = (
             f"{self._base}/v2/places"
-            f"?categories=healthcare.hospital"
+            f"?categories={categories}"
             f"&filter=circle:{lon},{lat},{radius_m}"
             f"&bias=proximity:{lon},{lat}"
             f"&sort=distance"
@@ -100,7 +103,7 @@ class GeoapifyProvider:
                 data = resp.json()
             
             features = data.get("features") or []
-            hospitals: list[dict] = []
+            places: list[dict] = []
             
             for feature in features:
                 props = feature.get("properties") or {}
@@ -115,13 +118,15 @@ class GeoapifyProvider:
                 
                 # A missing name is genuinely missing: do not turn an address
                 # into a made-up hospital name.
-                name = (props.get("name") or "").strip() or "Hospital"
+                name = (props.get("name") or "").strip() or ("Hospital" if categories == "healthcare.hospital" else props.get("formatted") or "Unnamed location")
                 address = (props.get("formatted") or "").strip()
                 contact = props.get("contact") or {}
                 phone = contact.get("phone", "") if isinstance(contact, dict) else ""
 
-                hospitals.append({
-                    "id": str(props.get("place_id") or f"geoapify-{len(hospitals)}"),
+                raw = (props.get("datasource") or {}).get("raw") or {}
+                places.append({
+                    "emergency_listed": True if raw.get("emergency") == "yes" else None,
+                    "id": str(props.get("place_id") or f"geoapify-{len(places)}"),
                     "name": name,
                     "address": address,
                     "lat": round(lat_h, 6),
@@ -129,11 +134,11 @@ class GeoapifyProvider:
                     "phone": phone,
                 })
             
-            Log.info("geoapify", f"found {len(hospitals)} hospitals near {lat:.4f},{lon:.4f}")
-            return hospitals
+            Log.info("geoapify", f"found {len(places)} places")
+            return places
             
         except Exception as exc:
-            Log.warn("geoapify", f"places query failed: {type(exc).__name__}: {exc}")
+            Log.warn("geoapify", f"places query failed: {type(exc).__name__}")
             raise GeoapifyProviderError("Geoapify Places is unavailable") from exc
 
     async def route_matrix(
