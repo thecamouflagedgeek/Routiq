@@ -302,6 +302,24 @@ def resolve_place_selection(text: str, context: Any) -> SelectionOutcome:
     )
 
 
+def is_place_name_selection(text: str, context: Any) -> bool:
+    """Recognize a short, direct business-name reply without matching casual mentions."""
+    candidates, _ = _result_list(context)
+    normalized = _norm(text).strip(" .,!?:;")
+    if not normalized or len(normalized.split()) > 6:
+        return False
+    spoken = set(_significant_tokens(normalized))
+    for candidate in candidates:
+        title = _norm(short_place_name(str(candidate.get("title") or "")))
+        if title and (
+            normalized == title
+            or re.fullmatch(rf"(?:please\s+)?{re.escape(title)}(?:\s+please)?", normalized)
+            or (len(spoken) >= 2 and spoken.issubset(_title_tokens(title)))
+        ):
+            return True
+    return False
+
+
 def _ambiguous(
     matches: list[dict[str, Any]], all_candidates: list[dict[str, Any]]
 ) -> SelectionOutcome:
@@ -443,6 +461,40 @@ _PLACE_REFERENCE_WORDS = {
     "fourth",
     "fifth",
     "last",
+    "nearest",
+    "closest",
+    "good",
+    "best",
+    "popular",
+    "nearby",
+    "petrol",
+    "pump",
+    "bunk",
+    "fuel",
+    "gas",
+    "station",
+    "diesel",
+    "hospital",
+    "clinic",
+    "pharmacy",
+    "chemist",
+    "medical",
+    "atm",
+    "charging",
+    "charger",
+    "tea",
+    "chai",
+    "rest",
+    "break",
+    "parking",
+    "hotel",
+    "washroom",
+    "toilet",
+    "attraction",
+    "sightseeing",
+    "visit",
+    "thing",
+    "things",
 }
 
 
