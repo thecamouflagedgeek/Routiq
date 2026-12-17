@@ -121,4 +121,3 @@ export class AssistSession {
     void this.room.disconnect()
   }
 }
-

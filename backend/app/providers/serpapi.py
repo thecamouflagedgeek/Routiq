@@ -16,9 +16,12 @@ from app.services.http import Log
 class SerpApiError(RuntimeError):
     """SerpApi could not complete the live search."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, status: int | None = None, code: str = "provider_error"
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def _as_float(value: Any) -> float | None:
@@ -78,10 +81,15 @@ def _open_state(raw: dict[str, Any]) -> bool | None:
 
 def parse_local_results(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize SerpApi google_maps local_results into a flat list."""
-    raw_results = data.get("local_results") or []
+    raw_results = data.get("local_results")
+    if raw_results is None:
+        place_result = data.get("place_results")
+        raw_results = [place_result] if isinstance(place_result, dict) else []
     if isinstance(raw_results, dict):
         # Some SerpApi responses wrap results in a single object.
         raw_results = [raw_results]
+    if not isinstance(raw_results, list):
+        raw_results = []
     places: list[dict[str, Any]] = []
     for raw in raw_results:
         if not isinstance(raw, dict):
@@ -155,19 +163,79 @@ class SerpApiProvider:
 
         if resp.status_code >= 400:
             Log.warn("serpapi", f"search failed (HTTP {resp.status_code})")
-            raise SerpApiError(f"SerpApi returned HTTP {resp.status_code}", status=resp.status_code)
+            raise SerpApiError(
+                f"SerpApi returned HTTP {resp.status_code}",
+                status=resp.status_code,
+                code="provider_error",
+            )
 
         try:
             data = resp.json()
         except ValueError as exc:
-            raise SerpApiError("SerpApi returned invalid JSON", status=resp.status_code) from exc
+            raise SerpApiError(
+                "SerpApi returned invalid JSON",
+                status=resp.status_code,
+                code="invalid_response",
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise SerpApiError(
+                "SerpApi returned an invalid response",
+                status=resp.status_code,
+                code="invalid_response",
+            )
 
         # SerpApi can return HTTP 200 with a provider-level error payload.
-        if isinstance(data, dict) and data.get("error"):
+        if data.get("error"):
             Log.warn("serpapi", "search returned a provider-level error")
-            raise SerpApiError(str(data.get("error")), status=resp.status_code)
+            raise SerpApiError(
+                str(data.get("error")), status=resp.status_code, code="provider_error"
+            )
 
-        places = parse_local_results(data if isinstance(data, dict) else {})
+        raw_local = data.get("local_results")
+        raw_place = data.get("place_results")
+        if raw_local is not None and not isinstance(raw_local, (list, dict)):
+            raise SerpApiError(
+                "SerpApi returned malformed local results",
+                status=resp.status_code,
+                code="invalid_response",
+            )
+        if raw_place is not None and not isinstance(raw_place, dict):
+            raise SerpApiError(
+                "SerpApi returned malformed place results",
+                status=resp.status_code,
+                code="invalid_response",
+            )
+
+        has_container = raw_local is not None or raw_place is not None
+        if not has_container:
+            metadata = data.get("search_metadata")
+            if not isinstance(metadata, dict) or not metadata.get("status"):
+                raise SerpApiError(
+                    "SerpApi returned an incomplete response",
+                    status=resp.status_code,
+                    code="invalid_response",
+                )
+            Log.info("serpapi", "live search returned 0 places")
+            return []
+
+        places = parse_local_results(data)
+        if not places and has_container:
+            raw_items = (
+                raw_local
+                if isinstance(raw_local, list)
+                else [raw_local]
+                if isinstance(raw_local, dict)
+                else [raw_place]
+                if isinstance(raw_place, dict)
+                else []
+            )
+            if raw_items:
+                raise SerpApiError(
+                    "SerpApi returned unreadable place results",
+                    status=resp.status_code,
+                    code="invalid_response",
+                )
         Log.info("serpapi", f"live search returned {len(places)} places")
         return places[: max(1, min(limit, 20))]
 

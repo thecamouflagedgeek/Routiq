@@ -65,4 +65,3 @@ def test_voice_roundtrip():
             previous = result["places"] or previous
         assert not failures, failures
     asyncio.run(run())
-

@@ -58,6 +58,7 @@ const EMPTY_DRIVER: DriverState = {
 const INITIAL_MANAGER_STATE: ManagerState = {
   phase: 'idle',
   conversationState: 'IDLE',
+  expectedResponse: 'idle',
   question: '',
   transcript: '',
   elapsed: 0,
@@ -74,6 +75,7 @@ const INITIAL_MANAGER_STATE: ManagerState = {
   speaking: false,
   lastIntent: '',
   lastAction: null,
+  journey: null,
 }
 
 export function useFatigue(onGoEmergency?: () => void) {
@@ -82,6 +84,8 @@ export function useFatigue(onGoEmergency?: () => void) {
   const [listening, setListening] = useState(false)
   const [micBlocked, setMicBlocked] = useState(false)
   const [sttSource, setSttSource] = useState<'browser' | 'sarvam' | 'none'>('none')
+  const [audioError, setAudioError] = useState<string | null>(null)
+  const [audioSupported, setAudioSupported] = useState(true)
   const [thresholds, setThresholds] = useState<FatigueThresholds>(() => {
     try {
       const saved = localStorage.getItem('roadsafe.thresholds')
@@ -230,9 +234,14 @@ export function useFatigue(onGoEmergency?: () => void) {
     const t = createAudioTransport('browser')
     transportRef.current = t
     const offStatus = t.onStatus((s) => {
+      // Feed the manager so its watchdog can detect a dead recognizer/capture
+      // and re-arm without waiting for a user-visible timeout.
+      manager.onTransportStatus(s)
       setListening(s.listening)
       setMicBlocked(s.micBlocked)
       setSttSource(s.sttSource)
+      setAudioError(s.lastError)
+      setAudioSupported(s.supported)
     })
     const offSpeech = t.onSpeech((e) => {
       manager.onSpeechEvent({
@@ -252,6 +261,9 @@ export function useFatigue(onGoEmergency?: () => void) {
     return () => {
       offStatus()
       offSpeech()
+      // Never leave scheduler timers / STT capture running after the page
+      // unmounts (e.g. navigating from Sleep Drive to Emergency).
+      manager.stop()
       t.stop()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -294,6 +306,7 @@ export function useFatigue(onGoEmergency?: () => void) {
   const offerMusic = useCallback(() => manager.offerMusic(), [manager])
   const stopMusic = useCallback(() => manager.stopMusic(), [manager])
   const demoReply = useCallback((text?: string) => manager.demoReply(text), [manager])
+  const driverSays = useCallback((text: string) => manager.driverSays(text), [manager])
   const simulateDelayedReply = useCallback(
     (text: string, delayMs: number) => manager.simulateDelayedReply(text, delayMs),
     [manager],
@@ -362,6 +375,8 @@ export function useFatigue(onGoEmergency?: () => void) {
     listening,
     micBlocked,
     sttSource,
+    audioError,
+    audioSupported,
     transcript: managerState.transcript,
     lastLatency: managerState.lastLatency,
     thresholds,
@@ -383,7 +398,9 @@ export function useFatigue(onGoEmergency?: () => void) {
     speaking: managerState.speaking,
     lastIntent: managerState.lastIntent,
     lastAction: managerState.lastAction,
+    journey: managerState.journey,
     setRoadContext,
+    driverSays,
     pushToTalk,
     // controls
     start,

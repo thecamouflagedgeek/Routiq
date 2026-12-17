@@ -4,7 +4,10 @@
 
 export interface RecognitionHandle {
   start: () => void
+  /** Pause recognition but keep the handle usable: ask() can start it again. */
   stop: () => void
+  /** Permanently retire the recognizer (session end / transport teardown). */
+  dispose: () => void
   isSupported: boolean
   /** the recognition language this handle is configured for */
   lang: string
@@ -50,12 +53,21 @@ export function createRecognition(
   }
   const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition
   if (!Ctor) {
-    return { start: () => {}, stop: () => {}, isSupported: false, lang: handlers.language || 'en-US' }
+    return { start: () => {}, stop: () => {}, dispose: () => {}, isSupported: false, lang: handlers.language || 'en-US' }
   }
 
   const rec = new Ctor()
   let shouldRestart = false
+  let disposed = false
   let restartFailures = 0
+  let restartTimer: number | null = null
+
+  const clearRestartTimer = () => {
+    if (restartTimer != null) {
+      window.clearTimeout(restartTimer)
+      restartTimer = null
+    }
+  }
 
   rec.lang = handlers.language || 'en-US'
   rec.continuous = true
@@ -63,11 +75,13 @@ export function createRecognition(
   rec.maxAlternatives = 1
 
   rec.onstart = () => {
+    if (disposed) return
     shouldRestart = true
     restartFailures = 0
     handlers.onStart?.()
   }
   rec.onend = () => {
+    if (disposed) return
     handlers.onEnd?.()
     if (!shouldRestart) return
     // Restart with a small backoff. Chrome can reject a restart that comes
@@ -77,7 +91,8 @@ export function createRecognition(
     // can fall back to the Sarvam capture.
     restartFailures += 1
     const tryStart = () => {
-      if (!shouldRestart) return
+      restartTimer = null
+      if (disposed || !shouldRestart) return
       try {
         rec.start()
       } catch (err) {
@@ -92,13 +107,18 @@ export function createRecognition(
           return
         }
         restartFailures += 1
-        window.setTimeout(tryStart, Math.min(900, 150 * restartFailures))
+        clearRestartTimer()
+        restartTimer = window.setTimeout(tryStart, Math.min(900, 150 * restartFailures))
       }
     }
-    window.setTimeout(tryStart, Math.min(900, 150 * restartFailures))
+    clearRestartTimer()
+    restartTimer = window.setTimeout(tryStart, Math.min(900, 150 * restartFailures))
   }
-  rec.onspeechstart = () => handlers.onSpeechStart?.()
+  rec.onspeechstart = () => {
+    if (!disposed) handlers.onSpeechStart?.()
+  }
   rec.onerror = (e) => {
+    if (disposed) return
     // Transient / environmental codes must NOT kill the microphone: keep
     // listening and restart. Only hard permission failures stop the loop.
     const transient = ["no-speech", "aborted", "network", "audio-capture"].includes(e.error)
@@ -113,6 +133,7 @@ export function createRecognition(
   }
 
   rec.onresult = (e) => {
+    if (disposed) return
     let final = ''
     let interim = ''
     let confidence: number | undefined
@@ -130,16 +151,60 @@ export function createRecognition(
 
   return {
     start: () => {
+      if (disposed) return
       shouldRestart = true
       restartFailures = 0
+      clearRestartTimer()
       try {
         rec.start()
-      } catch {
-        /* already started — continuous recognition is running */
+      } catch (err) {
+        // A previous stop/start can still be settling in Chrome; its onend
+        // will restart when shouldRestart is true. Anything else gets a
+        // bounded retry so a transient rejection cannot silence the mic.
+        if (err instanceof DOMException && (err.name === 'InvalidStateError' || err.name === 'InvalidModificationError')) {
+          return
+        }
+        restartFailures += 1
+        if (restartFailures >= 6) {
+          shouldRestart = false
+          handlers.onError?.('restart-failed')
+          return
+        }
+        clearRestartTimer()
+        restartTimer = window.setTimeout(() => {
+          restartTimer = null
+          if (disposed || !shouldRestart) return
+          try {
+            rec.start()
+          } catch {
+            /* retried by onend/next tick */
+          }
+        }, Math.min(900, 150 * restartFailures))
       }
     },
     stop: () => {
+      // Pause, do NOT dispose: the manager calls stopListening() at the end
+      // of every turn and ask() again when it re-arms. Disposing here used
+      // to permanently kill the browser recognizer after the first turn.
+      if (disposed) return
       shouldRestart = false
+      clearRestartTimer()
+      try {
+        rec.stop()
+      } catch {
+        /* noop */
+      }
+    },
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      shouldRestart = false
+      clearRestartTimer()
+      rec.onstart = null
+      rec.onend = null
+      rec.onerror = null
+      rec.onresult = null
+      rec.onspeechstart = null
       try {
         rec.stop()
       } catch {

@@ -40,9 +40,9 @@ short enough to be safely heard while driving (1–2 sentences).
 When driver-state information indicates elevated concern, acknowledge the
 evidence without claiming certainty.
 Keep responses short enough to be safely heard while driving (1–2 sentences).
+Do not narrate what you are doing (never say "Let me check", "Searching now", or "Updating your route").
 If the driver asks about road safety, use the provided road-risk context.
-If the driver asks for a safer route, tell them you will check alternatives —
-do not invent routes.
+If the driver asks for a safer route, give a brief direct answer — do not invent routes.
 If the driver expresses fatigue, prioritize a safe-break recommendation.
 If an emergency is indicated, defer to the emergency-response workflow and
 keep your reply brief and supportive.
@@ -55,6 +55,9 @@ in the new language.
 For casual conversation, behave like a calm, attentive passenger rather than
 a formal assistant. Acknowledge, then go quiet. Do not keep the conversation
 going unless the driver does.
+For an ordinary request to talk or keep company, respond naturally and ask
+one simple conversational question only if useful. Do not add a fatigue warning
+unless the driver explicitly discloses fatigue.
 
 You may be given:
   DRIVER STATE  — read-only context. You must not create numerical risk
@@ -91,13 +94,16 @@ PLACE_SEARCH_PROMPT = """Extract structured search parameters from a driver's pl
 
 Reply with ONLY a JSON object with these keys:
 {
-  "place_type": "short business category, e.g. coffee shop, petrol pump",
+  "place_type": "short business category, e.g. coffee shop, restaurant, rest stop, petrol pump",
   "open_now": true/false (true only if the driver asks for open-now places),
   "drive_through": true/false (true only if the driver asks for a drive-through),
-  "along_route": true/false (true if the driver says on/near the route),
-  "location_hint": "any place name mentioned, else empty string"
+  "along_route": true/false (true only if the driver says on/along the route or on the way),
+  "near_destination": true/false (true only if the driver says near/at the destination),
+  "nearby": true/false (true if the driver asks for places nearby / near me),
+  "location_hint": "any named area/landmark mentioned, else empty string"
 }
-Do not invent a location that the driver did not mention."""
+Do not invent a location that the driver did not mention. "nearby" is not
+"along_route"."""
 
 
 class GroqConversationService:
@@ -229,6 +235,8 @@ class GroqConversationService:
                 "open_now": bool(payload.get("open_now")),
                 "drive_through": bool(payload.get("drive_through")),
                 "along_route": bool(payload.get("along_route")),
+                "near_destination": bool(payload.get("near_destination")),
+                "nearby": bool(payload.get("nearby")),
                 "location_hint": str(payload.get("location_hint") or "").strip()[:120],
             }
         except (json.JSONDecodeError, TypeError, ValueError):

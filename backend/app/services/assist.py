@@ -279,4 +279,3 @@ async def recommend(turn: Turn):
         reply = ("जानकारी की पुष्टि नहीं हुई।" if turn.language.startswith("hi")
                  else "I couldn't verify that information.")
     return {"reply": reply, "places": places, "proposal": proposal, "tools": list(evidence)}
-

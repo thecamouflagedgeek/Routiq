@@ -49,6 +49,9 @@ interface MapViewProps {
   emergencyRoute?: EmergencyRoute | null;
   emergencyDestinationName?: string;
   dark?: boolean;
+  /** True when the desktop planning sidebar overlays the map (below lg,
+   *  where the car frame doesn't offset the map). */
+  overlaySidebar?: boolean;
 }
 
 function RouteLayer({
@@ -123,16 +126,42 @@ function RouteLayer({
   );
 }
 
-function FlyToBounds({ bounds }: { bounds: L.LatLngBounds | null }) {
+function FlyToBounds({
+  bounds,
+  overlaySidebar = false,
+}: {
+  bounds: L.LatLngBounds | null;
+  overlaySidebar?: boolean;
+}) {
   const map = useMap();
   useEffect(() => {
-    if (bounds) {
-      map.fitBounds(bounds, {
-        paddingTopLeft: [410, 80],
-        paddingBottomRight: [60, 80],
-      });
-    }
-  }, [map, bounds]);
+    if (!bounds) return;
+    const w = window.innerWidth;
+    // At lg+ the map sits in the car frame beside the sidebar, so only a
+    // small inset is needed. Below lg the sidebar overlays the map.
+    const paddingTopLeft: [number, number] =
+      w < 1024 && overlaySidebar && w >= 768 ? [410, 80] : [48, 48];
+    map.fitBounds(bounds, {
+      paddingTopLeft,
+      paddingBottomRight: [48, 80],
+    });
+  }, [map, bounds, overlaySidebar]);
+  return null;
+}
+
+function InvalidateOnResize() {
+  const map = useMap();
+  useEffect(() => {
+    const container = map.getContainer();
+    const ro = new ResizeObserver(() => map.invalidateSize({ pan: false }));
+    ro.observe(container);
+    const onResize = () => map.invalidateSize({ pan: false });
+    window.addEventListener("resize", onResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+  }, [map]);
   return null;
 }
 
@@ -242,6 +271,7 @@ export function MapView({
   emergencyRoute,
   emergencyDestinationName,
   dark,
+  overlaySidebar = false,
 }: MapViewProps) {
   const bounds = useMemo(() => {
     const geo = emergencyRoute?.geometry ?? route?.geometry ?? null;
@@ -326,8 +356,9 @@ export function MapView({
         {vehiclePosition ? (
           <FollowVehicle position={vehiclePosition} />
         ) : (
-          <FlyToBounds bounds={bounds} />
+          <FlyToBounds bounds={bounds} overlaySidebar={overlaySidebar} />
         )}
+        <InvalidateOnResize />
 
         <MapEvents hazardPickMode={hazardPickMode} onPick={onPickLocation} />
         {onFullscreen && (

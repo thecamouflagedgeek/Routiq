@@ -10,12 +10,15 @@ import {
   Plus,
   RotateCcw,
   Route,
+  Square,
   Thermometer,
+  X,
 } from "lucide-react";
 import L from "leaflet";
 import { HazardForm } from "../components/HazardForm";
 import { RoutiqAssist } from "../components/RoutiqAssist";
 import { MapView } from "../components/map/MapView";
+import { DesktopColumnNav, type Page } from "../components/Navbar";
 import { PlaceAutocomplete } from "../components/PlaceAutocomplete";
 import { SavedPlaces } from "../components/SavedPlaces";
 import { SegmentPanel } from "../components/SegmentPanel";
@@ -23,6 +26,7 @@ import { RiskBadge, SectionLabel } from "../components/ui";
 import {
   DEFAULT_END,
   DEFAULT_START,
+  HAZARD_TYPES,
   RISK_META,
   SEVERITY_META,
 } from "../config";
@@ -33,13 +37,34 @@ import { api } from "../services/api";
 import type {
   Hazard,
   HazardType,
+  JourneyState,
   Place,
   RiskLevel,
+  RoadContext,
   RouteResponse,
   Segment,
 } from "../types";
 
 type PickMode = "start" | "end" | "hazard" | null;
+
+interface StoredJourney {
+  state: JourneyState
+  route: RouteResponse | null
+}
+
+function readStoredJourney(): StoredJourney | null {
+  try {
+    const raw = localStorage.getItem("roadsafe.activeJourney")
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as StoredJourney | JourneyState
+    const state = (parsed as { state?: JourneyState }).state ?? (parsed as JourneyState)
+    if (!state || typeof state.session_id !== "string") return null
+    const route = (parsed as { route?: RouteResponse | null }).route ?? null
+    return { state, route }
+  } catch {
+    return null
+  }
+}
 
 /* ------------------------------------------------------------------ *
  * Mockup palette (reference design)
@@ -58,6 +83,35 @@ const C = {
   purple: "#8b5cf6",
   yellow: "#facc15",
 };
+
+/** Great-circle distance in metres between two [lat, lon] points. */
+function distanceM(
+  a: { lat: number; lon: number } | [number, number],
+  b: { lat: number; lon: number } | [number, number],
+): number {
+  const [lat1, lon1] = Array.isArray(a) ? a : [a.lat, a.lon];
+  const [lat2, lon2] = Array.isArray(b) ? b : [b.lat, b.lon];
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function formatDistance(m: number): string {
+  return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
+}
+
+function hazardTypeLabel(type: HazardType): string {
+  return HAZARD_TYPES.find((t) => t.value === type)?.label ?? type;
+}
+
+/** Show the demo hazard popup once the vehicle gets this close to a hazard. */
+const HAZARD_PROXIMITY_M = 500;
 
 /* ================================================================== *
  *  Pre-drive planning content (shared by the desktop sidebar and the
@@ -121,8 +175,7 @@ function PlanningContent({
           <span style={{ color: C.orange }}>Before you drive it.</span>
         </h1>
         <p className="mt-1 text-[11px] font-medium leading-relaxed md:mt-1.5 md:text-xs" style={{ color: C.muted }}>
-          Segment-level safety scores. Real-time driver monitoring. Contextual
-          risk fusion.
+          Live hazard alerts and drowsiness monitoring for your route.
         </p>
       </div>
 
@@ -339,9 +392,13 @@ export function Dashboard({
   initialReport = false,
   dark,
   onOpenEmergency,
+  onNavigate,
+  onToggleDark,
   showPlanning = false,
 }: {
   onOpenEmergency: () => void;
+  onNavigate: (p: Page) => void;
+  onToggleDark: () => void;
   initialReport?: boolean;
   dark?: boolean;
   showPlanning?: boolean;
@@ -364,6 +421,14 @@ export function Dashboard({
   >(undefined);
   const [fullscreen, setFullscreen] = useState(false);
   const [riskAlert, setRiskAlert] = useState<Segment | null>(null);
+  const [hazardAlert, setHazardAlert] = useState<{
+    hazard: Hazard;
+    distance_m: number;
+  } | null>(null);
+  const [activeJourney, setActiveJourney] = useState<StoredJourney | null>(null);
+  const [journeyError, setJourneyError] = useState<string | null>(null);
+  // Hazard ids that already fired their proximity popup this drive.
+  const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const mapRef = useRef<L.Map | null>(null);
   const geo = useGeolocation();
 
@@ -420,6 +485,30 @@ export function Dashboard({
   } = useSimulation(route);
   const isSimulating = sim.phase === "running" || sim.phase === "paused";
 
+  /** Nearest hazard to the moving vehicle marker (driving banner + popup). */
+  const nextHazard = useMemo(() => {
+    if (!isSimulating || !sim.position || hazards.length === 0) return null;
+    let best: Hazard | null = null;
+    let bestDist = Infinity;
+    for (const h of hazards) {
+      const d = distanceM(sim.position, h);
+      if (d < bestDist) {
+        bestDist = d;
+        best = h;
+      }
+    }
+    return best ? { hazard: best, distance_m: bestDist } : null;
+  }, [isSimulating, sim.position, hazards]);
+
+  const etaMin = route
+    ? Math.max(0, route.duration_min * (1 - sim.progress))
+    : null;
+  const speedKmh =
+    sim.phase === "running" && route && route.duration_min > 0
+      ? route.distance_km / (route.duration_min / 60)
+      : 0;
+
+
   // ── risk ping: as soon as the route colour changes (new segment risk
   // level), fire a popup + notification showing that road's score ──────
   useEffect(() => {
@@ -444,73 +533,157 @@ export function Dashboard({
     return () => clearTimeout(t);
   }, [riskAlert]);
 
-  // clear the popup when the drive ends
+  // ── hazard proximity popup: fires once per hazard when the moving
+  // vehicle marker first gets within HAZARD_PROXIMITY_M of it ───────────
+  useEffect(() => {
+    if (!isSimulating || !sim.position) return;
+    let nearest: { hazard: Hazard; distance_m: number } | null = null;
+    for (const h of hazards) {
+      if (alertedHazardIdsRef.current.has(h.id)) continue;
+      const d = distanceM(sim.position, h);
+      if (d <= HAZARD_PROXIMITY_M && (!nearest || d < nearest.distance_m)) {
+        nearest = { hazard: h, distance_m: d };
+      }
+    }
+    if (nearest) {
+      alertedHazardIdsRef.current.add(nearest.hazard.id);
+      setHazardAlert(nearest);
+      playPing();
+    }
+  }, [isSimulating, sim.position, hazards, playPing]);
+
+  // auto-dismiss the hazard popup after 7s
+  useEffect(() => {
+    if (!hazardAlert) return;
+    const t = setTimeout(() => setHazardAlert(null), 7000);
+    return () => clearTimeout(t);
+  }, [hazardAlert]);
+
+  // clear the popups when the drive ends
   useEffect(() => {
     if (sim.phase === "finished" || sim.phase === "idle") {
       setRiskAlert(null);
+      setHazardAlert(null);
     }
   }, [sim.phase]);
 
   // ── fatigue (Sleep Drive running in background during sim) ───────────────
-  const fatigue = useFatigue();
+  const fatigue = useFatigue(onOpenEmergency);
+  const setRoadContext = fatigue.setRoadContext;
+  const {
+    phase: fatiguePhase,
+    start: startFatigue,
+    stop: stopFatigue,
+    yieldMicrophone,
+    resume: resumeFatigue,
+  } = fatigue;
+  const { error: geoError, position: geoPosition, getPosition } = geo;
   const [assisting, setAssisting] = useState(false);
   const safetyPriority = fatigue.phase === "alert" ||
     ["ELEVATED", "HIGH_CONCERN"].includes(fatigue.driver.state) ||
     riskAlert?.risk_level === "CRITICAL";
   const resumeSleep = useRef(false);
+
+  /** End the demo drive: reset the simulation and stop fatigue monitoring. */
+  const handleEndDrive = useCallback(() => {
+    simReset();
+    fatigue.stop();
+    setRiskAlert(null);
+    setHazardAlert(null);
+    alertedHazardIdsRef.current.clear();
+  }, [simReset, fatigue]);
+
   useEffect(() => {
-    if (!assisting || geo.error) return;
+    if (!assisting || geoError) return;
     const refresh = () => {
-      if (Date.now() - (geo.position?.timestamp ?? 0) > 30000) void geo.getPosition();
+      if (Date.now() - (geoPosition?.timestamp ?? 0) > 30000) void getPosition();
     };
     refresh();
     const timer = window.setInterval(refresh, 10000);
     return () => window.clearInterval(timer);
-  }, [assisting, geo.position, geo.error, geo.getPosition]);
+  }, [assisting, geoError, geoPosition, getPosition]);
   useEffect(() => {
-    if (assisting && !safetyPriority && fatigue.phase !== "idle" && fatigue.phase !== "paused") {
+    if (assisting && !safetyPriority && fatiguePhase !== "idle" && fatiguePhase !== "paused") {
       resumeSleep.current = true;
-      fatigue.yieldMicrophone();
+      yieldMicrophone();
     } else if ((!assisting || safetyPriority) && resumeSleep.current) {
       resumeSleep.current = false;
-      if (fatigue.phase === "paused" && isSimulating) fatigue.resume();
+      if (fatiguePhase === "paused" && isSimulating) resumeFatigue();
     }
-  }, [assisting, safetyPriority, isSimulating, fatigue.phase, fatigue.yieldMicrophone, fatigue.resume]);
+  }, [assisting, safetyPriority, isSimulating, fatiguePhase, yieldMicrophone, resumeFatigue]);
 
   // auto-start/stop fatigue with simulation
   useEffect(() => {
-    if (sim.phase === "running" && fatigue.phase === "idle" && !assisting) {
-      fatigue.start();
+    if (sim.phase === "running" && fatiguePhase === "idle" && !assisting) {
+      startFatigue();
     }
-    if (sim.phase === "idle" && fatigue.phase !== "idle") {
-      fatigue.stop();
+    if (sim.phase === "idle" && fatiguePhase !== "idle") {
+      stopFatigue();
     }
-  }, [sim.phase, assisting]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sim.phase, assisting, fatiguePhase, startFatigue, stopFatigue]);
 
   // Give the in-drive assistant the live route + position context so
-  // "near me / on my route" place search and road-safety replies are grounded.
+  // "near me / on my route" place search, road-safety replies and journey
+  // progress answers are grounded. Persist it so the Sleep Drive page can
+  // pick up the same active journey after navigation.
   useEffect(() => {
     if (!route) {
-      fatigue.setRoadContext(null);
+      setRoadContext(null);
+      try {
+        localStorage.removeItem("roadsafe.roadContext");
+      } catch {
+        /* noop */
+      }
       return;
     }
-    const anchor = geo.position ?? { lat: route.start[0], lon: route.start[1] };
+    const simActive =
+      sim.phase === "running" ||
+      sim.phase === "paused" ||
+      sim.phase === "finished";
+    const progress = simActive
+      ? Math.max(0, Math.min(1, sim.progress || 0))
+      : 0;
+    const anchor =
+      (sim.position
+        ? { lat: sim.position[0], lon: sim.position[1] }
+        : null) ??
+      geo.position ?? { lat: route.start[0], lon: route.start[1] };
     const step = Math.max(1, Math.ceil(route.geometry.length / 120));
     const geometry = route.geometry.filter(
       (_, i) => i % step === 0 || i === route.geometry.length - 1,
     ) as [number, number][];
-    fatigue.setRoadContext({
+    const ctx: RoadContext = {
       overall_risk: route.overall_risk,
       overall_score: route.overall_score,
       distance_km: route.distance_km,
       duration_min: route.duration_min,
       lat: anchor.lat,
       lon: anchor.lon,
+      gps_status: geo.status !== "unknown" ? geo.status : undefined,
       route_start: [route.start[0], route.start[1]],
       route_end: [route.end[0], route.end[1]],
       route_geometry: geometry,
-    });
-  }, [route, geo.position, fatigue.setRoadContext]);
+      destination: end?.name ?? end?.label ?? end?.formattedAddress,
+      progress,
+      remaining_km: Math.max(0, route.distance_km * (1 - progress)),
+      remaining_min: Math.max(0, route.duration_min * (1 - progress)),
+    };
+    setRoadContext(ctx);
+    try {
+      localStorage.setItem("roadsafe.roadContext", JSON.stringify(ctx));
+    } catch {
+      /* storage unavailable — in-memory context still works */
+    }
+  }, [
+    route,
+    geo.position,
+    geo.status,
+    sim.phase,
+    sim.position,
+    sim.progress,
+    end,
+    setRoadContext,
+  ]);
 
   // ── route loading ────────────────────────────────────────────────────────
   const loadRoute = useCallback(async (s: Place, e: Place) => {
@@ -531,9 +704,47 @@ export function Dashboard({
     }
   }, []);
 
+  const applyStoredJourney = useCallback(
+    (stored: StoredJourney) => {
+      setActiveJourney(stored)
+      setJourneyError(null)
+      if (!stored.route) return
+      setRoute(stored.route)
+      const mid = stored.route.geometry[Math.floor(stored.route.geometry.length / 2)]
+      if (mid) {
+        api.getHazards(mid[0], mid[1], 3000, 8).then(setHazards).catch(() => {})
+      }
+      const temp = stored.state.temporary_destination
+      setStart({
+        label: "Journey start",
+        sublabel: "",
+        lat: stored.route.start[0],
+        lon: stored.route.start[1],
+        city: "",
+      })
+      setEnd({
+        label: temp?.title ?? stored.state.original_destination ?? "Destination",
+        sublabel: "",
+        lat: stored.route.end[0],
+        lon: stored.route.end[1],
+        city: "",
+      })
+      simReset()
+    },
+    [simReset],
+  )
+
+  const initialJourneyLoaded = useRef(false)
   useEffect(() => {
-    loadRoute(DEFAULT_START, DEFAULT_END);
-  }, [loadRoute]);
+    if (initialJourneyLoaded.current) return
+    initialJourneyLoaded.current = true
+    const stored = readStoredJourney()
+    if (stored?.route) {
+      applyStoredJourney(stored)
+    } else {
+      loadRoute(DEFAULT_START, DEFAULT_END)
+    }
+  }, [applyStoredJourney, loadRoute])
 
   useEffect(() => {
     if (initialReport) {
@@ -542,6 +753,46 @@ export function Dashboard({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialReport]);
+
+  const resumeOriginal = useCallback(async () => {
+    if (!activeJourney) return
+    if (!geo.position) {
+      setJourneyError("Enable GPS to resume the original journey.")
+      return
+    }
+    setJourneyError(null)
+    try {
+      const res = await api.journeyResume(
+        activeJourney.state.session_id,
+        geo.position.lat,
+        geo.position.lon,
+      )
+      const nextRoute = res.route_response ?? null
+      setActiveJourney({ state: res.state, route: nextRoute })
+      if (nextRoute) {
+        setRoute(nextRoute)
+        const mid = nextRoute.geometry[Math.floor(nextRoute.geometry.length / 2)]
+        if (mid) {
+          api.getHazards(mid[0], mid[1], 3000, 8).then(setHazards).catch(() => {})
+        }
+        setEnd({
+          label:
+            res.state.temporary_destination?.title ??
+            res.state.original_destination ??
+            "Destination",
+          sublabel: "",
+          lat: nextRoute.end[0],
+          lon: nextRoute.end[1],
+          city: "",
+        })
+      }
+      simReset()
+    } catch (err) {
+      setJourneyError(
+        err instanceof Error ? err.message : "Could not resume the original journey.",
+      )
+    }
+  }, [activeJourney, geo.position, simReset])
 
   const onPickMapLocation = useCallback(
     async (lat: number, lon: number) => {
@@ -661,6 +912,8 @@ export function Dashboard({
     setSelected(null);
     setShowList(false);
     setRiskAlert(null);
+    setHazardAlert(null);
+    alertedHazardIdsRef.current.clear();
     ensureAudio(); // unlock audio for the ping notification (user gesture)
     simStart();
   }, [route, simStart, ensureAudio]);
@@ -695,6 +948,9 @@ export function Dashboard({
     },
   };
 
+  const showPlanningPanel =
+    !isSimulating && sim.phase !== "finished" && showPlanning;
+
   return (
     <div
       className="relative h-screen w-full overflow-hidden"
@@ -719,44 +975,167 @@ export function Dashboard({
           setHazards(next.hazards.filter(h => h.source !== "demo"));
         }}
       />
-      {/* ── Map (full viewport; sidebar overlays on desktop) ── */}
-      <div className="absolute inset-0 z-0">
-        <MapView
-          route={route}
-          hazards={hazards}
-          selectedSegment={selected}
-          vehiclePosition={sim.position}
-          currentSegmentId={sim.currentSegment?.id ?? null}
-          onSelectSegment={(s) => {
-            if (!isSimulating) {
-              setSelected(s);
-              setShowList(false);
-            }
-          }}
-          hazardPickMode={pickMode === "hazard"}
-          onPickLocation={onPickMapLocation}
-          onReady={(m) => {
-            mapRef.current = m;
-          }}
-          onFullscreen={toggleFullscreen}
-          isFullscreen={fullscreen}
-          startLabel={start?.name ?? start?.label ?? "Start"}
-          endLabel={end?.name ?? end?.label ?? "Destination"}
-          dark={dark}
+      {/* ── Map ── below lg it fills the screen; at lg+ the frame and the
+          column nav form one flush flex-col beside the left panel ── */}
+      <div
+        className={`absolute inset-0 z-0 flex items-center justify-center lg:flex-col lg:items-stretch lg:justify-start lg:gap-2 ${
+          showPlanningPanel ? "lg:left-[400px]" : ""
+        }`}
+      >
+        <div className="car-frame relative h-full w-full overflow-hidden lg:h-auto lg:min-h-0 lg:flex-1 lg:rounded-t-[28px] lg:border lg:border-white/15 lg:bg-[#0b0d12] lg:p-3">
+          <div className="h-full w-full lg:overflow-hidden lg:rounded-[20px]">
+            <MapView
+              route={route}
+              hazards={hazards}
+              selectedSegment={selected}
+              vehiclePosition={sim.position}
+              currentSegmentId={sim.currentSegment?.id ?? null}
+              onSelectSegment={(s) => {
+                if (!isSimulating) {
+                  setSelected(s);
+                  setShowList(false);
+                }
+              }}
+              hazardPickMode={pickMode === "hazard"}
+              onPickLocation={onPickMapLocation}
+              onReady={(m) => {
+                mapRef.current = m;
+              }}
+              onFullscreen={toggleFullscreen}
+              isFullscreen={fullscreen}
+              startLabel={start?.name ?? start?.label ?? "Start"}
+              endLabel={end?.name ?? end?.label ?? "Destination"}
+              dark={dark}
+              overlaySidebar={showPlanningPanel}
+            />
+          </div>
+        </div>
+
+        {/* Desktop column nav — lg+ only, directly under the map frame */}
+        <DesktopColumnNav
+          page="dashboard"
+          onNavigate={onNavigate}
+          onReportHazard={() => openHazardForm()}
+          dark={!!dark}
+          onToggleDark={onToggleDark}
         />
       </div>
+
+      {activeJourney && (
+        <div
+          className="absolute right-3 top-[52px] z-[1050] w-72 rounded-xl p-3 shadow-xl backdrop-blur-md"
+          style={{
+            background: "rgba(20,23,31,0.9)",
+            border: `1px solid ${C.borderStrong}`,
+          }}
+        >
+          <div
+            className="text-[9px] font-extrabold uppercase tracking-widest"
+            style={{ color: C.faint }}
+          >
+            {activeJourney.state.temporary_destination
+              ? "Temporary stop"
+              : "Journey"}
+          </div>
+          <div className="mt-1 truncate text-sm font-black text-white">
+            {activeJourney.state.temporary_destination?.title ??
+              activeJourney.state.original_destination ??
+              "Destination"}
+          </div>
+          <div className="mt-0.5 text-[11px]" style={{ color: C.muted }}>
+            {activeJourney.state.temporary_destination ? (
+              <>
+                To {activeJourney.state.temporary_destination.title}
+                {activeJourney.state.active_route
+                  ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
+                  : ""}
+                {activeJourney.state.stop_status === "arrived" ? " · arrived" : ""}
+                {" · original: "}
+                {activeJourney.state.original_destination ?? "—"}
+              </>
+            ) : (
+              <>
+                Original destination:{" "}
+                {activeJourney.state.original_destination ?? "—"}
+                {activeJourney.state.active_route
+                  ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
+                  : ""}
+              </>
+            )}
+          </div>
+          {activeJourney.state.pending_permanent_change && (
+            <div className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] font-bold text-amber-300">
+              Pending permanent: {activeJourney.state.pending_permanent_change}{" "}
+              — say yes to confirm.
+            </div>
+          )}
+          {activeJourney.state.temporary_destination &&
+            activeJourney.state.stop_status !== "ended" && (
+              <button
+                onClick={resumeOriginal}
+                disabled={!geo.position}
+                className="mt-2 w-full rounded-full bg-white px-3 py-2 text-[11px] font-black text-black disabled:opacity-50"
+              >
+                Resume original journey
+              </button>
+            )}
+          {journeyError && (
+            <div className="mt-2 text-[11px] font-semibold text-red-400">
+              {journeyError}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Risk-colour legend ── */}
+      {route && (
+        <div
+          className={`absolute z-[1040] rounded-xl px-2.5 py-2 shadow-xl backdrop-blur-md ${
+            isSimulating
+              ? "bottom-24 left-3 md:bottom-28"
+              : showPlanningPanel
+                ? "left-3 top-[52px] md:left-[372px] md:top-4 lg:left-[424px] lg:top-8"
+                : "left-3 top-[52px] md:top-4"
+          }`}
+          style={{
+            background: "rgba(20,23,31,0.85)",
+            border: `1px solid ${C.borderStrong}`,
+          }}
+          aria-label="Route risk legend"
+        >
+          <div
+            className="mb-1.5 text-[9px] font-extrabold uppercase tracking-widest"
+            style={{ color: C.faint }}
+          >
+            Route risk
+          </div>
+          <ul className="space-y-1">
+            {(Object.keys(RISK_META) as RiskLevel[]).map((level) => (
+              <li key={level} className="flex items-center gap-2 text-[10px] font-bold text-white">
+                <span
+                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                  style={{ background: RISK_META[level].color }}
+                />
+                {RISK_META[level].label}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* ═══════════════════════════════════════════════════════════════════
           Brand pill — always visible on the map (even when planning is hidden)
       ═══════════════════════════════════════════════════════════════════ */}
       {!isSimulating && sim.phase !== "finished" && (
         <div
-          className="absolute top-4 z-[1100] hidden -translate-x-1/2 items-center gap-2.5 rounded-2xl px-5 py-2 shadow-2xl backdrop-blur-md md:flex"
+          className={`absolute top-4 z-[1100] hidden -translate-x-1/2 items-center gap-2.5 rounded-2xl px-5 py-2 shadow-2xl backdrop-blur-md transition-[left] duration-300 md:flex ${
+            showPlanningPanel
+              ? "md:left-[calc(50%+180px)] lg:left-[calc(50%+200px)]"
+              : "left-1/2"
+          }`}
           style={{
-            left: showPlanning ? "calc(50% + 180px)" : "50%",
             background: C.pill,
             border: `1px solid ${C.borderStrong}`,
-            transition: "left 0.3s ease",
           }}
         >
           <img
@@ -771,7 +1150,7 @@ export function Dashboard({
       {/* ═══════════════════════════════════════════════════════════════════
           DESKTOP LEFT SIDEBAR — mockup planning panel (only when Navigate is active)
       ═══════════════════════════════════════════════════════════════════ */}
-      {!isSimulating && sim.phase !== "finished" && showPlanning && (
+      {showPlanningPanel && (
         <aside
           className="absolute inset-y-0 left-0 z-[1050] hidden w-[360px] flex-col overflow-hidden md:flex lg:w-[400px]"
           style={{
@@ -789,7 +1168,7 @@ export function Dashboard({
       {/* ═══════════════════════════════════════════════════════════════════
           MOBILE BOTTOM SHEET (same content, Uber-style) — only when Navigate is active
       ═══════════════════════════════════════════════════════════════════ */}
-      {!isSimulating && sim.phase !== "finished" && showPlanning && (
+      {showPlanningPanel && (
         <div
           className="fixed inset-x-3 bottom-[76px] z-[1050] max-h-[55vh] overflow-y-auto rounded-3xl p-3 md:p-3.5 slim-scroll md:hidden"
           style={{
@@ -811,19 +1190,20 @@ export function Dashboard({
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════
-          Simulation controls bar (top centre, during sim)
+          Driving mode banner — shown instead of the planning panel/sheet
+          while the demo drive is running or paused
       ═══════════════════════════════════════════════════════════════════ */}
       {isSimulating && (
-        <div className="absolute left-1/2 top-16 z-[1060] -translate-x-1/2 md:top-20">
+        <div className="absolute inset-x-0 top-14 z-[1060] px-2 sm:px-3 md:top-3 md:px-4">
           <div
-            className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl px-3 py-2 shadow-xl md:gap-2 md:px-4 md:py-2.5"
+            className="mx-auto flex min-h-[56px] max-w-3xl flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-2xl px-3 py-2 shadow-2xl backdrop-blur-md md:flex-nowrap md:justify-between md:px-4"
             style={{
-              background: C.pill,
+              background: "rgba(30,34,43,0.94)",
               border: `1px solid ${C.borderStrong}`,
             }}
           >
             <span
-              className="flex items-center gap-1.5 text-xs font-bold"
+              className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide"
               style={{ color: C.orange }}
             >
               <span
@@ -832,47 +1212,59 @@ export function Dashboard({
               />
               LIVE DEMO
             </span>
-            <div className="h-4 w-px" style={{ background: C.border }} />
-            <span
-              className="text-xs font-semibold"
-              style={{ color: C.muted }}
-            >
-              {Math.round(sim.progress * 100)}% · ETA{" "}
-              {route
-                ? `${Math.max(
-                    0,
-                    route.duration_min * (1 - sim.progress),
-                  ).toFixed(1)} min`
-                : "--"}
-            </span>
-            <div className="h-4 w-px" style={{ background: C.border }} />
-            {sim.phase === "running" ? (
-              <button
-                onClick={simPause}
-                className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-bold transition-colors"
-                style={{ background: C.card, color: "#fff" }}
-              >
-                <Pause size={12} /> Pause
-              </button>
+
+            {nextHazard ? (
+              <span className="flex items-center gap-1.5 text-sm font-bold text-white">
+                <AlertTriangle
+                  size={16}
+                  style={{
+                    color: SEVERITY_META[nextHazard.hazard.severity].color,
+                  }}
+                />
+                <span>
+                  Next: {hazardTypeLabel(nextHazard.hazard.type)} ·{" "}
+                  {formatDistance(nextHazard.distance_m)}
+                </span>
+              </span>
             ) : (
-              <button
-                onClick={simResume}
-                className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-bold transition-colors"
-                style={{ background: C.orange, color: "#fff" }}
-              >
-                <Play size={12} /> Resume
-              </button>
+              <span className="text-sm font-semibold" style={{ color: C.muted }}>
+                No hazards nearby
+              </span>
             )}
-            <button
-              onClick={() => {
-                simReset();
-                fatigue.stop();
-              }}
-              className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-bold transition-colors"
-              style={{ background: C.card, color: C.muted }}
-            >
-              <RotateCcw size={12} /> Stop
-            </button>
+
+            <span className="text-xs font-semibold sm:text-sm" style={{ color: C.muted }}>
+              ETA {etaMin != null ? `${etaMin.toFixed(1)} min` : "--"} ·{" "}
+              {Math.round(speedKmh)} km/h · {Math.round(sim.progress * 100)}%
+            </span>
+
+            <span className="flex items-center gap-2">
+              {sim.phase === "running" ? (
+                <button
+                  type="button"
+                  onClick={simPause}
+                  className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl px-4 text-sm font-bold transition-colors"
+                  style={{ background: C.card, color: "#fff", border: `1px solid ${C.borderStrong}` }}
+                >
+                  <Pause size={14} /> Pause
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={simResume}
+                  className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl px-4 text-sm font-bold transition-colors"
+                  style={{ background: C.orange, color: "#fff" }}
+                >
+                  <Play size={14} /> Resume
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleEndDrive}
+                className="flex min-h-[52px] cursor-pointer items-center gap-2 rounded-xl bg-red-600 px-5 text-sm font-black text-white shadow-lg transition-opacity hover:opacity-90 active:scale-[0.98]"
+              >
+                <Square size={15} fill="white" /> End drive
+              </button>
+            </span>
           </div>
         </div>
       )}
@@ -935,6 +1327,58 @@ export function Dashboard({
             Tap for breakdown &amp; explanation <ArrowRight size={12} />
           </div>
         </button>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════
+          Hazard proximity popup — shown once per hazard, then dismisses
+      ═══════════════════════════════════════════════════════════════════ */}
+      {hazardAlert && (
+        <div
+          className="slide-in-up absolute bottom-24 left-1/2 z-[1100] w-[calc(100%-1rem)] max-w-[360px] -translate-x-1/2 overflow-hidden rounded-2xl shadow-2xl md:bottom-28"
+          style={{
+            background: C.pill,
+            border: `1px solid ${SEVERITY_META[hazardAlert.hazard.severity].color}66`,
+            boxShadow: `0 14px 44px rgba(0,0,0,0.65), 0 0 0 1px ${SEVERITY_META[hazardAlert.hazard.severity].color}22`,
+          }}
+          role="alert"
+        >
+          <div className="flex items-start justify-between gap-3 px-4 pt-3">
+            <span
+              className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-widest"
+              style={{ color: SEVERITY_META[hazardAlert.hazard.severity].color }}
+            >
+              <AlertTriangle size={12} /> Hazard nearby ·{" "}
+              {formatDistance(hazardAlert.distance_m)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setHazardAlert(null)}
+              className="cursor-pointer rounded-full p-1 transition-colors hover:bg-white/10"
+              style={{ color: C.muted }}
+              title="Dismiss"
+              aria-label="Dismiss hazard alert"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="px-4 pb-3 pt-1.5">
+            <div className="text-sm font-black text-white">
+              {hazardTypeLabel(hazardAlert.hazard.type)}
+            </div>
+            <div className="mt-0.5 text-xs leading-relaxed" style={{ color: C.muted }}>
+              {hazardAlert.hazard.description}
+            </div>
+            <span
+              className="mt-2 inline-block rounded-full px-2 py-0.5 text-[10px] font-bold"
+              style={{
+                background: `${SEVERITY_META[hazardAlert.hazard.severity].color}1f`,
+                color: SEVERITY_META[hazardAlert.hazard.severity].color,
+              }}
+            >
+              {SEVERITY_META[hazardAlert.hazard.severity].label} severity
+            </span>
+          </div>
+        </div>
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════

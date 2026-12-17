@@ -6,7 +6,7 @@
  * engine stays completely separate — it consumes events, the manager owns
  * WHEN/WHETHER Routiq speaks.
  */
-import type { ConversationStateName, DriverIntent } from '../../types'
+import type { ConversationStateName, DriverIntent, ExpectedResponseState, JourneyState } from '../../types'
 
 /** UI phase — how SleepDrive.tsx renders (kept compatible with the earlier
  *  hook so the page layout is untouched). */
@@ -43,6 +43,7 @@ export interface ConversationTurn {
 export interface ManagerState {
   phase: SleepPhase
   conversationState: ConversationStateName
+  expectedResponse: ExpectedResponseState
   question: string
   transcript: string
   elapsed: number
@@ -59,5 +60,12 @@ export interface ManagerState {
   aiAvailable: boolean | null
   speaking: boolean
   lastIntent: string
-  lastAction: { type: string } | null
+  lastAction: {
+    type: string
+    severity?: string
+    fatigue_severity?: string
+    search?: Record<string, unknown>
+  } | null
+  /** Original/temporary journey state, updated by the backend on every turn. */
+  journey: JourneyState | null
 }

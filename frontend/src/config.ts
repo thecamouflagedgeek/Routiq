@@ -1,6 +1,6 @@
 import type { DriverRiskState, HazardSeverity, HazardType, Place, RiskLevel } from './types'
 
-export const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+export const API_BASE = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
 
 // ---------------------------------------------------------------------------
 // Risk palette (matches backend risk_level_for thresholds)
@@ -188,7 +188,7 @@ export const EMERGENCY_SEARCH_RADIUS_KM = 15
 // Development-only GPS override: set VITE_DEV_LOCATION="lat,lon" to simulate a
 // GPS fix when the browser cannot provide one (e.g. non-HTTPS local testing).
 // Never used when a real GPS fix exists.
-const _devLocRaw = import.meta.env.VITE_DEV_LOCATION as string | undefined
+const _devLocRaw = import.meta.env?.VITE_DEV_LOCATION as string | undefined
 const _devLocParts = (_devLocRaw ?? '').split(',').map((p) => Number(p.trim()))
 export const DEV_LOCATION: { lat: number; lon: number } | null =
   _devLocParts.length === 2 &&

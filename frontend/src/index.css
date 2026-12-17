@@ -371,3 +371,7 @@ body {
   background-size: 6px 6px;
   opacity: 0.35;
 }
+
+/* Desktop car-dashboard frame (lg+): sizing handled by the flex column in
+   Dashboard (frame flex-1 above the column nav). Below 1024px the map
+   stays full-screen (phones, 800x480 displays). */

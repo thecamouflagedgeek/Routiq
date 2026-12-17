@@ -10,13 +10,15 @@ import type {
   GeocodeResult,
   Hazard,
   Hospital,
+  JourneyState,
+  JourneyUpdateResponse,
   LogEntry,
   RouteResponse,
   TranscribeResponse,
   TTSResponse,
 } from '../types'
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const API_BASE_URL = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
 
 /**
  * Abort a fetch after `timeoutMs` so a hung backend can never wedge a
@@ -238,5 +240,32 @@ export const api = {
     api_keys_configured: string[]
   }> {
     return request('/config')
+  },
+
+  journeyArrival(payload: {
+    session_id: string
+    lat: number
+    lon: number
+    gps_status?: string
+  }): Promise<JourneyUpdateResponse> {
+    return request<JourneyUpdateResponse>('/journey/arrival', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  journeyGet(sessionId: string): Promise<JourneyState> {
+    return request<JourneyState>(`/journey/${encodeURIComponent(sessionId)}`)
+  },
+
+  journeyResume(
+    sessionId: string,
+    lat: number,
+    lon: number,
+  ): Promise<JourneyUpdateResponse> {
+    return request<JourneyUpdateResponse>('/journey/resume', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, lat, lon }),
+    })
   },
 }
