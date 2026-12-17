@@ -176,6 +176,8 @@ class JourneyService:
                 state.search_context_at = _utcnow()
                 # A fresh search supersedes any pending permanent proposal.
                 state.pending_permanent_change = None
+                state.pending_stop_candidate = None
+                state.expected_response = "place_selection"
             return self._save_locked(state)
 
     # ---------------------------------------------------------------- helpers
@@ -212,6 +214,8 @@ class JourneyService:
         state.active_route = temp_route
         state.journey_status = "visiting_stop"
         state.stop_status = "en_route"
+        state.pending_stop_candidate = None
+        state.expected_response = "ordinary_conversation"
         state.updated_at = _utcnow()
 
     def _end_temp_and_resume(
@@ -233,6 +237,8 @@ class JourneyService:
             state.temporary_route = None
             state.stop_status = "ended"
             state.journey_status = "original"
+            state.pending_stop_candidate = None
+            state.expected_response = "ordinary_conversation"
         else:
             state.active_route = fresh
 
@@ -436,6 +442,7 @@ class JourneyService:
         if state.stop_status == "arrived":
             return False, ""
         state.stop_status = "arrived"
+        state.expected_response = "journey_resume_confirmation"
         state.updated_at = _utcnow()
         name = short_place_name(place.title)
         return True, (
@@ -457,6 +464,8 @@ class JourneyService:
                 error_code="destination_needed",
             )
         state.pending_permanent_change = named
+        state.pending_stop_candidate = None
+        state.expected_response = "destination_confirmation"
         return self._response(
             "change_destination",
             f"I can change your original destination to {named}. "
@@ -470,6 +479,8 @@ class JourneyService:
         """Drop a pending permanent-destination proposal without touching it."""
         with self._lock:
             state.pending_permanent_change = None
+            state.pending_stop_candidate = None
+            state.expected_response = "ordinary_conversation"
             return self._response(
                 "none",
                 "Cancelled. Your original journey is unchanged.",
@@ -523,6 +534,8 @@ class JourneyService:
         state.original_destination_coordinates = list(coords)
         state.original_route = fresh
         state.pending_permanent_change = None
+        state.pending_stop_candidate = None
+        state.expected_response = "ordinary_conversation"
         if temp_en_route:
             # The stop is still in progress; keep navigating to it, but the
             # original destination is now the newly confirmed one.

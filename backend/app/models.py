@@ -452,6 +452,17 @@ class RouteSnapshot(BaseModel):
         )
 
 
+ExpectedResponseState = Literal[
+    "language_selection",
+    "place_search",
+    "place_selection",
+    "destination_confirmation",
+    "journey_resume_confirmation",
+    "ordinary_conversation",
+    "idle",
+]
+
+
 class JourneyState(BaseModel):
     """Explicit journey model.
 
@@ -475,6 +486,8 @@ class JourneyState(BaseModel):
     search_context_query: str = ""
     search_context_at: str = ""
     pending_permanent_change: Optional[str] = None
+    pending_stop_candidate: Optional[PlaceResult] = None
+    expected_response: ExpectedResponseState = "idle"
     updated_at: str = Field(default_factory=utcnow)
 
 

@@ -96,6 +96,7 @@ import type { LatencyResult, ManagerState, MusicConsent, QuestionSource, SleepPh
 import type {
   DriverRiskState,
   DriverState,
+  ExpectedResponseState,
   FatigueEventType,
   FatigueThresholds,
   JourneyState,
@@ -226,6 +227,7 @@ export class ConversationManager {
     return {
       phase: this.phase,
       conversationState: this.conversationState(),
+      expectedResponse: this.expectedResponse(),
       question: this.question,
       transcript: this.transcript,
       elapsed: this.elapsed,
@@ -376,6 +378,29 @@ export class ConversationManager {
       if (this.deps.mode() === 'live') this.deps.transport()?.ask()
     }
     this.emit()
+  }
+
+  /** Explicit expected-response state so follow-ups ("one", "yes", "that cafe")
+   *  are interpreted in context rather than as standalone utterances. */
+  private expectedResponse(): ExpectedResponseState {
+    if (this.phase === 'idle' || this.phase === 'paused') return 'idle'
+    if (this.languagePromptActive) return 'language_selection'
+    if (this.journey?.pending_permanent_change || this.journey?.pending_stop_candidate) {
+      return 'destination_confirmation'
+    }
+    if (this.journey?.stop_status === 'arrived' && this.journey?.journey_status === 'visiting_stop') {
+      return 'journey_resume_confirmation'
+    }
+    if (this.journey?.expected_response && this.journey.expected_response !== 'idle') {
+      return this.journey.expected_response
+    }
+    if (this.journey?.search_context && this.journey.search_context.length > 0 && this.journey.journey_status !== 'visiting_stop') {
+      return 'place_selection'
+    }
+    if (this.phase === 'waiting' || this.phase === 'quiet') {
+      return 'ordinary_conversation'
+    }
+    return 'idle'
   }
 
   /** Rich conversation state for the UI label (Listening / speaking / quiet…). */

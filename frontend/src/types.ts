@@ -368,6 +368,15 @@ export interface RouteSnapshot {
   computed_at?: string
 }
 
+export type ExpectedResponseState =
+  | 'language_selection'
+  | 'place_search'
+  | 'place_selection'
+  | 'destination_confirmation'
+  | 'journey_resume_confirmation'
+  | 'ordinary_conversation'
+  | 'idle'
+
 /** Original vs temporary journey state. The original destination/route are
  * never overwritten by a temporary stop; resuming recalculates the original
  * route from the latest GPS position. */
@@ -385,6 +394,8 @@ export interface JourneyState {
   search_context_query?: string
   search_context_at?: string
   pending_permanent_change?: string | null
+  pending_stop_candidate?: PlaceResult | null
+  expected_response?: ExpectedResponseState
   updated_at?: string
 }
 

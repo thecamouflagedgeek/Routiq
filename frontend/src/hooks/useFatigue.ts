@@ -58,6 +58,7 @@ const EMPTY_DRIVER: DriverState = {
 const INITIAL_MANAGER_STATE: ManagerState = {
   phase: 'idle',
   conversationState: 'IDLE',
+  expectedResponse: 'idle',
   question: '',
   transcript: '',
   elapsed: 0,
