@@ -2,10 +2,19 @@
 from __future__ import annotations
 
 import unittest
+import time
 from unittest.mock import AsyncMock, patch
 
 from app.main import _destination_reply, _fatigue_reply, fatigue_chat
-from app.models import AssistantSearchResponse, FatigueChatRequest
+from app.models import (
+    AssistantSearchResponse,
+    FatigueChatRequest,
+    FatigueChatResponse,
+    JourneyState,
+    PlaceResult,
+)
+from app.providers.geocoding import GeocodeResult
+from app.services.assist import Turn, recommend
 from app.services.assistant_search import place_query_text
 from app.services.intent import (
     classify_intent,
@@ -90,6 +99,71 @@ class DestinationReplyTests(unittest.TestCase):
 
 
 class FatigueChatFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_current_place_identification_uses_fresh_gps_and_discloses_accuracy(self):
+        reverse_geocode = AsyncMock(
+            return_value=GeocodeResult(
+                name="Bandra West",
+                latitude=19.05,
+                longitude=72.82,
+                formattedAddress="Bandra West, Mumbai",
+            )
+        )
+        with patch("app.main.geocode_svc.reverse_geocode", reverse_geocode):
+            res = await fatigue_chat(
+                FatigueChatRequest(
+                    intent="driver_initiated",
+                    driver_text="What's this place?",
+                    lat=19.05,
+                    lon=72.82,
+                    gps_status="available",
+                    location_accuracy_m=28,
+                    location_timestamp=time.time() * 1000,
+                )
+            )
+        reverse_geocode.assert_awaited_once_with(19.05, 72.82)
+        self.assertIn("near Bandra West, Mumbai", res.reply)
+        self.assertIn("28 m accuracy", res.reply)
+
+    async def test_assist_place_turn_uses_shared_chat_and_preserves_context(self):
+        place = PlaceResult(
+            title="Blue Tokai Coffee",
+            lat=19.06,
+            lon=72.83,
+            address="Bandra West",
+        )
+        state = JourneyState(session_id="assist-session")
+        fatigue_response = FatigueChatResponse(
+            reply="I found Blue Tokai Coffee.",
+            source="scripted",
+            action={"type": "place_search", "search": {"results": [place.model_dump()]}},
+            journey=state,
+        )
+        chat = AsyncMock(return_value=fatigue_response)
+        turn = Turn(
+            text="Suggest me some nearby cafes.",
+            session_id="assist-session",
+            gps=(19.05, 72.82),
+            gps_status="available",
+            location_accuracy_m=25,
+            location_timestamp=time.time() * 1000,
+            route_start=(19.0, 72.8),
+            route_end=(18.5, 73.8),
+            route_geometry=[(19.0, 72.8), (18.5, 73.8)],
+            destination_name="Pune",
+            journey={},
+        )
+        with patch("app.main.fatigue_chat", chat):
+            result = await recommend(turn)
+        request = chat.await_args.args[0]
+        self.assertEqual(request.lat, 19.05)
+        self.assertEqual(request.lon, 72.82)
+        self.assertEqual(request.gps_status, "available")
+        self.assertEqual(request.location_accuracy_m, 25)
+        self.assertEqual(request.route_geometry, [[19.0, 72.8], [18.5, 73.8]])
+        self.assertEqual(request.destination, "Pune")
+        self.assertEqual(result["places"][0]["name"], "Blue Tokai Coffee")
+        self.assertEqual(result["journey"]["session_id"], "assist-session")
+
     async def test_severe_fatigue_replies_pull_over_and_skips_search(self):
         search = AsyncMock()
         with patch("app.main.run_assistant_search", search):
