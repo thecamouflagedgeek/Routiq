@@ -234,6 +234,9 @@ export function useFatigue(onGoEmergency?: () => void) {
     const t = createAudioTransport('browser')
     transportRef.current = t
     const offStatus = t.onStatus((s) => {
+      // Feed the manager so its watchdog can detect a dead recognizer/capture
+      // and re-arm without waiting for a user-visible timeout.
+      manager.onTransportStatus(s)
       setListening(s.listening)
       setMicBlocked(s.micBlocked)
       setSttSource(s.sttSource)

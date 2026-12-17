@@ -18,7 +18,8 @@ import {
   initVoices,
   playAlertSound,
 } from '../speech'
-import { SarvamVadCapture } from './sarvamCapture'
+import { SarvamVadCapture, type CapturePhase } from './sarvamCapture'
+import { voiceDiag } from './diagnostics'
 
 export interface AudioStatus {
   /** transport can operate in this environment */
@@ -33,6 +34,8 @@ export interface AudioStatus {
   sttSource: 'browser' | 'sarvam' | 'none'
   /** last error message, if any */
   lastError: string | null
+  /** VAD capture phase (Sarvam backend); undefined for browser ASR */
+  capturePhase?: CapturePhase
 }
 
 export interface SpeechEvent {
@@ -304,7 +307,14 @@ export function createBrowserAudioTransport(): AudioTransport {
   const emit = (e: SpeechEvent) => speechCbs.forEach((cb) => cb(e))
 
   const ensureSarvamCapture = () => {
-    if (!useSarvamStt || sarvam || !started) return
+    if (!useSarvamStt || !started) return
+    // A previous capture can stop itself when its mic track ends. Recreate it
+    // instead of holding a dead handle that ask() would never restart.
+    if (sarvam && !sarvam.isRunning) {
+      sarvam.stop()
+      sarvam = null
+    }
+    if (sarvam) return
     const seq = sessionSeq
     sarvam = new SarvamVadCapture({
       onEvent: (e) => {
@@ -312,7 +322,16 @@ export function createBrowserAudioTransport(): AudioTransport {
       },
       onStatus: (s) => {
         if (seq === sessionSeq && started) {
-          setStatus({ listening: s.listening, micBlocked: s.micBlocked })
+          setStatus({
+            listening: s.listening,
+            micBlocked: s.micBlocked,
+            capturePhase: s.phase,
+          })
+          voiceDiag('mic:phase', {
+            phase: s.phase ?? 'unknown',
+            listening: s.listening,
+            micBlocked: s.micBlocked,
+          })
         }
       },
     })
@@ -328,7 +347,7 @@ export function createBrowserAudioTransport(): AudioTransport {
   const fallbackToSarvamCapture = () => {
     if (useSarvamStt || !navigator.mediaDevices?.getUserMedia) return
     useSarvamStt = true
-    rec?.stop()
+    rec?.dispose()
     rec = null
     ensureSarvamCapture()
   }
@@ -383,7 +402,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       return
     }
     if (rec.isSupported && currentLang && rec.lang !== currentLang) {
-      rec.stop()
+      rec.dispose()
       rec = makeRecognition()
     }
   }
@@ -407,7 +426,7 @@ export function createBrowserAudioTransport(): AudioTransport {
         deviceChangeHandler = () => {
           if (!started) return
           if (!useSarvamStt && rec) {
-            rec.stop()
+            rec.dispose()
             rec = makeRecognition()
             try {
               rec.start()
@@ -427,7 +446,7 @@ export function createBrowserAudioTransport(): AudioTransport {
         navigator.mediaDevices.removeEventListener('devicechange', deviceChangeHandler)
         deviceChangeHandler = null
       }
-      rec?.stop()
+      rec?.dispose()
       rec = null
       sarvam?.stop()
       sarvam = null
@@ -465,6 +484,9 @@ export function createBrowserAudioTransport(): AudioTransport {
     },
     stopListening() {
       if (useSarvamStt) return // continuous VAD — the capture owns listening
+      // Pause, do not dispose: ask() re-arms the same recognizer. The old
+      // handle disposed on stopListening and could never restart, which left
+      // the mic dead after the first driver turn.
       rec?.stop()
       setStatus({ listening: false })
     },

@@ -4,7 +4,10 @@
 
 export interface RecognitionHandle {
   start: () => void
+  /** Pause recognition but keep the handle usable: ask() can start it again. */
   stop: () => void
+  /** Permanently retire the recognizer (session end / transport teardown). */
+  dispose: () => void
   isSupported: boolean
   /** the recognition language this handle is configured for */
   lang: string
@@ -50,7 +53,7 @@ export function createRecognition(
   }
   const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition
   if (!Ctor) {
-    return { start: () => {}, stop: () => {}, isSupported: false, lang: handlers.language || 'en-US' }
+    return { start: () => {}, stop: () => {}, dispose: () => {}, isSupported: false, lang: handlers.language || 'en-US' }
   }
 
   const rec = new Ctor()
@@ -154,11 +157,46 @@ export function createRecognition(
       clearRestartTimer()
       try {
         rec.start()
-      } catch {
-        /* already started — continuous recognition is running */
+      } catch (err) {
+        // A previous stop/start can still be settling in Chrome; its onend
+        // will restart when shouldRestart is true. Anything else gets a
+        // bounded retry so a transient rejection cannot silence the mic.
+        if (err instanceof DOMException && (err.name === 'InvalidStateError' || err.name === 'InvalidModificationError')) {
+          return
+        }
+        restartFailures += 1
+        if (restartFailures >= 6) {
+          shouldRestart = false
+          handlers.onError?.('restart-failed')
+          return
+        }
+        clearRestartTimer()
+        restartTimer = window.setTimeout(() => {
+          restartTimer = null
+          if (disposed || !shouldRestart) return
+          try {
+            rec.start()
+          } catch {
+            /* retried by onend/next tick */
+          }
+        }, Math.min(900, 150 * restartFailures))
       }
     },
     stop: () => {
+      // Pause, do NOT dispose: the manager calls stopListening() at the end
+      // of every turn and ask() again when it re-arms. Disposing here used
+      // to permanently kill the browser recognizer after the first turn.
+      if (disposed) return
+      shouldRestart = false
+      clearRestartTimer()
+      try {
+        rec.stop()
+      } catch {
+        /* noop */
+      }
+    },
+    dispose: () => {
+      if (disposed) return
       disposed = true
       shouldRestart = false
       clearRestartTimer()

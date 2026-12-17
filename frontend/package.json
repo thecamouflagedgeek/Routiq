@@ -8,7 +8,8 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test:conversation": "node --test tests/phrases.test.mjs tests/voice_overhaul.test.mjs"
+    "test:conversation": "node --test tests/phrases.test.mjs tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs",
+    "test:voice": "node --test tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs"
   },
   "dependencies": {
     "@elevenlabs/client": "^1.18.0",

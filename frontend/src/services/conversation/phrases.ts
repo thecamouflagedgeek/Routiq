@@ -453,6 +453,120 @@ export function classifyIntentClient(text: string): string {
 }
 
 /**
+ * Words that indicate a short driver answer rather than the assistant's own
+ * voice. A language name is deliberately included even when the prompt lists
+ * that same language ("English ... Malayalam ..."): the driver saying
+ * "English" is a reply, not an echo of the prompt.
+ */
+const ANSWER_WORD_RE =
+  /\b(?:english|hindi|tamil|telugu|kannada|malayalam|marathi|bengali|gujarati|punjabi|odia|yes|no|yeah|yep|sure|okay|ok|thanks|thank|one|two|three|four|five|second|third|fourth|fifth|last|resume|please)\b/i
+
+function normalizeSpeechText(t: string): string {
+  return (t || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function speechWords(t: string): string[] {
+  return normalizeSpeechText(t).split(/\s+/).filter(Boolean)
+}
+
+function hasAnswerCue(text: string): boolean {
+  return ANSWER_WORD_RE.test(normalizeSpeechText(text))
+}
+
+/**
+ * Longest-common-subsequence alignment between the driver transcript and the
+ * current TTS text. Returns the transcript words that do NOT participate in
+ * the alignment: the non-echo remainder. If the remainder is empty the
+ * transcript is (at worst) a fragment/verbatim copy of the prompt.
+ */
+function echoRemainder(driver: string[], tts: string[]): string[] {
+  const n = driver.length
+  const m = tts.length
+  if (n === 0 || m === 0) return driver.slice()
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] =
+        driver[i] === tts[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const kept = new Array<boolean>(n).fill(false)
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (driver[i] === tts[j]) {
+      kept[i] = true
+      i++
+      j++
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i++
+    } else {
+      j++
+    }
+  }
+  return driver.filter((_, idx) => !kept[idx])
+}
+
+export type TtsEchoVerdict = 'echo' | 'genuine'
+
+/**
+ * Decide whether a transcript is the assistant's own TTS echo or a genuine
+ * driver utterance.
+ *
+ * Text overlap alone is NEVER enough to reject a short answer: "English",
+ * "Malayalam", "Yes", "One", "Second one" and "Resume" all occur in (or are
+ * valid replies to) the prompt. Instead:
+ *   - short answer cues are always genuine;
+ *   - long transcripts are compared against the prompt with an LCS alignment;
+ *     words that are not part of the prompt are the driver's contribution and
+ *     make the transcript genuine (this handles "prompt + English" and a
+ *     swapped language name);
+ *   - a transcript that is fully contained in the prompt is treated as echo
+ *     unless the driver speech-onset detector fired during playback, in which
+ *     case a non-exact transcript is still accepted.
+ *
+ * The caller should pass `speechStartDuringTts` when the transport observed a
+ * speech onset while TTS was active (mic VAD / recognizer onset).
+ */
+export function classifyTtsEcho(
+  driverText: string,
+  ttsText: string,
+  opts: { speechStartDuringTts?: boolean } = {},
+): TtsEchoVerdict {
+  const driver = speechWords(driverText)
+  const tts = speechWords(ttsText)
+  if (driver.length === 0) return 'echo'
+  if (tts.length === 0) return 'genuine'
+
+  // Short, explicit answers must survive even when the word appears in the
+  // prompt. Cap the length so a long echo that happens to contain a language
+  // name is still judged by its remainder below.
+  if (driver.length <= 4 && hasAnswerCue(driverText)) return 'genuine'
+
+  const residual = echoRemainder(driver, tts)
+  if (residual.length === 0) return 'echo'
+
+  // Short transcript with any non-prompt word: the remainder is the driver's
+  // contribution (e.g. "Check cafes" against a prompt containing "check").
+  // Do not require a long transcript or an 8-char residual to accept it.
+  if (driver.length <= 4 && residual.length > 0) return 'genuine'
+
+  const residualText = residual.join(' ')
+  if (opts.speechStartDuringTts) return 'genuine'
+  if (hasAnswerCue(residualText)) return 'genuine'
+  if (driver.length >= 5) return 'genuine'
+  if (residual.length >= 2) return 'genuine'
+  if (residualText.length >= 8) return 'genuine'
+  return 'echo'
+}
+
+/**
  * True when a recognized utterance is really the assistant's OWN voice
  * echoing back through the microphone (the TTS coming out of the speakers).
  * Used by the barge-in filter so the assistant never cuts itself off — only
@@ -460,58 +574,17 @@ export function classifyIntentClient(text: string): string {
  * genuine driver interruption. Works across scripts (Devanagari, Tamil, ...).
  */
 export function isTtsEcho(driverText: string, ttsText: string): boolean {
-  const norm = (t: string) =>
-    (t || '')
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-  const driver = norm(driverText)
-  const tts = norm(ttsText)
-  if (driver.length < 2 || tts.length === 0) return false
-  // Verbatim reproduction of a substantial chunk of what we just said.
-  // SHORT transcripts are deliberately exempt: a driver answering the
-  // language ask with "English" or "Hindi" is a genuine reply even though
-  // those words appear inside the prompt (the old containment check ate
-  // them whenever the echo window was still armed).
-  if (driver.length >= 8 && driver.length >= tts.length * 0.4) {
-    if (tts.includes(driver) || driver.includes(tts) || tts.startsWith(driver)) return true
-  }
-  // Garbled ASR of our own voice: LONG transcripts that mostly reuse the
-  // words we just said even when accuracy/word order drifted (the full
-  // language ask is ~25 words, so its echo is long and heavily overlapping).
-  // Multi-word genuine replies ("I want to speak in Hindi") are never long
-  // enough to be judged this way.
-  const driverWords = driver.split(/\s+/)
-  if (driverWords.length >= 10) {
-    const ttsWords = new Set(tts.split(/\s+/))
-    const set = new Set(driverWords)
-    let overlap = 0
-    set.forEach((w) => {
-      if (ttsWords.has(w)) overlap += 1
-    })
-    if (overlap / set.size >= 0.6) return true
-  }
-  return false
+  return classifyTtsEcho(driverText, ttsText) === 'echo'
 }
 
 /**
  * True when an interim (partial) transcript looks like the assistant's own
- * voice echoing back while TTS is playing. Shorter than final transcripts,
- * so we treat any multi-character substring of the current TTS prompt as
- * potential echo unless it's an explicit language choice during onboarding.
+ * voice echoing back while TTS is playing. Short answers and answer cues are
+ * never treated as echo, even when their words appear in the prompt; longer
+ * fragments that are fully contained in the prompt still are.
  */
 export function isInterimTtsEcho(interimText: string, ttsText: string): boolean {
-  const norm = (t: string) =>
-    (t || '')
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-  const interim = norm(interimText)
-  const tts = norm(ttsText)
-  if (interim.length < 2 || tts.length === 0) return false
-  return tts.includes(interim)
+  return classifyTtsEcho(interimText, ttsText) === 'echo'
 }
 
 /** BCP-47 target when the utterance is a language switch. */

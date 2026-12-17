@@ -64,6 +64,7 @@
  *    before falling back — the session can never wedge on onboarding.
  */
 import { api } from '../api'
+import { voiceDiag } from '../audio/diagnostics'
 import { classifyRecognitionError, type AudioTransport } from '../audio/transport'
 import { CRITICAL_MESSAGE, promptIntervalFor } from '../fatigue/engine'
 import { DEMO_SILENCE_PROMPT } from '../fatigue/demoScript'
@@ -73,14 +74,13 @@ import { latencyBand } from '../../config'
 import {
   classifyIntentClient,
   classifyMusicIntent,
+  classifyTtsEcho,
   destinationReplyFromContext,
   detectLanguage,
   fatigueReply,
   fatigueSeverityClient,
   introFor,
-  isInterimTtsEcho,
   isMusicOffer,
-  isTtsEcho,
   languageConfirm,
   languageEnglishName,
   languagePrompt,
@@ -201,6 +201,10 @@ export class ConversationManager {
   /** when the last TTS utterance finished — the echo lingers in the room and
    *  the mic keeps hearing it, so the echo filter stays armed briefly after */
   private lastTtsEndAt = 0
+  /** true when the VAD/recognizer observed speech onset while TTS was active;
+   *  lets a genuine answer mixed with acoustic echo through (text overlap
+   *  alone is never treated as proof of echo). */
+  private speechStartDuringTts = false
   /** consecutive missed responses for the current prompt: retry once, then
    *  escalate with an audible pull-over warning. */
   private noResponseCount = 0
@@ -218,6 +222,11 @@ export class ConversationManager {
   private lastActivityAt = Date.now()
   private lastCheckInAt = 0
   private driverSpeaking = false
+  private micListening = false
+  private micBlocked = false
+  private micMissedChecks = 0
+  private micRecoveryAt = 0
+  private micWatchdog: number | null = null
   private inactivityMs: number
   private checkInCooldownMs: number
 
@@ -531,6 +540,8 @@ export class ConversationManager {
     }
     const seq = ++this.ttsSeq
     this.currentTtsText = text
+    this.speechStartDuringTts = false
+    voiceDiag('tts:start', { chars: text.length, language: this.language })
     const language = this.language === 'auto' ? 'en-IN' : this.language
     let done = false
     const complete = () => {
@@ -540,6 +551,7 @@ export class ConversationManager {
       this.clearTtsTimers()
       this.speaking = false
       this.lastTtsEndAt = performance.now()
+      voiceDiag('tts:end', { chars: text.length })
       this.touchActivity()
       this.emit()
       opts?.onComplete?.()
@@ -570,6 +582,7 @@ export class ConversationManager {
         complete()
         return
       }
+      voiceDiag('tts:fallback', { reason })
       this.lastAction = { type: 'tts_browser_fallback' }
       this.emit()
       // Mic stays alive for barge-in while the browser voice speaks.
@@ -632,6 +645,7 @@ export class ConversationManager {
     this.speaking = false
     this.currentTtsText = ''
     this.lastTtsEndAt = 0
+    this.speechStartDuringTts = false
     this.touchActivity()
     this.emit()
     this.deps.emitEvent({ event_type: 'tts_interrupted' }).catch(() => {})
@@ -911,6 +925,12 @@ export class ConversationManager {
     const latency =
       latencySecondsOverride ??
       (this.questionStartRef ? Math.max(0.1, (performance.now() - this.questionStartRef) / 1000) : 0.1)
+
+    voiceDiag('turn:processing_start', {
+      phase: this.phase,
+      chars: text.length,
+      latencySeconds: Number(latency.toFixed(2)),
+    })
 
     // ── driver initiated while we were quiet ──────────────────────────────
     if (this.phase !== 'waiting') {
@@ -1387,6 +1407,7 @@ export class ConversationManager {
     this.setPhase('starting')
     this.startCooldownLoop()
     this.startCheckInScheduler()
+    this.ensureMicWatchdog()
 
     if (this.aiEnabled && this.aiAvailable === null) {
       api
@@ -1435,9 +1456,42 @@ export class ConversationManager {
     }, 250)
   }
 
+  private ensureMicWatchdog() {
+    if (this.micWatchdog != null) return
+    this.micWatchdog = window.setInterval(() => this.checkMicWatchdog(), 3000)
+  }
+
+  private stopMicWatchdog() {
+    if (this.micWatchdog == null) return
+    window.clearInterval(this.micWatchdog)
+    this.micWatchdog = null
+  }
+
+  /** If the transport claims it is not listening while a turn is expected,
+   * re-arm it after two consecutive bad checks (6s). This recovers from a
+   * recognizer that died without onend and from a capture that stopped
+   * without the manager noticing; it never re-arms during TTS/processing. */
+  private checkMicWatchdog() {
+    if (!this.deps.isActive() || this.deps.mode() === 'demo') return
+    if (this.micBlocked || this.speaking || this.handlingTurn || this.driverSpeaking) return
+    if (this.phase !== 'waiting' && this.phase !== 'quiet') return
+    if (this.micListening) {
+      this.micMissedChecks = 0
+      return
+    }
+    if (performance.now() - this.micRecoveryAt < 5000) return
+    this.micMissedChecks += 1
+    if (this.micMissedChecks < 2) return
+    this.micMissedChecks = 0
+    this.micRecoveryAt = performance.now()
+    voiceDiag('mic:recovered', { phase: this.phase, note: 're-arming capture' })
+    this.deps.transport()?.ask()
+  }
+
   stop() {
     this.sessionSeq += 1
     this.turnSeq += 1
+    this.stopMicWatchdog()
     this.deps.setActive(false)
     this.ttsSeq += 1
     this.speaking = false
@@ -1468,6 +1522,7 @@ export class ConversationManager {
   pause() {
     this.sessionSeq += 1
     this.turnSeq += 1
+    this.stopMicWatchdog()
     this.deps.setActive(false)
     this.ttsSeq += 1
     this.speaking = false
@@ -1491,6 +1546,7 @@ export class ConversationManager {
     this.handlingTurn = false
     this.noResponseCount = 0
     this.deps.setActive(true)
+    this.ensureMicWatchdog()
     if (this.deps.mode() === 'demo') {
       this.deps.setSessionStart(performance.now())
       this.nextPromptAt = Date.now()
@@ -1527,6 +1583,7 @@ export class ConversationManager {
     this.lastActivityAt = Date.now()
     this.driverSpeaking = false
     this.deps.setActive(true)
+    this.ensureMicWatchdog()
     this.deps.emitEvent({ event_type: 'reset' }).catch(() => {})
     if (this.deps.mode() === 'demo') {
       this.deps.setSessionStart(performance.now())
@@ -1647,7 +1704,15 @@ export class ConversationManager {
   }
 
   // ------------------------------------------------------ transport feed
-  onTransportStatus(s: { listening: boolean; micBlocked: boolean }) {
+  onTransportStatus(s: { listening: boolean; micBlocked: boolean; capturePhase?: string }) {
+    this.micListening = s.listening
+    this.micBlocked = s.micBlocked
+    if (s.listening) this.micMissedChecks = 0
+    voiceDiag('mic:status', {
+      listening: s.listening,
+      micBlocked: s.micBlocked,
+      phase: s.capturePhase ?? 'unknown',
+    })
     this.emit()
     return s
   }
@@ -1661,6 +1726,8 @@ export class ConversationManager {
   }) {
     if (e.kind === 'speechstart') {
       this.driverSpeaking = true
+      if (this.speaking) this.speechStartDuringTts = true
+      voiceDiag('turn:speech_start', { ttsActive: this.speaking, language: this.language })
       this.touchActivity()
       if (!this.speaking && this.deps.isActive()) {
         // genuine driver speech while we were quiet — start the response
@@ -1670,9 +1737,22 @@ export class ConversationManager {
     } else if (e.kind === 'result') {
       const interim = e.interimText?.trim()
       if (interim) this.touchActivity()
-      if (interim && !e.finalText && this.speaking && interim.length >= 3) {
-        const isLangChoice = this.languagePromptActive && Boolean(detectLanguage(interim))
-        if (isLangChoice || !isInterimTtsEcho(interim, this.currentTtsText)) {
+      // Capture per-utterance speech-onset evidence before clearing it, then
+      // use it so a real answer mixed with TTS echo is not discarded.
+      const speechEvidence = this.speechStartDuringTts
+      this.speechStartDuringTts = false
+      if (interim && !e.finalText && this.speaking && interim.length >= 2) {
+        const verdict = classifyTtsEcho(interim, this.currentTtsText, {
+          speechStartDuringTts: speechEvidence,
+        })
+        voiceDiag('turn:interim', {
+          chars: interim.length,
+          verdict,
+          ttsActive: this.speaking,
+          speechEvidence,
+        })
+        if (verdict === 'genuine') {
+          voiceDiag('turn:interim_barge_in', { chars: interim.length })
           this.bargeIn()
         }
         return
@@ -1687,12 +1767,30 @@ export class ConversationManager {
       }
       this.lastTranscriptNorm = norm
       this.lastTranscriptAt = now
+      voiceDiag('turn:transcript_received', {
+        chars: text.length,
+        ttsActive: this.speaking,
+        speechEvidence,
+        phase: this.phase,
+      })
       if (this.speaking) {
-        if (isTtsEcho(text, this.currentTtsText)) {
+        if (classifyTtsEcho(text, this.currentTtsText, { speechStartDuringTts: speechEvidence }) === 'echo') {
+          voiceDiag('turn:transcript_rejected', {
+            reason: 'tts_echo',
+            chars: text.length,
+            ttsActive: true,
+            speechEvidence,
+          })
           // our own voice — ignore, keep speaking
           return
         }
         // real driver speech: interrupt TTS, then process the utterance
+        voiceDiag('turn:transcript_accepted', {
+          chars: text.length,
+          speechEvidence,
+          ttsActive: true,
+          phase: this.phase,
+        })
         this.bargeIn()
         this.onDriverSpeech(text, e.confidence)
         return
@@ -1700,15 +1798,30 @@ export class ConversationManager {
       // The assistant's voice echoes back through the mic even AFTER it
       // finished speaking — a transcribed echo must never become a fake
       // driver turn (that was the "heard twice" bug). Filter it for a short
-      // window after the last TTS utterance.
+      // window after the last TTS utterance, but only when the transcript
+      // is actually contained in the prompt; a real answer with any
+      // non-prompt words survives.
       const echoWindowMs = 6000
       if (
         this.currentTtsText &&
         performance.now() - this.lastTtsEndAt < echoWindowMs &&
-        isTtsEcho(text, this.currentTtsText)
+        classifyTtsEcho(text, this.currentTtsText, { speechStartDuringTts: speechEvidence }) === 'echo'
       ) {
+        voiceDiag('turn:transcript_rejected', {
+          reason: 'tts_echo',
+          chars: text.length,
+          ttsActive: false,
+          speechEvidence,
+          phase: this.phase,
+        })
         return
       }
+      voiceDiag('turn:transcript_accepted', {
+        chars: text.length,
+        speechEvidence,
+        ttsActive: false,
+        phase: this.phase,
+      })
       this.onDriverSpeech(text, e.confidence)
     } else if (e.kind === 'error' && e.error && this.deps.isActive()) {
       this.driverSpeaking = false

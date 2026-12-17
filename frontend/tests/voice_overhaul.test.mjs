@@ -142,6 +142,9 @@ function makeManager({ transport, inactivityCheckInMs = 120_000, checkInCooldown
     inactivityCheckInMs,
     checkInCooldownMs,
   })
+liveManagers.push(manager)
+  // Simulate a healthy transport status so the watchdog stays quiet in tests.
+  manager.onTransportStatus({ listening: true, micBlocked: false })
   return {
     manager,
     events,
@@ -155,6 +158,15 @@ const origApi = {
   fatigueChat: api.fatigueChat,
   fatigueTTS: api.fatigueTTS,
 }
+
+const liveManagers = []
+
+test.afterEach(() => {
+  for (const m of liveManagers) {
+    try { m.stop() } catch { /* ignore */ }
+  }
+  liveManagers.length = 0
+})
 
 test.beforeEach(() => {
   store.clear()
@@ -360,6 +372,104 @@ test('fatigue check-in: suppressed during active states, fires after inactivity,
 
   off()
   manager.stop()
+})
+
+test('short interim language answer barges in during TTS and is not echo', async () => {
+  const { transport, calls } = makeMockTransport()
+  const { manager, getState } = makeManager({ transport })
+  const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
+
+  manager.start('live')
+  await new Promise((r) => setTimeout(r, 600))
+  assert.equal(getState().awaitingLanguage, true)
+  assert.equal(getState().speaking, true)
+
+  const before = calls.stopSpeaking
+  transport.emitSpeech({ kind: 'speechstart' })
+  transport.emitSpeech({ kind: 'result', interimText: 'English', finalText: '' })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.ok(
+    calls.stopSpeaking > before,
+    'short language answer on interim must barge in, not be filtered as echo',
+  )
+
+  transport.emitSpeech({ kind: 'result', finalText: 'English' })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(getState().language, 'en-IN')
+  assert.equal(getState().awaitingLanguage, false)
+
+  off()
+  manager.stop()
+})
+
+test('mixed TTS echo + answer final is accepted after driver onset', async () => {
+  const { transport } = makeMockTransport()
+  const { manager, getState } = makeManager({ transport })
+  const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
+
+  manager.start('live')
+  await new Promise((r) => setTimeout(r, 600))
+  const prompt = getState().question
+  assert.ok(prompt.includes('Which language') || prompt.includes('which language'))
+
+  transport.emitSpeech({ kind: 'speechstart' })
+  // Recognizer heard its own prompt plus the driver's answer.
+  transport.emitSpeech({ kind: 'result', finalText: `${prompt} English` })
+  await new Promise((r) => setTimeout(r, 40))
+
+  assert.equal(getState().language, 'en-IN')
+  assert.equal(getState().awaitingLanguage, false)
+  assert.equal(getState().history.filter((h) => h.role === 'driver').length, 1)
+
+  off()
+  manager.stop()
+})
+
+test('pure TTS echo without driver onset is still ignored', async () => {
+  const { transport } = makeMockTransport()
+  const { manager, getState } = makeManager({ transport })
+  const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
+
+  manager.start('live')
+  await new Promise((r) => setTimeout(r, 600))
+  const prompt = getState().question
+
+  // No speechstart: this is only the assistant's voice coming back.
+  transport.emitSpeech({ kind: 'result', finalText: prompt })
+  await new Promise((r) => setTimeout(r, 40))
+
+  assert.equal(getState().awaitingLanguage, true)
+  assert.equal(getState().speaking, true)
+  assert.equal(getState().history.filter((h) => h.role === 'driver').length, 0)
+
+  off()
+  manager.stop()
+})
+
+test('short answer cues are never treated as TTS echo', async () => {
+  const prompt = 'First, which language would you like me to speak in? You can say English, Hindi, Tamil.'
+  for (const text of [
+    'English',
+    'Malayalam',
+    'Hindi',
+    'Yes',
+    'No',
+    'One',
+    'Option one',
+    'Second one',
+    'Resume',
+  ]) {
+    assert.equal(
+      isInterimTtsEcho(text, prompt),
+      false,
+      `interim must not be echo: ${text}`,
+    )
+    assert.equal(isTtsEcho(text, prompt), false, `final must not be echo: ${text}`)
+  }
+  // Prompt fragments/verbatim echoes remain echo.
+  assert.equal(isInterimTtsEcho('which language', prompt), true)
+  assert.equal(isTtsEcho(prompt, prompt), true)
+  assert.equal(isTtsEcho(`${prompt} English`, prompt), false)
 })
 
 test('trimSilence preserves speech and pad while removing long leading/trailing silence', () => {
