@@ -14,10 +14,16 @@ from app.services.assistant_search import (
     fallback_place_params,
     run_assistant_search,
 )
-from app.services.intent import classify_intent, is_place_search
+from app.services.intent import classify_intent, fatigue_severity, is_place_search
 
 
 class NaturalLanguagePlaceIntentTests(unittest.TestCase):
+    def test_natural_fatigue_disclosures_are_severity_aware(self):
+        self.assertEqual(fatigue_severity("I'm feeling a little tired"), "tired")
+        self.assertEqual(fatigue_severity("I'm really drowsy"), "significant")
+        self.assertEqual(fatigue_severity("I'm exhausted"), "significant")
+        self.assertEqual(fatigue_severity("I can't keep my eyes open"), "severe")
+        self.assertIsNone(fatigue_severity("Can you just talk to me?"))
     def test_exact_utterance_is_place_search(self):
         text = "Suggest me some nearby cafes."
         self.assertEqual(classify_intent(text), "PLACE_SEARCH")
@@ -524,7 +530,7 @@ class FatigueChatPlaceFlowTests(unittest.IsolatedAsyncioTestCase):
             res = await fatigue_chat(
                 FatigueChatRequest(
                     intent="driver_initiated",
-                    driver_text="I feel sleepy. Suggest nearby cafes.",
+                    driver_text="I can't keep my eyes open. Suggest nearby cafes.",
                     language="en-IN",
                     road_context={"lat": 19.0760, "lon": 72.8777},
                 )

@@ -52,6 +52,15 @@ test('safety-critical priorities are unchanged', () => {
   assert.equal(fatigueSeverityClient("I'm falling asleep, find nearby cafes"), 'severe')
 })
 
+test('natural fatigue disclosures distinguish mild, significant, and severe', () => {
+  assert.equal(fatigueSeverityClient("I'm feeling a little tired"), 'tired')
+  assert.equal(fatigueSeverityClient("I'm really drowsy right now"), 'significant')
+  assert.equal(fatigueSeverityClient("I'm exhausted"), 'significant')
+  assert.equal(fatigueSeverityClient("I can't keep my eyes open"), 'severe')
+  assert.equal(fatigueSeverityClient("I'm feeling okay now"), null)
+  assert.equal(fatigueSeverityClient("Can you just talk to me?"), null)
+})
+
 test('destination queries remain DESTINATION_QUERY', () => {
   assert.equal(classifyIntentClient('How far am I from my destination?'), 'DESTINATION_QUERY')
   assert.equal(classifyIntentClient("What's the ETA?"), 'DESTINATION_QUERY')

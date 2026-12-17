@@ -21,6 +21,7 @@ response always declares whether data is LIVE or DEMO.
 from __future__ import annotations
 
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 
@@ -977,6 +978,8 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             # Safety-critical wording is deterministic so the instruction to
             # take a break / pull over and stop is never softened by an LLM.
             reply = _fatigue_reply(severity or "tired")
+            if re.search(r"\b(talk|chat|keep me company|stay with me|with me)\b", driver_text.lower()):
+                reply = f"I'm here with you. {reply}"
             source = "scripted"
         elif intent == "DESTINATION_QUERY":
             reply = _destination_reply(req)
@@ -1153,6 +1156,11 @@ def _fatigue_reply(severity: str) -> str:
             "at the nearest safe place as soon as you can and stop driving. "
             "Do not keep driving — take a break and rest."
         )
+    if severity == "significant":
+        return (
+            "You sound quite drowsy. Continuing to drive can be dangerous, "
+            "so please find a safe place to pull over and rest."
+        )
     return (
         "Thanks for telling me. Please plan a break soon and pull over "
         "somewhere safe to rest."
@@ -1262,7 +1270,9 @@ def _scripted_for(intent: str, session, driver_text: str) -> str:
         return "I couldn't check live places right now. Please try again in a moment."
     if intent == "RESPONSE":
         return "Good to hear. I'll keep an eye on things."
-    return "I'm here. Ask me about the road ahead, a safer route, or take a break whenever you need."
+    if re.search(r"\b(talk|chat|keep me company|stay with me|conversation)\b", driver_text.lower()):
+        return "I'm here with you. What would you like to talk about?"
+    return "I'm here with you. If you'd like, we can talk, check the road ahead, or find a place to stop."
 
 
 def _action_for(intent: str, driver_text: str = "") -> dict | None:

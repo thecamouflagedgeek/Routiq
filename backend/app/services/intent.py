@@ -58,18 +58,18 @@ FATIGUE_PATTERNS = [
 # an intent, but the assistant must switch from "plan a break" advice to a
 # clear, immediate pull-over-and-stop warning.
 SEVERE_FATIGUE_PATTERNS = [
-    r"\b(sleepy|drowsy|dozy|drowsiness|dozing)\b",
     r"\b(falling|about to fall|gonna fall|going to fall)\b.*\b(asleep|sleep)\b",
     r"\bcan'?t (keep|hold) (my )?eyes open\b",
     r"\b(can'?t|cannot|can not|unable to)\s+(concentrate|focus|stay awake)\b",
     r"\b(losing|lost)\s+(my\s+)?(focus|concentration)\b",
-    r"\beyes?\s+(are\s+|feel\s+)?(closing|dropping)\b",
     r"\bnodding off\b",
+]
+
+SIGNIFICANT_FATIGUE_PATTERNS = [
+    r"\b(sleepy|drowsy|dozy|drowsiness|dozing)\b",
     r"\bexhausted\b",
-    r"\bneend aa\b",
-    r"\bnind aa\b",
-    r"\baankh\w* band\b",
-    r"\bsurukku\b|\bsirukku\b",
+    r"\beyes?\s+(are\s+|feel\s+)?(closing|heavy|dropping)\b",
+    r"\bneend aa\b|\bnind aa\b|\baankh\w* band\b|\bsurukku\b|\bsirukku\b",
 ]
 
 # ── DESTINATION_QUERY ─────────────────────────────────────────────────────
@@ -274,6 +274,8 @@ def fatigue_severity(text: str) -> str | None:
     t = text.strip()
     if _any(SEVERE_FATIGUE_PATTERNS, t):
         return "severe"
+    if _any(SIGNIFICANT_FATIGUE_PATTERNS, t):
+        return "significant"
     if _any(FATIGUE_PATTERNS, t):
         return "tired"
     return None

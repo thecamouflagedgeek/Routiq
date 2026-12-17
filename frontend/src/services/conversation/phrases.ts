@@ -29,8 +29,12 @@ export const NO_RESPONSE_RETRY =
 export const NO_RESPONSE_WARNING =
   "I haven't heard from you. Please pull over at the next safe place as soon as you can and stop driving to take a break."
 
-export function fatigueReply(severity: 'tired' | 'severe' | null | undefined): string {
-  return severity === 'severe' ? PULL_OVER_WARNING : TIRED_BREAK_ADVICE
+export function fatigueReply(severity: 'tired' | 'significant' | 'severe' | null | undefined): string {
+  if (severity === 'severe') return PULL_OVER_WARNING
+  if (severity === 'significant') {
+    return 'You sound quite drowsy. Continuing to drive can be dangerous; please find a safe place to pull over and rest.'
+  }
+  return TIRED_BREAK_ADVICE
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +276,8 @@ export function scriptedForIntent(intent: string, fallbackPrompt: string): strin
       return "I don't have an active route with a destination yet, so I can't tell how far you are from your destination."
     case 'RESPONSE':
       return 'Good to hear. I’ll keep an eye on things.'
+    case 'GENERAL_CONVERSATION':
+      return "I'm here with you. We can keep talking or find a place to stop."
     default:
       return "I'm here. Ask me about the road ahead, a safer route, or take a break whenever you need."
   }
@@ -324,13 +330,16 @@ export function destinationReplyFromContext(ctx: RoadContext | null | undefined)
 const FATIGUE_RE =
   /\b(tired|sleepy|drowsy|exhausted|fatigued|dozy|yawning)\b|\b(falling|about to fall|gonna fall|going to fall)\b.*\b(asleep|sleep)\b|\bcan'?t (keep|hold) (my )?eyes open\b|\b(can'?t|cannot|can not|unable to)\s+(concentrate|focus|stay awake)\b|\b(losing|lost)\s+(my\s+)?(focus|concentration)\b|\beyes?\s+(are\s+|feel\s+)?(closing|heavy|dropping)\b|\b(need|want|have)\b.*\b(a\s+)?(rest|break|nap)\b|\btake a break\b|\b(so )?tired\b|\bneend\b|\bnind\b|\bthak\w*\b|\baankh\w* (lag|band|bhaari|bhari)\b|\b(ni?nd)\b|\b(surukku|sirukku)\b|\btired ah\b/
 const SEVERE_FATIGUE_RE =
-  /\b(sleepy|drowsy|dozy|drowsiness|dozing)\b|\b(falling|about to fall|gonna fall|going to fall)\b.*\b(asleep|sleep)\b|\bcan'?t (keep|hold) (my )?eyes open\b|\b(can'?t|cannot|can not|unable to)\s+(concentrate|focus|stay awake)\b|\b(losing|lost)\s+(my\s+)?(focus|concentration)\b|\beyes?\s+(are\s+|feel\s+)?(closing|dropping)\b|\bnodding off\b|\bexhausted\b|\bneend aa\b|\bnind aa\b|\baankh\w* band\b|\bsurukku\b|\bsirukku\b/
+  /\b(falling|about to fall|gonna fall|going to fall)\b.*\b(asleep|sleep)\b|\bcan'?t (keep|hold) (my )?eyes open\b|\b(can'?t|cannot|can not|unable to)\s+(concentrate|focus|stay awake)\b|\b(losing|lost)\s+(my\s+)?(focus|concentration)\b|\bnodding off\b|\bstruggling to keep (my )?eyes open\b/
+const SIGNIFICANT_FATIGUE_RE =
+  /\b(sleepy|drowsy|dozy|drowsiness|dozing)\b|\bexhausted\b|\beyes?\s+(are\s+|feel\s+)?(closing|heavy|dropping)\b|\b(neend aa|nind aa|aankh\w* band|surukku|sirukku)\b/
 
 /** 'severe' (pull over & stop) vs 'tired' (plan a break) vs null. */
-export function fatigueSeverityClient(text: string): 'tired' | 'severe' | null {
+export function fatigueSeverityClient(text: string): 'tired' | 'significant' | 'severe' | null {
   const t = (text || '').trim().toLowerCase()
   if (!t) return null
   if (SEVERE_FATIGUE_RE.test(t)) return 'severe'
+  if (SIGNIFICANT_FATIGUE_RE.test(t)) return 'significant'
   if (FATIGUE_RE.test(t)) return 'tired'
   return null
 }
@@ -372,6 +381,11 @@ export function isPlaceSelectionClient(text: string): boolean {
 export function isPlaceSearchClient(text: string): boolean {
   if (isPlaceSelectionClient(text)) return false
   return PLACE_RE.test((text || '').toLowerCase())
+}
+
+/** Ordinary companionship does not imply fatigue or a safety escalation. */
+export function isCompanionshipRequestClient(text: string): boolean {
+  return /\b(talk|chat|stay|with me|keep me company|company|conversation|bored)\b/i.test(text || '')
 }
 
 const DESTINATION_RE =
