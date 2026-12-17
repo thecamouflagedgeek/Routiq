@@ -214,7 +214,7 @@ test.afterEach(() => {
   api.fatigueTTS = origApi.fatigueTTS
 })
 
-test('barge-in: saying "English" during TTS cancels once and selects language without repeating prompt', async () => {
+test('strict turn-taking: speech during TTS is ignored until playback completes', async () => {
   const { transport, calls } = makeMockTransport()
   const { manager, events, getState } = makeManager({ transport })
   const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
@@ -227,19 +227,16 @@ test('barge-in: saying "English" during TTS cancels once and selects language wi
   assert.equal(getState().speaking, true)
 
   const stopSpeakingBefore = calls.stopSpeaking
-  // Simulate driver saying "English" > 700ms after speechstart while TTS is still playing
+  // Simulated stale/stale recognition result during playback must not cancel it.
   transport.emitSpeech({ kind: 'speechstart' })
   await new Promise((r) => setTimeout(r, 800))
   transport.emitSpeech({ kind: 'result', finalText: 'English', confidence: 0.95 })
   await new Promise((r) => setTimeout(r, 30))
 
-  assert.equal(calls.stopSpeaking - stopSpeakingBefore, 2) // 1 from bargeIn, 1 from speakText(languageConfirm)
-  assert.equal(events.filter((e) => e.event_type === 'tts_interrupted').length, 1)
-  assert.equal(getState().language, 'en-IN')
-  assert.equal(getState().awaitingLanguage, false)
-  // Language prompt was not repeated
-  const routiqTurns = getState().history.filter((h) => h.role === 'routiq').map((h) => h.text)
-  assert.equal(routiqTurns.filter((t) => t.includes('Which language')).length, 0)
+  assert.equal(calls.stopSpeaking - stopSpeakingBefore, 0)
+  assert.equal(events.filter((e) => e.event_type === 'tts_interrupted').length, 0)
+  assert.equal(getState().awaitingLanguage, true)
+  assert.equal(getState().history.filter((h) => h.role === 'driver').length, 0)
 
   off()
   manager.stop()
@@ -288,14 +285,16 @@ test('duplicate and stale transcripts are ignored and STT errors recover cleanly
   const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
   manager.start('live')
   await new Promise((r) => setTimeout(r, 600))
-  // Answer language selection
+  // Finish the language prompt, then answer it.
+  transport._pendingOnEnd?.()
+  await new Promise((r) => setTimeout(r, 50))
   transport.emitSpeech({ kind: 'result', finalText: 'English' })
-  await new Promise((r) => setTimeout(r, 30))
-  // Finish confirm + intro
+  await new Promise((r) => setTimeout(r, 50))
+  // Finish confirmation and intro.
   transport._pendingOnEnd?.()
-  await new Promise((r) => setTimeout(r, 20))
+  await new Promise((r) => setTimeout(r, 50))
   transport._pendingOnEnd?.()
-  await new Promise((r) => setTimeout(r, 20))
+  await new Promise((r) => setTimeout(r, 50))
   assert.equal(getState().phase, 'quiet')
 
   // Duplicate transcript within 1500ms is ignored
@@ -336,12 +335,15 @@ test('fatigue check-in: suppressed during active states, fires after inactivity,
 
   manager.start('live')
   await new Promise((r) => setTimeout(r, 600))
+  // Finish the language prompt, then answer it.
+  transport._pendingOnEnd?.()
+  await new Promise((r) => setTimeout(r, 50))
   transport.emitSpeech({ kind: 'result', finalText: 'English' })
-  await new Promise((r) => setTimeout(r, 20))
+  await new Promise((r) => setTimeout(r, 50))
   transport._pendingOnEnd?.() // finish confirm
-  await new Promise((r) => setTimeout(r, 20))
+  await new Promise((r) => setTimeout(r, 50))
   transport._pendingOnEnd?.() // finish intro
-  await new Promise((r) => setTimeout(r, 20))
+  await new Promise((r) => setTimeout(r, 50))
   assert.equal(getState().phase, 'quiet')
 
   // Driver speaking suppresses check-in and resets inactivity timer
@@ -374,7 +376,7 @@ test('fatigue check-in: suppressed during active states, fires after inactivity,
   manager.stop()
 })
 
-test('short interim language answer barges in during TTS and is not echo', async () => {
+test('short interim language answer is held until TTS finishes in strict turn-taking', async () => {
   const { transport, calls } = makeMockTransport()
   const { manager, getState } = makeManager({ transport })
   const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
@@ -384,25 +386,18 @@ test('short interim language answer barges in during TTS and is not echo', async
   assert.equal(getState().awaitingLanguage, true)
   assert.equal(getState().speaking, true)
 
-  const before = calls.stopSpeaking
+  const stopBefore = calls.stopSpeaking
   transport.emitSpeech({ kind: 'speechstart' })
   transport.emitSpeech({ kind: 'result', interimText: 'English', finalText: '' })
   await new Promise((r) => setTimeout(r, 40))
-  assert.ok(
-    calls.stopSpeaking > before,
-    'short language answer on interim must barge in, not be filtered as echo',
-  )
-
-  transport.emitSpeech({ kind: 'result', finalText: 'English' })
-  await new Promise((r) => setTimeout(r, 40))
-  assert.equal(getState().language, 'en-IN')
-  assert.equal(getState().awaitingLanguage, false)
+  assert.equal(calls.stopSpeaking, stopBefore)
+  assert.equal(getState().awaitingLanguage, true)
 
   off()
   manager.stop()
 })
 
-test('mixed TTS echo + answer final is accepted after driver onset', async () => {
+test('mixed TTS echo + answer is ignored while playback is active', async () => {
   const { transport } = makeMockTransport()
   const { manager, getState } = makeManager({ transport })
   const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
@@ -417,9 +412,8 @@ test('mixed TTS echo + answer final is accepted after driver onset', async () =>
   transport.emitSpeech({ kind: 'result', finalText: `${prompt} English` })
   await new Promise((r) => setTimeout(r, 40))
 
-  assert.equal(getState().language, 'en-IN')
-  assert.equal(getState().awaitingLanguage, false)
-  assert.equal(getState().history.filter((h) => h.role === 'driver').length, 1)
+  assert.equal(getState().awaitingLanguage, true)
+  assert.equal(getState().history.filter((h) => h.role === 'driver').length, 0)
 
   off()
   manager.stop()
