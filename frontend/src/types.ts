@@ -10,8 +10,13 @@ export type HazardType =
   | 'construction'
   | 'flooding'
   | 'dangerous_intersection'
+  | 'congestion'
+  | 'sharp_turn'
+  | 'poor_road'
+  | 'low_visibility'
+  | 'other'
 
-export type HazardSeverity = 'low' | 'medium' | 'high'
+export type HazardSeverity = 'low' | 'medium' | 'high' | 'critical'
 
 export interface Hazard {
   id: string
@@ -23,6 +28,8 @@ export interface Hazard {
   source: 'demo' | 'user'
   reported_at: string
   distance_m?: number | null
+  /** The evidence behind an accident record. */
+  detail?: string | null
 }
 
 export interface FactorExplanation {
@@ -48,6 +55,16 @@ export interface Segment {
   hazards: Hazard[]
 }
 
+/** One manoeuvre from the routing provider, placed on the route geometry. */
+export interface RouteStepDetail {
+  maneuver: string
+  instruction: string
+  name: string
+  index: number
+  distance_m: number
+  duration_s: number
+}
+
 export interface RouteResponse {
   source: 'live' | 'demo'
   provider: string
@@ -61,6 +78,8 @@ export interface RouteResponse {
   overall_risk: RiskLevel
   overall_color: string
   hazards: Hazard[]
+  /** Missing on routes stored before turn data existed; empty when the provider has none. */
+  steps?: RouteStepDetail[]
   weather?: {
     main: string
     description: string
@@ -129,6 +148,7 @@ export interface GeocodeResult {
   latitude: number
   longitude: number
   formattedAddress: string
+  category?: string
 }
 
 export interface Place {
@@ -139,5 +159,6 @@ export interface Place {
   city: string
   name?: string
   formattedAddress?: string
+  category?: string
 }
 

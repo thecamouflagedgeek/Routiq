@@ -20,18 +20,35 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** Turn a thrown request error into something a driver can act on. */
+export function friendlyError(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback
+  if (/failed to fetch|networkerror|load failed/i.test(error.message)) {
+    return 'Can’t reach the Routiq server. Check your connection and try again.'
+  }
+  if (/timed out/i.test(error.message)) return 'This is taking too long. Please try again.'
+  return fallback
+}
+
 export const api = {
-  geocode(query: string): Promise<GeocodeResult[]> {
-    return request<GeocodeResult[]>(`/geocode?q=${encodeURIComponent(query)}`)
+  geocode(query: string, signal?: AbortSignal, near?: [number, number]): Promise<GeocodeResult[]> {
+    const bias = near ? `&lat=${near[0]}&lon=${near[1]}` : ''
+    return request<GeocodeResult[]>(`/geocode?q=${encodeURIComponent(query)}${bias}`, signal ? { signal } : undefined)
   },
 
   reverseGeocode(lat: number, lon: number): Promise<GeocodeResult> {
     return request<GeocodeResult>(`/reverse-geocode?lat=${lat}&lon=${lon}`)
   },
 
-  getRoute(start: [number, number], end: [number, number]): Promise<RouteResponse> {
+  getRoute(start: [number, number], end: [number, number], via?: [number, number]): Promise<RouteResponse> {
     const q = `start_lat=${start[0]}&start_lon=${start[1]}&end_lat=${end[0]}&end_lon=${end[1]}`
-    return request<RouteResponse>(`/route?${q}`)
+    return request<RouteResponse>(`/route?${q}${via ? `&via_lat=${via[0]}&via_lon=${via[1]}` : ''}`)
+  },
+
+  /** The same route as getRoute first, then any different ones. */
+  getRouteOptions(start: [number, number], end: [number, number]): Promise<RouteResponse[]> {
+    const q = `start_lat=${start[0]}&start_lon=${start[1]}&end_lat=${end[0]}&end_lon=${end[1]}`
+    return request<RouteResponse[]>(`/route/options?${q}`, undefined, 25000)
   },
 
   getHazards(lat: number, lon: number, radiusM = 5000, limit = 60): Promise<Hazard[]> {

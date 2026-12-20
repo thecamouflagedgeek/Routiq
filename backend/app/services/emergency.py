@@ -10,17 +10,23 @@ _hospitals = HospitalProvider()
 
 
 def emergency_number_for(point: Point) -> tuple[str, str]:
-    """Region-aware emergency number based on coarse coordinates."""
+    """Region-aware emergency number based on coarse coordinates.
+
+    Falls back to 112, which GSM phones route to local emergency services in
+    most of the world. Never fall back to a single country's number.
+    """
     lat, lon = point
-    if -130 <= lon <= -52 and 18 <= lat <= 72:      # US / Canada / Mexico
+    if 6 <= lat <= 37 and 68 <= lon <= 97.5:        # India
+        return "112", "India"
+    if -170 <= lon <= -52 and 18 <= lat <= 72:      # US / Canada / Mexico
         return "911", "US / Canada"
-    if -12 <= lon <= 4 and 49 <= lat <= 62:         # UK / Ireland
+    if -12 <= lon <= 2 and 49 <= lat <= 62:         # UK / Ireland
         return "999", "United Kingdom"
     if -32 <= lon <= 60 and 34 <= lat <= 72:        # continental Europe
         return "112", "Europe"
     if 112 <= lon <= 155 and -45 <= lat <= -10:     # Australia
         return "000", "Australia"
-    return "911", "United States"
+    return "112", "International"
 
 
 def map_link_for(point: Point) -> str:

@@ -5,12 +5,16 @@ import httpx
 from pydantic import BaseModel
 from app.config import settings
 
+# Nominatim answers 403 to placeholder contacts such as "@example.com".
+_HEADERS = {"User-Agent": "Routiq/1.0 road-safety-app"}
+
 
 class GeocodeResult(BaseModel):
     name: str
     latitude: float
     longitude: float
     formattedAddress: str
+    category: str = ""
 
 
 class GeocodingProvider:
@@ -19,7 +23,11 @@ class GeocodingProvider:
     def __init__(self, timeout: float = 4.0) -> None:
         self.timeout = timeout
 
-    async def geocode(self, query: str) -> list[GeocodeResult]:
+    async def geocode(
+        self,
+        query: str,
+        near: tuple[float, float] | None = None,
+    ) -> list[GeocodeResult]:
         query_str = query.strip()
         if not query_str:
             return []
@@ -28,21 +36,32 @@ class GeocodingProvider:
         if settings.mappls_api_key:
             mappls_results = await self._query_mappls(query_str)
             if mappls_results:
-                return mappls_results
+                return self._rank_near(mappls_results, near)
 
         # 2. Photon API
-        photon_results = await self._query_photon(query_str, query_str)
+        photon_results = await self._query_photon(query_str, query_str, near)
         if photon_results:
             return photon_results
 
         # 3. Direct Nominatim API
         nominatim_results = await self._query_nominatim(query_str, query_str)
         if nominatim_results:
-            return nominatim_results
+            return self._rank_near(nominatim_results, near)
 
-        # 4. Fallback with Mumbai context
-        fallback_query = f"{query_str}, Mumbai, India"
-        return await self._query_photon(fallback_query, query_str)
+        return []
+
+    @staticmethod
+    def _rank_near(
+        results: list[GeocodeResult], near: tuple[float, float] | None
+    ) -> list[GeocodeResult]:
+        if near is None:
+            return results
+        lat, lon = near
+        # Reorder candidates by proximity without applying a bounding box.
+        return sorted(
+            results,
+            key=lambda item: (item.latitude - lat) ** 2 + (item.longitude - lon) ** 2,
+        )
 
     async def _query_mappls(self, query: str) -> list[GeocodeResult]:
         headers = {"Authorization": f"Bearer {settings.mappls_api_key}"}
@@ -70,6 +89,7 @@ class GeocodingProvider:
                                         latitude=round(float(lat), 6),
                                         longitude=round(float(lon), 6),
                                         formattedAddress=f"{name}, {addr}" if name not in addr else addr,
+                                        category=str(item.get("type") or item.get("placeType") or ""),
                                     )
                                 )
                             except (ValueError, TypeError):
@@ -99,6 +119,7 @@ class GeocodingProvider:
                                         latitude=round(float(lat), 6),
                                         longitude=round(float(lon), 6),
                                         formattedAddress=formatted,
+                                        category=" ".join(filter(None, [str(item.get("class") or ""), str(item.get("type") or "")])),
                                     )
                                 )
                             except (ValueError, TypeError):
@@ -109,16 +130,22 @@ class GeocodingProvider:
             print(f"[Mappls Geocode Exception] {e}")
         return []
 
-    async def _query_photon(self, search_query: str, original_query: str) -> list[GeocodeResult]:
+    async def _query_photon(
+        self,
+        search_query: str,
+        original_query: str,
+        near: tuple[float, float] | None = None,
+    ) -> list[GeocodeResult]:
         url = "https://photon.komoot.io/api/"
-        params = {
-            "q": search_query,
-            "lat": 19.0760,
-            "lon": 72.8777,
-            "limit": 10,
-        }
+        params = {"q": search_query, "limit": 10}
+        if near:
+            params.update({"lat": near[0], "lon": near[1]})
         try:
+<<<<<<< Updated upstream
             async with httpx.AsyncClient(timeout=self.timeout) as client:
+=======
+            async with httpx.AsyncClient(timeout=self.timeout, headers=_HEADERS) as client:
+>>>>>>> Stashed changes
                 resp = await client.get(url, params=params)
                 if resp.status_code != 200:
                     return []
@@ -146,6 +173,7 @@ class GeocodingProvider:
                         latitude=round(lat, 6),
                         longitude=round(lon, 6),
                         formattedAddress=formatted,
+                        category=" ".join(filter(None, [str(props.get("osm_key") or props.get("type") or ""), str(props.get("osm_value") or "")])),
                     )
                 )
             return results
@@ -154,7 +182,6 @@ class GeocodingProvider:
 
     async def _query_nominatim(self, search_query: str, original_query: str) -> list[GeocodeResult]:
         url = "https://nominatim.openstreetmap.org/search"
-        headers = {"User-Agent": "RoadSafeAI/1.0 (roadsafe@example.com)"}
         params = {
             "q": search_query,
             "format": "json",
@@ -163,7 +190,7 @@ class GeocodingProvider:
         }
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(url, params=params, headers=headers)
+                resp = await client.get(url, params=params, headers=_HEADERS)
                 if resp.status_code != 200:
                     return []
                 data = resp.json()
@@ -182,6 +209,7 @@ class GeocodingProvider:
                         latitude=round(lat, 6),
                         longitude=round(lon, 6),
                         formattedAddress=display_name,
+                        category=" ".join(filter(None, [str(item.get("class") or ""), str(item.get("type") or "")])),
                     )
                 )
             return results
@@ -189,28 +217,61 @@ class GeocodingProvider:
             return []
 
     async def reverse_geocode(self, lat: float, lon: float) -> GeocodeResult:
+        return (
+            await self._reverse_nominatim(lat, lon)
+            or await self._reverse_photon(lat, lon)
+            or GeocodeResult(
+                name="Pinned location",
+                latitude=round(lat, 6),
+                longitude=round(lon, 6),
+                formattedAddress=f"{lat:.4f}, {lon:.4f}",
+            )
+        )
+
+    async def _reverse_nominatim(self, lat: float, lon: float) -> GeocodeResult | None:
         url = "https://nominatim.openstreetmap.org/reverse"
-        headers = {"User-Agent": "RoadSafeAI/1.0 (roadsafe@example.com)"}
         params = {"lat": lat, "lon": lon, "format": "json"}
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(url, params=params, headers=headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    display_name = data.get("display_name", f"{lat:.4f}, {lon:.4f}")
-                    addr = data.get("address", {})
-                    name = addr.get("amenity") or addr.get("suburb") or addr.get("neighbourhood") or addr.get("road") or data.get("name") or "Selected Location"
-                    return GeocodeResult(
-                        name=name,
-                        latitude=round(lat, 6),
-                        longitude=round(lon, 6),
-                        formattedAddress=display_name,
-                    )
+                resp = await client.get(url, params=params, headers=_HEADERS)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            display_name = data.get("display_name")
+            if not display_name:
+                return None
+            addr = data.get("address", {})
+            name = (
+                data.get("name") or addr.get("amenity") or addr.get("road")
+                or addr.get("neighbourhood") or addr.get("suburb") or "Selected location"
+            )
+            return GeocodeResult(
+                name=name,
+                latitude=round(lat, 6),
+                longitude=round(lon, 6),
+                formattedAddress=display_name,
+            )
         except Exception:
-            pass
-        return GeocodeResult(
-            name=f"{lat:.4f}, {lon:.4f}",
-            latitude=round(lat, 6),
-            longitude=round(lon, 6),
-            formattedAddress=f"{lat:.4f}, {lon:.4f}, Mumbai, India",
-        )
+            return None
+
+    async def _reverse_photon(self, lat: float, lon: float) -> GeocodeResult | None:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, headers=_HEADERS) as client:
+                resp = await client.get(
+                    "https://photon.komoot.io/reverse", params={"lat": lat, "lon": lon}
+                )
+            if resp.status_code != 200:
+                return None
+            props = resp.json()["features"][0]["properties"]
+            parts = [props.get(k) for k in ("name", "street", "district", "city", "state", "country")]
+            parts = list(dict.fromkeys(p for p in parts if p))
+            if not parts:
+                return None
+            return GeocodeResult(
+                name=parts[0],
+                latitude=round(lat, 6),
+                longitude=round(lon, 6),
+                formattedAddress=", ".join(parts),
+            )
+        except Exception:
+            return None

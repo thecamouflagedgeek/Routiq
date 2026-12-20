@@ -100,11 +100,57 @@ export function initVoices() {
   }
 }
 
+<<<<<<< Updated upstream
 export function speak(text: string, opts?: { rate?: number; pitch?: number; onEnd?: () => void }) {
+=======
+// Deterministic preference order for natural-sounding voices. We scan for the
+// first available voice matching any pattern (preferring en-US, falling back
+// to any English voice, then to the platform default). These names cover the
+// common natural voices across Chrome (Google), Edge (Microsoft Neural) and
+// macOS (Samantha).
+const VOICE_PREFERENCE: RegExp[] = [
+  /google us english/i,
+  /microsoft aria online \(natural\)/i,
+  /microsoft jenny online \(natural\)/i,
+  /microsoft (aria|jenny|guy|christopher|eric|ana) (online )?\(natural\)/i,
+  /samantha/i,
+  /google uk english/i,
+  /natural/i,
+  /google/i,
+]
+
+function pickVoice(): SpeechSynthesisVoice | null {
+  const en = cachedVoices.filter((v) => v.lang.toLowerCase().startsWith('en'))
+  for (const pattern of VOICE_PREFERENCE) {
+    const hit =
+      en.find((v) => v.lang.toLowerCase() === 'en-us' && pattern.test(v.name)) ||
+      en.find((v) => pattern.test(v.name))
+    if (hit) return hit
+  }
+  return en[0] ?? cachedVoices[0] ?? null
+}
+
+export function speak(text: string, opts?: { rate?: number; pitch?: number; volume?: number; lang?: string; onEnd?: () => void }) {
+>>>>>>> Stashed changes
   if (!('speechSynthesis' in window)) {
     opts?.onEnd?.()
     return false
   }
+<<<<<<< Updated upstream
+=======
+  const clean = text.replace(/[\u2014\u2013]/g, ', ').replace(/\s{2,}/g, ' ').trim()
+  const utter = new SpeechSynthesisUtterance(clean)
+  utter.rate = opts?.rate ?? 0.98
+  utter.pitch = opts?.pitch ?? 1.0
+  utter.volume = opts?.volume ?? 1
+  if (opts?.lang) utter.lang = opts.lang
+  const voice = opts?.lang && !opts.lang.startsWith('en')
+    ? cachedVoices.find((v) => v.lang.startsWith(opts.lang!.slice(0, 2))) ?? null
+    : pickVoice()
+  if (voice) utter.voice = voice
+  utter.onend = () => opts?.onEnd?.()
+  utter.onerror = () => opts?.onEnd?.()
+>>>>>>> Stashed changes
   window.speechSynthesis.cancel()
   const utter = new SpeechSynthesisUtterance(text)
   utter.rate = opts?.rate ?? 1.0

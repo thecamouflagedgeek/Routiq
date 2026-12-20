@@ -159,6 +159,7 @@ export function useFatigue() {
   const questionStartRef = useRef(0)
   const speechStartRef = useRef<number | null>(null)
   const thresholdsRef = useRef(thresholds)
+<<<<<<< Updated upstream
   const musicRef = useRef<DemoMusic | null>(null)
   const recognitionRef = useRef<ReturnType<typeof createRecognition> | null>(null)
   const timersRef = useRef<number[]>([])
@@ -168,6 +169,18 @@ export function useFatigue() {
   const aiAvailableRef = useRef<boolean | null>(null)
   const historyRef = useRef<{ role: string; content: string }[]>([])
   const ttsDoneRef = useRef(false)
+=======
+  const transportRef = useRef<AudioTransport | null>(null)
+  const localEngineRef = useRef<EngineState>(createEngineState())
+  const driverRef = useRef<DriverState>(EMPTY_DRIVER)
+  const roadContextRef = useRef<RoadContext | null>(null)
+  const managerRef = useRef<ConversationManager | null>(null)
+  const modeRef = useRef<'live' | 'demo'>('live')
+  const deafUntilRef = useRef(0)
+  const wakeRef = useRef<((text: string) => boolean) | null>(null)
+  const onEmergencyRef = useRef(onGoEmergency)
+  onEmergencyRef.current = onGoEmergency
+>>>>>>> Stashed changes
 
   const micSupported = useMemo(() => hasSpeechRecognition(), [])
 
@@ -183,6 +196,7 @@ export function useFatigue() {
     if (s.escalation_level >= 3) musicRef.current?.setVolume(0.55)
   }, [])
 
+<<<<<<< Updated upstream
   const later = useCallback((fn: () => void, ms: number) => {
     const id = window.setTimeout(fn, ms)
     timersRef.current.push(id)
@@ -209,6 +223,60 @@ export function useFatigue() {
     if (!activeRef.current || phaseRef.current !== 'waiting') {
       setListening(false)
       return
+=======
+  // ------------------------------------------------------------- transport
+  useEffect(() => {
+    // Default to the browser transport (SpeechRecognition with a Sarvam VAD
+    // fallback). The LiveKit room transport is NOT safe as a default: it
+    // needs a running LiveKit server AND an agent worker to transcribe the
+    // driver — without them the mic never reports listening and no speech
+    // results ever arrive. Opt into it explicitly with VITE_TRANSPORT=livekit.
+    const t = createAudioTransport('browser')
+    transportRef.current = t
+    const offStatus = t.onStatus((s) => {
+      // Feed the manager so its watchdog can detect a dead recognizer/capture
+      // and re-arm without waiting for a user-visible timeout.
+      manager.onTransportStatus(s)
+      setListening(s.listening)
+      setMicBlocked(s.micBlocked)
+      setSttSource(s.sttSource)
+      setAudioError(s.lastError)
+      setAudioSupported(s.supported)
+    })
+    const offSpeech = t.onSpeech((e) => {
+      // Turn-by-turn voice comes out of the same speaker: never take it as the
+      // driver's answer. The empty result still closes the listening turn.
+      if (performance.now() < deafUntilRef.current && (e.finalText || e.interimText)) {
+        manager.onSpeechEvent({ kind: 'result', finalText: '' })
+        return
+      }
+      // "Hey Routiq" is for the assistant, not an answer to a check-in.
+      if (e.finalText && wakeRef.current?.(e.finalText)) {
+        manager.onSpeechEvent({ kind: 'result', finalText: '' })
+        return
+      }
+      manager.onSpeechEvent({
+        kind: e.kind,
+        finalText: e.finalText,
+        interimText: e.interimText,
+        confidence: e.confidence,
+        error: e.error,
+      })
+      if (e.kind === 'error' && e.error) {
+        const kind = classifyRecognitionError(e.error)
+        if (kind && activeRef.current) {
+          emitEvent({ event_type: kind, error_code: e.error }).catch(() => {})
+        }
+      }
+    })
+    return () => {
+      offStatus()
+      offSpeech()
+      // Never leave scheduler timers / STT capture running after the page
+      // unmounts (e.g. navigating from Sleep Drive to Emergency).
+      manager.stop()
+      t.stop()
+>>>>>>> Stashed changes
     }
 
     setListening(true)
@@ -525,6 +593,26 @@ export function useFatigue() {
     [respond],
   )
 
+<<<<<<< Updated upstream
+=======
+  /** Ignore what the microphone hears while navigation is speaking. */
+  const ignoreSpeech = useCallback((forMs: number) => {
+    deafUntilRef.current = performance.now() + forMs
+  }, [])
+
+  /** Called with everything the driver says; returns true when it took the words. */
+  const setWakeHandler = useCallback((handler: ((text: string) => boolean) | null) => {
+    wakeRef.current = handler
+  }, [])
+
+  const pause = useCallback(() => manager.pause(), [manager])
+  const resume = useCallback(() => manager.resume(), [manager])
+  const recover = useCallback(() => manager.recover(), [manager])
+  const offerMusic = useCallback(() => manager.offerMusic(), [manager])
+  const stopMusic = useCallback(() => manager.stopMusic(), [manager])
+  const demoReply = useCallback((text?: string) => manager.demoReply(text), [manager])
+  const driverSays = useCallback((text: string) => manager.driverSays(text), [manager])
+>>>>>>> Stashed changes
   const simulateDelayedReply = useCallback(
     (text: string, delayMs: number) => {
       if (phaseRef.current !== 'waiting') return
@@ -609,6 +697,12 @@ export function useFatigue() {
     start,
     stop,
     pause,
+<<<<<<< Updated upstream
+=======
+    yieldMicrophone,
+    ignoreSpeech,
+    setWakeHandler,
+>>>>>>> Stashed changes
     resume,
     recover,
     demoReply,

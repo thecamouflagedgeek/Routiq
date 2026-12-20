@@ -5,11 +5,23 @@ export const API_BASE = import.meta.env.VITE_API_URL || '/api'
 // ---------------------------------------------------------------------------
 // Risk palette (matches backend risk_level_for thresholds)
 // ---------------------------------------------------------------------------
+<<<<<<< Updated upstream
 export const RISK_META: Record<RiskLevel, { color: string; label: string; text: string }> = {
   SAFE: { color: '#22c55e', label: 'SAFE', text: 'text-green-600' },
   MODERATE: { color: '#facc15', label: 'MODERATE', text: 'text-yellow-500' },
   HIGH: { color: '#f97316', label: 'HIGH', text: 'text-orange-500' },
   CRITICAL: { color: '#ef4444', label: 'CRITICAL', text: 'text-red-500' },
+=======
+export function safetyLabel(level: RiskLevel): string {
+  return RISK_META[level]?.label ?? level
+}
+
+export const RISK_META: Record<RiskLevel, { color: string; ink: string; label: string }> = {
+  SAFE: { color: '#22c55e', ink: 'var(--ink-safe)', label: 'Safe' },
+  MODERATE: { color: '#facc15', ink: 'var(--ink-moderate)', label: 'Moderate' },
+  HIGH: { color: '#f97316', ink: 'var(--ink-high)', label: 'High' },
+  CRITICAL: { color: '#ef4444', ink: 'var(--ink-critical)', label: 'Critical' },
+>>>>>>> Stashed changes
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +129,24 @@ export const PLACES: Place[] = [
 export const DEFAULT_START = PLACES[0]
 export const DEFAULT_END = PLACES[1]
 
+export const DEFAULT_HOME_PLACE: Place = {
+  label: 'Home',
+  sublabel: 'Malad West, Mumbai',
+  lat: 19.186,
+  lon: 72.8485,
+  city: 'Mumbai',
+  name: 'Malad West',
+}
+
+export const DEFAULT_WORK_PLACE: Place = {
+  label: 'Work',
+  sublabel: 'BKC, Bandra East, Mumbai',
+  lat: 19.0657,
+  lon: 72.8687,
+  city: 'Mumbai',
+  name: 'BKC Bandra East',
+}
+
 export const DEFAULT_MAP_CENTER: [number, number] = [19.1000, 72.8500]
 export const DEFAULT_ZOOM = 12
 
@@ -125,32 +155,29 @@ export const DEFAULT_ZOOM = 12
 // ---------------------------------------------------------------------------
 export const HAZARD_TYPES: { value: HazardType; label: string }[] = [
   { value: 'pothole', label: 'Pothole' },
-  { value: 'poor_lighting', label: 'Poor lighting' },
+  { value: 'poor_road', label: 'Poor road surface' },
   { value: 'accident', label: 'Accident' },
-  { value: 'road_blockage', label: 'Road blockage' },
-  { value: 'construction', label: 'Construction' },
+  { value: 'construction', label: 'Road works' },
+  { value: 'congestion', label: 'Heavy traffic' },
+  { value: 'road_blockage', label: 'Road blocked' },
+  { value: 'sharp_turn', label: 'Sharp turn' },
+  { value: 'dangerous_intersection', label: 'Dangerous junction' },
+  { value: 'low_visibility', label: 'Low visibility' },
+  { value: 'poor_lighting', label: 'Poor lighting' },
   { value: 'flooding', label: 'Flooding' },
-  { value: 'dangerous_intersection', label: 'Dangerous intersection' },
+  { value: 'other', label: 'Something else' },
 ]
 
-export const SEVERITY_META: Record<HazardSeverity, { color: string; label: string; bg: string }> = {
-  low: { color: '#eab308', label: 'Low', bg: 'bg-yellow-100 text-yellow-700' },
-  medium: { color: '#f97316', label: 'Medium', bg: 'bg-orange-100 text-orange-700' },
-  high: { color: '#ef4444', label: 'High', bg: 'bg-red-100 text-red-700' },
-}
-
-export const HAZARD_ICON_COLOR: Record<HazardType, string> = {
-  pothole: '#f97316',
-  poor_lighting: '#a16207',
-  accident: '#ef4444',
-  road_blockage: '#dc2626',
-  construction: '#f59e0b',
-  flooding: '#3b82f6',
-  dangerous_intersection: '#7c3aed',
+/** color fills the sign, glyph is drawn on it, ink is for readable text. */
+export const SEVERITY_META: Record<HazardSeverity, { color: string; glyph: string; ink: string; label: string }> = {
+  low: { color: '#eab308', glyph: '#0f172a', ink: 'var(--ink-moderate)', label: 'Low' },
+  medium: { color: '#f97316', glyph: '#0f172a', ink: 'var(--ink-high)', label: 'Moderate' },
+  high: { color: '#ef4444', glyph: '#0f172a', ink: 'var(--ink-critical)', label: 'High' },
+  critical: { color: '#8a1538', glyph: '#ffffff', ink: 'var(--ink-severe)', label: 'Critical' },
 }
 
 // ---------------------------------------------------------------------------
 // Misc UI strings
 // ---------------------------------------------------------------------------
 export const DISCLAIMER =
-  'AI-estimated road risk. This is a hackathon prototype — scores are estimates, not guarantees.'
+  'Scores are estimates based on past accident data and live conditions. They are not a guarantee.'
