@@ -7,12 +7,6 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-<<<<<<< Updated upstream
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "leaflet": "^1.9.4",
-=======
     "preview": "vite preview",
     "test:conversation": "node --test tests/phrases.test.mjs tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs",
     "test:navigation": "node --test tests/navigation.test.mjs",
@@ -22,7 +16,6 @@
   "dependencies": {
     "@elevenlabs/client": "^1.18.0",
     "livekit-client": "^2.4.0",
->>>>>>> Stashed changes
     "lucide-react": "^1.31.0",
     "maplibre-gl": "^6.23.0",
     "react": "^19.2.8",

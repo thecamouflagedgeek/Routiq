@@ -1,15 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 export interface GeoPosition {
   lat: number
   lon: number
-<<<<<<< Updated upstream
-=======
-  heading?: number | null
-  /** Metres per second, when the device knows it. */
-  speed?: number | null
-  /** Radius in metres the true position is likely within. */
+  accuracy_m?: number
   accuracy?: number | null
+  speed?: number | null
+  heading?: number | null
   timestamp?: number
 }
 
@@ -28,41 +25,35 @@ function statusFromError(err: GeolocationPositionError): GeoStatus {
   if (err.code === 2) return 'unavailable'
   if (err.code === 3) return 'timeout'
   return 'unavailable'
->>>>>>> Stashed changes
-}
-
-function toPosition(pos: GeolocationPosition): GeoPosition {
-  const { latitude, longitude, heading, speed, accuracy } = pos.coords
-  return { lat: latitude, lon: longitude, heading, speed, accuracy, timestamp: pos.timestamp }
 }
 
 export function useGeolocation() {
   const [position, setPosition] = useState<GeoPosition | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [status, setStatus] = useState<GeoStatus>('unknown')
   const [loading, setLoading] = useState(false)
-  const watching = useRef(false)
 
   const getPosition = useCallback((): Promise<GeoPosition | null> => {
     return new Promise((resolve) => {
       if (!('geolocation' in navigator)) {
         setError('Geolocation not available in this browser.')
+        setStatus('unsupported')
         resolve(null)
         return
       }
       setLoading(true)
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-<<<<<<< Updated upstream
-          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude }
-=======
-          const p = toPosition(pos)
->>>>>>> Stashed changes
+          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp }
           setPosition(p)
+          setError(null)
+          setStatus('available')
           setLoading(false)
           resolve(p)
         },
         (err) => {
           setError(err.message || 'Location unavailable')
+          setStatus(statusFromError(err))
           setLoading(false)
           resolve(null)
         },
@@ -72,17 +63,14 @@ export function useGeolocation() {
   }, [])
 
   useEffect(() => {
-    if (watching.current) return
-    watching.current = true
-    if (!('geolocation' in navigator)) return
+    if (!('geolocation' in navigator)) {
+      setError('Geolocation not available in this browser.')
+      setStatus('unsupported')
+      return
+    }
     const id = navigator.geolocation.watchPosition(
-<<<<<<< Updated upstream
-      (pos) => setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
-      () => {},
-      { enableHighAccuracy: true, maximumAge: 15000 },
-=======
       (pos) => {
-        setPosition(toPosition(pos))
+        setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp })
         setError(null)
         setStatus('available')
       },
@@ -94,10 +82,12 @@ export function useGeolocation() {
         setStatus(statusFromError(err))
       },
       { enableHighAccuracy: true, maximumAge: 1000 },
->>>>>>> Stashed changes
     )
+    // Always clear the watcher in cleanup. A module-level "already watching"
+    // guard kept the subscription dead after React StrictMode's dev
+    // mount/unmount/mount cycle, leaving roadContext permanently null.
     return () => navigator.geolocation.clearWatch(id)
   }, [])
 
-  return { position, error, loading, getPosition }
+  return { position, error, status, loading, getPosition }
 }

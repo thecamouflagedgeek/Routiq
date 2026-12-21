@@ -68,29 +68,12 @@ export function RiskRibbon({
   )
 }
 
-<<<<<<< Updated upstream
-export function ScoreGauge({
-  score,
-  size = 92,
-  label,
-}: {
-  score: number
-  size?: number
-  label?: string
-}) {
-  const meta = RISK_META[score >= 80 ? 'SAFE' : score >= 60 ? 'MODERATE' : score >= 45 ? 'HIGH' : 'CRITICAL']
-=======
 export function ScoreGauge({ score, size = 112, caption }: { score: number | null; size?: number; caption: string }) {
   const level: RiskLevel = score == null || score >= 80 ? 'SAFE' : score >= 60 ? 'MODERATE' : score >= 45 ? 'HIGH' : 'CRITICAL'
->>>>>>> Stashed changes
   const r = (size - 12) / 2
   const circ = 2 * Math.PI * r
   return (
-<<<<<<< Updated upstream
-    <div className="relative inline-flex items-center justify-center" style={{ width: size, height: size }}>
-=======
     <div className="relative shrink-0" style={{ width: size, height: size }} role="img" aria-label={`${caption}: ${score ?? 'not measured yet'}`}>
->>>>>>> Stashed changes
       <svg width={size} height={size} className="-rotate-90">
         <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--bg-3)" strokeWidth={9} />
         {score != null && score > 0 && (

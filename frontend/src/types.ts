@@ -25,7 +25,7 @@ export interface Hazard {
   lat: number
   lon: number
   description: string
-  source: 'demo' | 'user'
+  source: 'demo' | 'user' | 'dataset'
   reported_at: string
   distance_m?: number | null
   /** The evidence behind an accident record. */
@@ -53,6 +53,33 @@ export interface Segment {
   explanation: FactorExplanation[]
   recommendation: string
   hazards: Hazard[]
+  risk_locations: RiskLocationMatch[]
+}
+
+export type RiskLocationSource =
+  | 'HIGH_RISK_CORRIDOR'
+  | 'BLACKSPOT_JUNCTION'
+  | 'PREDICTED_BLACKSPOT'
+
+export const RISK_LOCATION_SOURCE_LABELS: Record<RiskLocationSource, string> = {
+  HIGH_RISK_CORRIDOR: 'High-risk corridor',
+  BLACKSPOT_JUNCTION: 'Blackspot junction',
+  PREDICTED_BLACKSPOT: 'Pedestrian blackspot',
+}
+
+export interface RiskLocationMatch {
+  id: string
+  source: RiskLocationSource
+  type: string
+  name: string
+  latitude: number
+  longitude: number
+  distance_m: number
+  risk_score: number
+  risk_level: RiskLevel
+  accident_count?: number | null
+  period?: string | null
+  detail: string
 }
 
 /** One manoeuvre from the routing provider, placed on the route geometry. */
@@ -90,6 +117,26 @@ export interface RouteResponse {
   computed_at: string
 }
 
+/** One selectable ride option shown in the bottom sheet + drawn on the map.
+ * Structurally compatible with RouteResponse so the map can render it as-is. */
+export interface RouteAlternative {
+  id: string
+  name: string
+  start: LatLng
+  end: LatLng
+  distance_km: number
+  duration_min: number
+  overall_score: number
+  overall_risk: RiskLevel
+  overall_color: string
+  source: 'live' | 'demo'
+  provider: string
+  geometry: LatLng[]
+  segments: Segment[]
+  hazards: Hazard[]
+  computed_at: string
+}
+
 export interface Hospital {
   id: string
   name: string
@@ -97,10 +144,30 @@ export interface Hospital {
   lat: number
   lon: number
   distance_km: number
-  eta_min: number
+  // null when OSRM produced no valid driving route — never a fabricated value
+  eta_min: number | null
   phone: string
   source: 'live' | 'demo'
-  eta_source: 'live' | 'estimated'
+  eta_source: 'live' | 'estimated' | 'unavailable'
+}
+
+export interface RouteStep {
+  instruction: string
+  distance_m: number
+  name: string
+}
+
+export interface EmergencyRoute {
+  source: 'live' | 'demo'
+  provider: string
+  start: LatLng
+  end: LatLng
+  distance_km: number
+  duration_min: number
+  geometry: LatLng[]
+  steps: RouteStep[]
+  hospital_id: string
+  computed_at: string
 }
 
 export interface EmergencyResponse {
@@ -110,37 +177,318 @@ export interface EmergencyResponse {
   map_link: string
   countdown_seconds: number
   hospitals: Hospital[]
+  search_radius_km: number
+  hospitals_source: string
   activated_at: string
 }
 
-export type FatigueStateName =
-  | 'IDLE'
-  | 'NORMAL'
-  | 'QUESTION'
-  | 'WAITING_FOR_RESPONSE'
-  | 'ANALYZE_RESPONSE'
-  | 'CAUTION'
-  | 'ESCALATE'
+// --------------------------------------------------------------------------
+// Sleep Drive — conversational driver-engagement model
+// --------------------------------------------------------------------------
 
-export interface FatigueState {
-  session_id: string
-  state: FatigueStateName
-  escalation_level: number
-  fatigue_confidence: number
-  slow_responses: number
-  missed_responses: number
-  questions_asked: number
-  last_question: string
-  message: string
-  latency_band?: string | null
+// What the conversational orchestrator is doing right now. The Conversation
+// Manager owns turn-taking / barge-in / permissions / language, so the
+// vocabulary is richer than the engine's check-in loop.
+export type ConversationStateName =
+  | 'IDLE'
+  | 'CHECK_IN'
+  | 'WAITING_FOR_RESPONSE'
+  | 'ANALYZING'
+  | 'INTERVENTION'
+  | 'QUIET_MONITORING'
+  | 'LISTENING'
+  | 'PROCESSING'
+  | 'AI_SPEAKING'
+  | 'WAITING_FOR_USER'
+  | 'MUSIC_PERMISSION'
+  | 'SAFETY_CHECK'
+  | 'ESCALATION'
+  | 'ERROR'
+
+// Temporal driver-state estimate. Deliberately NOT a binary awake/asleep:
+// NORMAL -> ATTENTION -> ELEVATED -> HIGH_CONCERN.
+export type DriverRiskState = 'NORMAL' | 'ATTENTION' | 'ELEVATED' | 'HIGH_CONCERN'
+
+export type FatigueEventType =
+  | 'session_started'
+  | 'prompt_issued'
+  | 'speech_started'
+  | 'speech_ended'
+  | 'response_received'
+  | 'driver_initiated'
+  | 'intent_detected'
+  | 'language_detected'
+  | 'language_changed'
+  | 'ai_response_generated'
+  | 'tts_started'
+  | 'tts_finished'
+  | 'tts_interrupted'
+  | 'tts_failed'
+  | 'silence_timeout'
+  | 'music_permission_requested'
+  | 'music_permission_granted'
+  | 'music_permission_denied'
+  | 'music_started'
+  | 'music_stopped'
+  | 'microphone_error'
+  | 'audio_failure'
+  | 'asr_error'
+  | 'intervention_triggered'
+  | 'state_changed'
+  | 'reset'
+
+export interface LogEntry {
+  timestamp: string
+  event_type: string
+  summary: string
 }
 
+/**
+ * Clean current-state representation for the Dashboard / Risk Fusion.
+ * Risk and confidence are deliberately separate: HIGH risk with LOW
+ * confidence (few samples, poor mic) is a real state, not a contradiction.
+ */
+export interface DriverState {
+  session_id: string
+  mode: 'live' | 'demo'
+  state: DriverRiskState
+  fatigue_risk: number
+  engagement: number
+  confidence: number
+  response_latency_ms: number | null
+  silence_detected: boolean
+  recent_delayed_responses: number
+  slow_responses: number
+  missed_responses: number
+  baseline_latency_ms: number | null
+  baseline_samples: number
+  last_interaction_at: string | null
+  evidence: string[]
+  conversation_state: ConversationStateName
+  last_question: string
+  language: string
+  last_intent: string
+  driver_initiated_count: number
+  message: string
+  audio_healthy: boolean
+  cooldown_remaining_s: number
+  interventions_triggered: number
+  questions_asked: number
+  recent_log: LogEntry[]
+  simulated: boolean
+}
+
+// Backwards-compatible alias — the UI previously called this FatigueState.
+export type FatigueState = DriverState
+
 export interface FatigueThresholds {
+  // absolute latency floors (seconds)
   normal_max: number
   mild_max: number
   elevated_max: number
   max_wait_seconds: number
   min_response_duration: number
+  // personal baseline
+  baseline_window: number
+  min_baseline_samples: number
+  min_baseline_seconds: number
+  baseline_max_score: number
+  // relative deviation vs. baseline
+  slow_ratio: number
+  severe_ratio: number
+  // temporal aggregation / hysteresis
+  risk_decay_seconds: number
+  risk_attention: number
+  risk_elevated: number
+  risk_high: number
+  // conversational pacing — how long until the NEXT proactive prompt.
+  // Healthy drivers get long, slightly randomized quiet periods; the interval
+  // shortens as risk rises (risk-adaptive prompting).
+  healthy_min_prompt_interval: number
+  healthy_max_prompt_interval: number
+  attention_prompt_interval: number
+  elevated_prompt_interval: number
+  critical_prompt_interval: number
+}
+
+// --------------------------------------------------------------------------
+// Bidirectional conversation — chat / TTS / STT contracts
+// --------------------------------------------------------------------------
+
+/** Driver-initiated intents (backend merges Groq semantic + deterministic
+ *  safety rules; safety-critical always win). */
+export type DriverIntent =
+  | 'EMERGENCY'
+  | 'FATIGUE_DISCLOSURE'
+  | 'SAFETY_QUERY'
+  | 'ROUTE_REQUEST'
+  | 'MUSIC_REQUEST'
+  | 'LANGUAGE_SWITCH'
+  | 'GENERAL_CONVERSATION'
+  | 'PROACTIVE_CHECKIN'
+  | 'RESPONSE'
+  | 'UNKNOWN'
+
+/** Road context attached to chat turns so the LLM can answer contextually
+ *  without touching the safety engine. */
+export interface RoadContext {
+  overall_risk?: string
+  overall_score?: number
+  reasons?: string[]
+  distance_km?: number
+  duration_min?: number
+  // Optional live location / route context for the assistant's place search
+  // and journey-progress answers.
+  lat?: number
+  lon?: number
+  location_hint?: string
+  /** normalized browser GPS outcome: available | denied | unavailable |
+   *  timeout | unsupported | stale | unknown */
+  gps_status?: string
+  location_accuracy_m?: number
+  location_timestamp?: number
+  route_start?: [number, number]
+  route_end?: [number, number]
+  route_geometry?: [number, number][]
+  /** destination label (if known) */
+  destination?: string
+  /** journey progress 0..1 along the active route */
+  progress?: number
+  /** remaining distance/time to the destination */
+  remaining_km?: number
+  remaining_min?: number
+}
+
+export interface PlaceResult {
+  title: string
+  address?: string
+  lat?: number | null
+  lon?: number | null
+  rating?: number | null
+  review_count?: number | null
+  types?: string[]
+  open_now?: boolean | null
+  drive_through?: boolean | null
+  distance_km?: number | null
+  route_detour_km?: number | null
+  relevance_score?: number
+  notes?: string[]
+}
+
+export interface RouteSnapshot {
+  start: [number, number]
+  end: [number, number]
+  geometry: [number, number][]
+  distance_km: number
+  duration_min: number
+  overall_score: number
+  overall_risk: string
+  overall_color: string
+  source?: string
+  provider?: string
+  computed_at?: string
+}
+
+export type ExpectedResponseState =
+  | 'language_selection'
+  | 'place_search'
+  | 'place_selection'
+  | 'destination_confirmation'
+  | 'journey_resume_confirmation'
+  | 'ordinary_conversation'
+  | 'idle'
+
+/** Original vs temporary journey state. The original destination/route are
+ * never overwritten by a temporary stop; resuming recalculates the original
+ * route from the latest GPS position. */
+export interface JourneyState {
+  session_id: string
+  original_destination?: string | null
+  original_destination_coordinates?: [number, number] | null
+  original_route?: RouteSnapshot | null
+  temporary_destination?: PlaceResult | null
+  temporary_route?: RouteSnapshot | null
+  active_route?: RouteSnapshot | null
+  journey_status: 'original' | 'visiting_stop' | 'resuming'
+  stop_status: 'not_active' | 'en_route' | 'arrived' | 'ended'
+  search_context: PlaceResult[]
+  search_context_query?: string
+  search_context_at?: string
+  pending_permanent_change?: string | null
+  pending_stop_candidate?: PlaceResult | null
+  expected_response?: ExpectedResponseState
+  updated_at?: string
+}
+
+export interface JourneyUpdateResponse {
+  reply: string
+  state: JourneyState
+  action: string
+  route?: RouteSnapshot | null
+  route_response?: RouteResponse | null
+  arrived?: boolean
+  error_code?: string | null
+  original_destination_preserved?: boolean
+}
+
+export interface FatigueChatRequest {
+  intent: 'question' | 'reply' | 'freeform' | 'driver_initiated'
+  session_id?: string
+  messages: { role: string; content: string }[]
+  driver_text?: string
+  language?: string
+  road_context?: RoadContext | null
+  /** Latest journey snapshot, so a reloaded/reconnected client restores the
+   * original + temporary destinations instead of losing them. */
+  journey?: JourneyState | null
+  lat?: number | null
+  lon?: number | null
+  location_hint?: string
+  route_start?: [number, number]
+  route_end?: [number, number]
+  route_geometry?: [number, number][]
+  destination?: string
+  gps_status?: string
+  location_accuracy_m?: number
+  location_timestamp?: number
+}
+
+export interface FatigueChatResponse {
+  reply: string
+  source: 'groq' | 'ai' | 'scripted'
+  intent: string
+  language: string
+  action?: {
+    type: string
+    search?: Record<string, unknown>
+    severity?: 'tired' | 'severe'
+    fatigue_severity?: 'tired' | 'severe'
+  } | null
+  /** Temporary-stop / journey-resumption state from the backend. */
+  journey?: JourneyState | null
+  journey_action?: string | null
+  journey_route?: RouteResponse | null
+}
+
+export interface TTSResponse {
+  audio_base64: string | null
+  format: string
+  source: 'sarvam' | 'elevenlabs' | 'browser' | 'none'
+  provider: string
+  cached: boolean
+  fallback: boolean
+  fallback_reason?: string | null
+  message: string
+}
+
+export interface TranscribeResponse {
+  transcript: string | null
+  language_code: string | null
+  source: 'sarvam' | 'browser' | 'error'
+  provider: string
+  fallback: boolean
+  fallback_reason?: string | null
+  error: string
 }
 
 export interface GeocodeResult {

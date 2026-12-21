@@ -2,6 +2,10 @@
 
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
+For local development, copy `.env.example` to `.env` and set `VITE_CARTO_API_KEY`
+to your CARTO basemap key. Vite includes `VITE_` variables in the browser bundle,
+so restrict this public tile key to your application domain in the CARTO dashboard.
+
 Currently, two official plugins are available:
 
 - [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)

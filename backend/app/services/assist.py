@@ -1,17 +1,29 @@
 """Ground recommendation turns in the current journey and live provider results."""
+from __future__ import annotations
+
 import json
 import re
 import time
 from typing import Annotated
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.models import JourneyState
 from app.providers.geoapify import GeoapifyProvider, GeoapifyProviderError
 from app.providers.overpass import query_hospitals
 from app.providers.routing import TomTomRoutingProvider, get_osrm_durations_batch, haversine_km
 from app.providers.weather import get_weather
 from app.services.groq import groq_service
+from app.services.intent import (
+    is_cancel_stop,
+    is_location_identification_request,
+    is_place_search,
+    is_place_selection,
+    is_resume_journey,
+)
+from app.services.place_selection import extract_named_destination, resolve_place_selection
 
 Point = tuple[Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=-180, le=180)]]
 
@@ -19,9 +31,20 @@ Point = tuple[Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=
 class Turn(BaseModel):
     text: str = Field(min_length=1, max_length=800)
     language: str = "en-IN"
+    session_id: str = ""
     gps: Point | None = None
+    gps_status: str = "unknown"
+    location_accuracy_m: float | None = None
+    location_timestamp: float | None = None
+    location_hint: str | None = None
     heading: float | None = None
     destination: Point | None = None
+    destination_name: str | None = None
+    route_start: Point | None = None
+    route_end: Point | None = None
+    route_geometry: list[Point] = Field(default_factory=list)
+    road_context: dict = Field(default_factory=dict)
+    journey_state: JourneyState | None = None
     journey: dict
     history: list[str] = Field(default_factory=list, max_length=8)
     previous: list[dict] = Field(default_factory=list, max_length=3)
@@ -33,8 +56,8 @@ CATEGORIES = {
     "police": "service.police",
     "fuel": "service.vehicle.fuel",
     "charging": "service.vehicle.charging_station",
-    "rest": "parking.surface,catering.cafe",
     "food": "catering.restaurant,catering.fast_food,catering.cafe",
+    "rest": "parking.surface,catering.cafe",
 }
 DESCRIPTIONS = {
     "road": "Road ahead, risk reasons, night advisability, hazards, fatigue and personalized advice",
@@ -110,8 +133,8 @@ def fallback(text: str):
         (r"emergency (department|room)|ट्रॉमा", "emergency"),
         (r"hospital|अस्पताल", "hospital"), (r"police|पुलिस", "police"),
         (r"fuel|petrol|gas station|पेट्रोल", "fuel"), (r"charg|ईवी", "charging"),
-        (r"rest stop|break|आराम", "rest"),
-        (r"\beat\b|food|restaurant|hungry|lunch|dinner|cafe|café|coffee|खाना", "food")]:
+        (r"\beat\b|food|restaurant|hungry|lunch|dinner|cafe|café|coffee|खाना", "food"),
+        (r"rest stop|break|आराम", "rest")]:
         if re.search(pattern, text, re.I):
             return "nearby", {"category": category}
     if re.search(r"alternat|less demanding|other route|दूसरा रास्ता", text, re.I):
@@ -161,7 +184,7 @@ def road_summary(journey, hi):
     return f"The planned segment scores {score} out of 100.{reason} Live conditions are unverified."
 
 
-async def recommend(turn: Turn):
+async def _recommend_existing(turn: Turn):
     from app.main import scored_alternatives
 
     context = {"question": turn.text, "language": turn.language, "history": turn.history,
@@ -237,7 +260,7 @@ async def recommend(turn: Turn):
     if not evidence:
         raise ValueError("No usable tools")
     navigate = re.search(
-        r"\b(take me|navigate|directions to|drive me|go there|route me|route to|go to|set (?:my )?destination|le chalo)\b"
+        r"\b(take me|navigate|directions to|drive me|go there|route me|go to|set (?:my )?destination|le chalo)\b"
         r"|ले चल|ले जाओ|वहाँ चलो|रास्ता लगाओ", turn.text, re.I)
     if re.search(r"\b(don't|do not|cancel|avoid)\b|मत|नहीं", turn.text, re.I):
         navigate = False
@@ -281,3 +304,134 @@ async def recommend(turn: Turn):
         reply = ("जानकारी की पुष्टि नहीं हुई।" if turn.language.startswith("hi")
                  else "I couldn't verify that information.")
     return {"reply": reply, "places": places, "proposal": proposal, "tools": list(evidence)}
+
+
+def _uses_shared_chat(turn: Turn) -> bool:
+    if re.search(r"\bemergency\s+(?:department|room)\b", turn.text, re.I):
+        return False
+    state = turn.journey_state
+    if state and state.search_context:
+        outcome = resolve_place_selection(
+            turn.text,
+            {"results": [place.model_dump() for place in state.search_context]},
+        )
+        if outcome.status in ("selected", "ambiguous", "incomplete_coordinates"):
+            return True
+    if state and (state.pending_stop_candidate or state.pending_permanent_change):
+        if re.fullmatch(r"\s*(?:yes|yeah|yep|sure|okay|ok|go ahead|confirm|no|cancel|no thanks)\s*[.!]*\s*", turn.text, re.I):
+            return True
+    return bool(
+        is_location_identification_request(turn.text)
+        or is_place_search(turn.text)
+        or extract_named_destination(turn.text)
+        or is_place_selection(turn.text)
+        or is_resume_journey(turn.text)
+        or is_cancel_stop(turn.text)
+    )
+
+
+async def _recommend_with_shared_chat(turn: Turn) -> dict:
+    from app.main import fatigue_chat
+    from app.models import FatigueChatRequest, PlaceResult
+
+    session_id = turn.session_id or (
+        turn.journey_state.session_id if turn.journey_state else f"assist-{uuid4().hex}"
+    )
+    state = turn.journey_state
+    if state is None:
+        state = JourneyState(session_id=session_id)
+    if not state.search_context and turn.previous:
+        state.search_context = [
+            PlaceResult(
+                title=str(place.get("name") or "Place"),
+                address=str(place.get("address") or ""),
+                lat=place.get("lat"),
+                lon=place.get("lon"),
+                rating=place.get("rating"),
+                review_count=place.get("review_count"),
+                types=place.get("types") or [],
+                open_now=place.get("open_now"),
+                distance_km=place.get("distance_km"),
+                route_detour_km=place.get("route_detour_km"),
+            )
+            for place in turn.previous
+        ]
+
+    road_context = dict(turn.road_context)
+    if turn.gps is None:
+        road_context.pop("lat", None)
+        road_context.pop("lon", None)
+    gps_status = "available" if turn.gps else turn.gps_status
+    if gps_status == "unknown":
+        gps_status = str(road_context.get("gps_status") or "unknown")
+    messages = [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": message}
+        for index, message in enumerate(turn.history[-8:])
+    ]
+    messages.append({"role": "user", "content": turn.text})
+
+    response = await fatigue_chat(
+        FatigueChatRequest(
+            session_id=session_id,
+            intent="driver_initiated",
+            messages=messages[-12:],
+            driver_text=turn.text,
+            language=turn.language,
+            road_context=road_context,
+            journey=state,
+            lat=turn.gps[0] if turn.gps else None,
+            lon=turn.gps[1] if turn.gps else None,
+            location_hint=turn.location_hint,
+            route_start=turn.route_start,
+            route_end=turn.route_end,
+            route_geometry=turn.route_geometry,
+            destination=turn.destination_name,
+            gps_status=gps_status,
+            location_accuracy_m=turn.location_accuracy_m,
+            location_timestamp=turn.location_timestamp,
+        )
+    )
+
+    action = response.action if isinstance(response.action, dict) else {}
+    search = action.get("search") if isinstance(action.get("search"), dict) else {}
+    places = []
+    for place in search.get("results", []):
+        if not isinstance(place, dict):
+            continue
+        try:
+            lat, lon = float(place["lat"]), float(place["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        places.append({
+            "name": place.get("title") or "Place",
+            "lat": lat,
+            "lon": lon,
+            "address": place.get("address") or "",
+            "rating": place.get("rating"),
+            "review_count": place.get("review_count"),
+            "types": place.get("types") or [],
+            "open_now": place.get("open_now"),
+            "distance_km": place.get("distance_km"),
+            "route_detour_km": place.get("route_detour_km"),
+        })
+    tools = ["nearby"] if search else []
+    if response.journey_action:
+        tools.append("previous")
+    return {
+        "reply": response.reply,
+        "places": places,
+        "proposal": None,
+        "tools": tools,
+        "journey": response.journey.model_dump(mode="json") if response.journey else None,
+        "journey_action": response.journey_action,
+        "journey_route": response.journey_route.model_dump(mode="json") if response.journey_route else None,
+        "action": response.action,
+    }
+
+
+async def recommend(turn: Turn):
+    # Stateless callers use the original ranked results and confirmation flow.
+    # A journey session keeps the selection context across voice surfaces.
+    if (turn.session_id or turn.journey_state) and _uses_shared_chat(turn):
+        return await _recommend_with_shared_chat(turn)
+    return await _recommend_existing(turn)

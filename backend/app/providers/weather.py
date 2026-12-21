@@ -7,6 +7,7 @@ of the deterministic layers — never a whole new weight.
 from __future__ import annotations
 
 import hashlib
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -22,10 +23,13 @@ def _hash01(*parts: object) -> float:
     return int(hashlib.md5(raw).hexdigest()[:8], 16) / 0xFFFFFFFF
 
 
+_fetched = {}
+
+
 async def get_weather(point: Point) -> dict | None:
     lat, lon = point
     key = (round(lat, 2), round(lon, 2))
-    if key in _WEATHER_CACHE:
+    if key in _WEATHER_CACHE and time.monotonic() - _fetched.get(key, -600) < 600:
         return _WEATHER_CACHE[key]
 
     if settings.has_weather:
@@ -37,6 +41,8 @@ async def get_weather(point: Point) -> dict | None:
                 )
                 resp.raise_for_status()
                 data = resp.json()
+            if not data.get("weather") or "temp" not in data.get("main", {}):
+                return None
             now = datetime.now(timezone.utc).timestamp() + (data.get("timezone") or 0)
             sunrise = data.get("sys", {}).get("sunrise") or 0
             sunset = data.get("sys", {}).get("sunset") or 0
@@ -51,6 +57,8 @@ async def get_weather(point: Point) -> dict | None:
                 "is_night": bool(sunrise and sunset and (now < sunrise or now > sunset)),
                 "source": "live",
             }
+            result["observed_at"] = data.get("dt")
+            _fetched[key] = time.monotonic()
             _WEATHER_CACHE[key] = result
             return result
         except Exception:
@@ -70,6 +78,7 @@ async def get_weather(point: Point) -> dict | None:
         "is_night": False,
         "source": "demo",
     }
+    _fetched[key] = time.monotonic()
     _WEATHER_CACHE[key] = result
     return result
 

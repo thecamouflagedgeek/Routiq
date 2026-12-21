@@ -141,11 +141,7 @@ class GeocodingProvider:
         if near:
             params.update({"lat": near[0], "lon": near[1]})
         try:
-<<<<<<< Updated upstream
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-=======
             async with httpx.AsyncClient(timeout=self.timeout, headers=_HEADERS) as client:
->>>>>>> Stashed changes
                 resp = await client.get(url, params=params)
                 if resp.status_code != 200:
                     return []

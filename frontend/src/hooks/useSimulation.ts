@@ -43,7 +43,6 @@ function findSegmentForIndex(
   for (let i = 0; i < route.segments.length; i++) {
     const seg = route.segments[i]
     const segFraction = seg.geometry.length / Math.max(1, totalPts)
-    const start = accumulated
     const end = accumulated + segFraction
     if (normalised <= end || i === route.segments.length - 1) {
       return { seg, idx: i }

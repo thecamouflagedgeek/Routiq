@@ -1,41 +1,32 @@
-"""Hospital provider.
+"""Hospital provider — live OpenStreetMap/Overpass discovery ranked by road ETA.
 
-Uses a bundled dataset of real hospitals (LA + NYC metro). For locations far
-from the dataset we generate deterministic demo hospitals so the emergency
-feature works anywhere. Hospitals are ranked by *road ETA* (live OSRM when
-reachable, else a seeded estimate) — never by raw distance alone.
+No hardcoded hospitals: candidates come from Overpass around the driver's
+actual GPS coordinates (configurable radius, default 15 km). Each candidate's
+road ETA comes from live OSRM routing. Hospitals OSRM cannot route are kept
+with eta_min=None ("Driving time unavailable") and pushed below ranked ones —
+we never substitute a fabricated ETA.
+
+When GEOAPIFY_API_KEY is configured, Geoapify is used instead (faster, no rate limits).
 """
 from __future__ import annotations
 
-<<<<<<< Updated upstream
-import asyncio
-import hashlib
-import json
-from pathlib import Path
-=======
 import re
->>>>>>> Stashed changes
-
 from app.config import settings
 from app.models import Hospital
 from app.providers.base import Point
-from app.providers.routing import get_duration_min, haversine_km
-
-_DATASET: list[dict] = json.loads(
-    (Path(__file__).parent.parent / "data" / "hospitals.json").read_text(encoding="utf-8")
-)
-
-DEMO_PREFIXES = ["City General Hospital", "St. Mary's Medical Center", "Riverside Health",
-                 "Mercy Hospital", "Sunrise Medical Center", "Northside Hospital"]
+from app.providers.overpass import query_hospitals
+from app.providers.routing import get_osrm_durations_batch, haversine_km
+from app.services.http import Log
 
 
-def _hash01(*parts: object) -> float:
-    raw = "|".join(str(p) for p in parts).encode()
-    return int(hashlib.md5(raw).hexdigest()[:8], 16) / 0xFFFFFFFF
+class HospitalProviderUnavailable(RuntimeError):
+    """Raised when Emergency's required live hospital provider is unavailable."""
 
 
-# Single-specialty facilities that cannot treat a crash victim. They stay in the
-# list, but only after every general hospital.
+class NoHospitalsFound(RuntimeError):
+    """Raised when a live emergency search completes with no hospitals."""
+
+
 _SPECIALTY = re.compile(
     r"\b(eye|netralaya|optical|ophthalm\w*|dental|dentist\w*|skin|derma\w*|hair|cosmetic|"
     r"fertility|ivf|maternity|nursing home|veterinary|animal|pet|ayurved\w*|homoeopath\w*|"
@@ -65,41 +56,27 @@ def emergency_rank(name: str) -> int:
 class HospitalProvider:
     name = "hospitals"
 
-    def _candidates(self, point: Point, limit: int) -> list[dict]:
-        lat, lon = point
-        near = [h for h in _DATASET if haversine_km((lat, lon), (h["lat"], h["lon"])) < 60]
-        base = near if near else self._generate_demo(point)
-        base = sorted(base, key=lambda h: haversine_km((lat, lon), (h["lat"], h["lon"])))
-        return base[: max(limit, 8)]
+    async def hospitals_near(
+        self,
+        point: Point,
+        limit: int | None = None,
+        radius_km: float | None = None,
+        require_geoapify: bool = False,
+    ) -> list[Hospital]:
+        """Rank hospitals by real road ETA around `point`.
 
-    def _generate_demo(self, point: Point, count: int = 8) -> list[dict]:
-        lat, lon = point
-        out = []
-        for i in range(count):
-            bearing = 2 * 3.14159 * _hash01("bear", i, point)
-            dist = 0.004 + _hash01("dist", i, point) * 0.05  # 0.4 .. 5.5 km
-            hlat = lat + dist * 0.9 * _hash01("hlat", i, point)
-            hlon = lon + dist * 0.9 * _hash01("hlon", i, point)
-            out.append({
-                "id": f"demo-hosp-{i}",
-                "name": DEMO_PREFIXES[int(_hash01("n", i, point) * len(DEMO_PREFIXES))],
-                "address": "Demo location (no hospital dataset nearby)",
-                "lat": round(hlat, 6),
-                "lon": round(hlon, 6),
-                "phone": "",
-            })
-        return out
-
-    async def hospitals_near(self, point: Point, limit: int | None = None) -> list[Hospital]:
+        Raises HospitalSearchError when Overpass is unreachable — callers
+        surface that as a clear error instead of showing fake hospitals.
+        
+        Uses Geoapify when configured (much faster), falls back to Overpass."""
         limit = limit or settings.hospital_limit
-        candidates = self._candidates(point, limit)
+        radius = radius_km or settings.hospital_search_radius_km
 
-        async def eta(h: dict) -> tuple[float, str]:
-            return await get_duration_min((h["lat"], h["lon"]), point)
+        # Emergency explicitly requires Geoapify. Other existing hospital
+        # consumers retain their Overpass fallback.
+        if require_geoapify and not settings.has_geoapify:
+            raise HospitalProviderUnavailable("HOSPITAL_PROVIDER_UNAVAILABLE")
 
-<<<<<<< Updated upstream
-        etas = await asyncio.gather(*(eta(h) for h in candidates[:limit]))
-=======
         # Try Geoapify first if configured.
         if settings.has_geoapify:
             from app.providers.geoapify import GeoapifyProvider, GeoapifyProviderError
@@ -124,7 +101,7 @@ class HospitalProvider:
             raise NoHospitalsFound(f"No hospitals found within {radius:g} km.")
         
         # Straight-line distance only picks *candidates*; final ranking is road ETA.
-        candidates.sort(key=lambda h: (emergency_rank(h["name"]), haversine_km((h["lat"], h["lon"]), point)))
+        candidates.sort(key=lambda h: haversine_km((h["lat"], h["lon"]), point))
         candidates = candidates[: settings.hospital_eta_candidates]
 
         # PERFORMANCE FIX: Use batch route matrix — ONE call for all hospitals
@@ -139,10 +116,9 @@ class HospitalProvider:
             destinations = [(h["lat"], h["lon"]) for h in candidates]
             etas = await get_osrm_durations_batch(point, destinations)
             Log.info("hospitals", "used osrm /table for ETAs")
->>>>>>> Stashed changes
 
         hospitals: list[Hospital] = []
-        for h, (eta_min, eta_source) in zip(candidates[:limit], etas):
+        for h, eta_min in zip(candidates, etas):
             distance = haversine_km((h["lat"], h["lon"]), point)
             hospitals.append(Hospital(
                 id=h["id"],
@@ -151,22 +127,13 @@ class HospitalProvider:
                 lat=h["lat"],
                 lon=h["lon"],
                 distance_km=round(distance, 2),
-<<<<<<< Updated upstream
-                eta_min=round(max(1.0, eta_min), 1),
-                phone=h.get("phone", ""),
-                source="demo" if h["id"].startswith("demo-") else "live",
-                eta_source=eta_source,
-            ))
-        hospitals.sort(key=lambda h: (h.eta_min, h.distance_km))
-        return hospitals
-=======
                 eta_min=round(eta_min, 1) if eta_min is not None else None,
-                phone=str(h.get("phone") or ""),  # Geoapify sometimes sends a number
+                phone=str(h.get("phone") or ""),
                 source="live",
                 eta_source="live" if eta_min is not None else "unavailable",
             ))
 
-        # General hospitals first, then fastest reachable (road ETA), then unroutable ones by
+        # Fastest reachable hospital first (road ETA), then unroutable ones by
         # distance so the user still sees what exists nearby.
         hospitals.sort(
             key=lambda h: (
@@ -177,4 +144,3 @@ class HospitalProvider:
             )
         )
         return hospitals[:limit]
->>>>>>> Stashed changes

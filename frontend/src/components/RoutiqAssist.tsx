@@ -10,7 +10,7 @@ import type { WakeState } from '../services/audio/wakeWord'
 import { memories } from '../services/memoryStore'
 import { preferences, setPreference } from '../services/preferences'
 import { speak, stopSpeaking } from '../services/speech'
-import type { RouteResponse, TTSResponse } from '../types'
+import type { JourneyState, RouteResponse, TTSResponse } from '../types'
 
 const QUICK = ['Hazards ahead', 'Find petrol nearby', 'How much time is left']
 
@@ -35,11 +35,17 @@ interface Props {
   active: boolean
   setActive: (active: boolean) => void
   apply: (route: RouteResponse, target: Target) => void
+  syncJourney: (state: JourneyState, route: RouteResponse | null) => void
 }
 
 export function RoutiqAssist(props: Props) {
   const latest = useRef(props)
-  useEffect(() => { latest.current = props })
+  const sessionId = useRef(crypto.randomUUID())
+  const journeyState = useRef(props.journey.journeyState)
+  useEffect(() => {
+    latest.current = props
+    if (props.journey.journeyState) journeyState.current = props.journey.journeyState
+  })
   const [status, setStatus] = useState('Disconnected')
   const [heard, setHeard] = useState('')
   const [reply, setReply] = useState('')
@@ -212,8 +218,8 @@ export function RoutiqAssist(props: Props) {
       let answer = ''
       try {
         if (repeat) answer = last || (hindi ? 'अभी कोई जवाब नहीं है।' : 'Nothing to repeat yet.')
-        else if (cancel) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
-        else if (confirm) {
+        else if (cancel && choice) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
+        else if (confirm && choice) {
           const gps = fix(journey.position)
           if (!choice || !gps || choice.route !== journey.route || Date.now() > choice.expires) {
             answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'No current confirmation or GPS fix. Route unchanged.'
@@ -251,12 +257,43 @@ export function RoutiqAssist(props: Props) {
           }
           // Being tired is about stopping, so look for somewhere to do that.
           const question = local?.kind === 'tired' ? 'Find a rest stop for a break nearby' : text
-          const result = await session.ask({ text: question, language, history, previous, ...snapshot(journey) }, signal)
+          let context = { ...latest.current.journey, journeyState: journeyState.current }
+          if (!fix(context.position)) {
+            const refreshed = await latest.current.journey.refreshLocation()
+            if (refreshed) context = { ...context, position: refreshed }
+          }
+          const result = await session.ask({
+            text: question,
+            language,
+            history,
+            previous,
+            ...snapshot(context),
+            session_id: context.journeyState?.session_id ?? sessionId.current,
+            journey_state: context.journeyState,
+          }, signal)
           if (signal.aborted || latest.current.journey.route !== journey.route) {
             if (!signal.aborted) setStatus('Listening')
             return
           }
           answer = local?.kind === 'tired' ? `${hindi ? 'पहले सुरक्षित जगह पर रुकें।' : 'Please stop somewhere safe before you drive on.'} ${result.reply}` : result.reply
+          if (result.journey) {
+            journeyState.current = result.journey
+            latest.current.syncJourney(result.journey, result.journey_route ?? null)
+          }
+          if (result.journey_route) {
+            const selected = result.journey?.temporary_destination
+            const original = result.journey?.original_destination_coordinates
+            const target: Target = selected?.lat != null && selected.lon != null
+              ? { name: selected.title, lat: selected.lat, lon: selected.lon }
+              : {
+                  name: result.journey?.original_destination ?? journey.destination,
+                  lat: original?.[0] ?? result.journey_route.end[0],
+                  lon: original?.[1] ?? result.journey_route.end[1],
+                }
+            latest.current.apply(result.journey_route, target)
+            previous = []
+            clearMarkers()
+          }
           if (result.tools.includes('nearby') && !result.places.length) {
             previous = []
             clearMarkers()

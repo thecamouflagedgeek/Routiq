@@ -4,8 +4,13 @@
 
 export interface RecognitionHandle {
   start: () => void
+  /** Pause recognition but keep the handle usable: ask() can start it again. */
   stop: () => void
+  /** Permanently retire the recognizer (session end / transport teardown). */
+  dispose: () => void
   isSupported: boolean
+  /** the recognition language this handle is configured for */
+  lang: string
 }
 
 type SR = {
@@ -22,7 +27,9 @@ interface SpeechRecognitionLike {
   onerror: ((e: { error: string }) => void) | null
   onresult: ((e: {
     resultIndex: number
-    results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>
+    results: ArrayLike<
+      ArrayLike<{ transcript: string; confidence?: number }> & { isFinal: boolean }
+    >
   }) => void) | null
   onspeechstart: (() => void) | null
   start: () => void
@@ -30,53 +37,174 @@ interface SpeechRecognitionLike {
   abort: () => void
 }
 
-export function createRecognition(handlers: {
-  onStart?: () => void
-  onEnd?: () => void
-  onSpeechStart?: () => void
-  onResult: (finalTranscript: string, interimTranscript: string) => void
-  onError?: (error: string) => void
-}): RecognitionHandle {
+export function createRecognition(
+  handlers: {
+    onStart?: () => void
+    onEnd?: () => void
+    onSpeechStart?: () => void
+    onResult: (finalTranscript: string, interimTranscript: string, confidence?: number) => void
+    onError?: (error: string) => void
+    language?: string
+  },
+): RecognitionHandle {
   const w = window as unknown as {
     SpeechRecognition?: SR
     webkitSpeechRecognition?: SR
   }
   const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition
   if (!Ctor) {
-    return { start: () => {}, stop: () => {}, isSupported: false }
+    return { start: () => {}, stop: () => {}, dispose: () => {}, isSupported: false, lang: handlers.language || 'en-US' }
   }
 
   const rec = new Ctor()
-  rec.lang = 'en-US'
+  let shouldRestart = false
+  let disposed = false
+  let restartFailures = 0
+  let restartTimer: number | null = null
+
+  const clearRestartTimer = () => {
+    if (restartTimer != null) {
+      window.clearTimeout(restartTimer)
+      restartTimer = null
+    }
+  }
+
+  rec.lang = handlers.language || 'en-US'
   rec.continuous = true
   rec.interimResults = true
   rec.maxAlternatives = 1
 
-  rec.onstart = () => handlers.onStart?.()
-  rec.onend = () => handlers.onEnd?.()
-  rec.onspeechstart = () => handlers.onSpeechStart?.()
-  rec.onerror = (e) => handlers.onError?.(e.error)
+  rec.onstart = () => {
+    if (disposed) return
+    shouldRestart = true
+    restartFailures = 0
+    handlers.onStart?.()
+  }
+  rec.onend = () => {
+    if (disposed) return
+    handlers.onEnd?.()
+    if (!shouldRestart) return
+    // Restart with a small backoff. Chrome can reject a restart that comes
+    // too fast ("already started" / "invalid state"); retrying a few times
+    // keeps the mic alive instead of dying silently forever. After sustained
+    // real failures we give up and surface 'restart-failed' so the transport
+    // can fall back to the Sarvam capture.
+    restartFailures += 1
+    const tryStart = () => {
+      restartTimer = null
+      if (disposed || !shouldRestart) return
+      try {
+        rec.start()
+      } catch (err) {
+        // Already running (start raced with an onend) — treat as success.
+        if (err instanceof DOMException && (err.name === 'InvalidStateError' || err.name === 'InvalidModificationError')) {
+          restartFailures = 0
+          return
+        }
+        if (restartFailures >= 6) {
+          shouldRestart = false
+          handlers.onError?.('restart-failed')
+          return
+        }
+        restartFailures += 1
+        clearRestartTimer()
+        restartTimer = window.setTimeout(tryStart, Math.min(900, 150 * restartFailures))
+      }
+    }
+    clearRestartTimer()
+    restartTimer = window.setTimeout(tryStart, Math.min(900, 150 * restartFailures))
+  }
+  rec.onspeechstart = () => {
+    if (!disposed) handlers.onSpeechStart?.()
+  }
+  rec.onerror = (e) => {
+    if (disposed) return
+    // Transient / environmental codes must NOT kill the microphone: keep
+    // listening and restart. Only hard permission failures stop the loop.
+    const transient = ["no-speech", "aborted", "network", "audio-capture"].includes(e.error)
+    if (transient) {
+      shouldRestart = true
+      // surface soft errors (no-speech is expected — skip it)
+      if (e.error !== "no-speech") handlers.onError?.(e.error)
+      return
+    }
+    shouldRestart = false
+    handlers.onError?.(e.error)
+  }
 
   rec.onresult = (e) => {
+    if (disposed) return
     let final = ''
     let interim = ''
+    let confidence: number | undefined
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const result = e.results[i]
-      if (result.isFinal) final += result[0].transcript
-      else interim += result[0].transcript
+      if (result.isFinal) {
+        final += result[0].transcript
+        confidence = typeof result[0].confidence === 'number' ? result[0].confidence : confidence
+      } else {
+        interim += result[0].transcript
+      }
     }
-    if (final || interim) handlers.onResult(final, interim)
+    if (final || interim) handlers.onResult(final, interim, confidence)
   }
 
   return {
     start: () => {
+      if (disposed) return
+      shouldRestart = true
+      restartFailures = 0
+      clearRestartTimer()
       try {
         rec.start()
-      } catch {
-        /* already started */
+      } catch (err) {
+        // A previous stop/start can still be settling in Chrome; its onend
+        // will restart when shouldRestart is true. Anything else gets a
+        // bounded retry so a transient rejection cannot silence the mic.
+        if (err instanceof DOMException && (err.name === 'InvalidStateError' || err.name === 'InvalidModificationError')) {
+          return
+        }
+        restartFailures += 1
+        if (restartFailures >= 6) {
+          shouldRestart = false
+          handlers.onError?.('restart-failed')
+          return
+        }
+        clearRestartTimer()
+        restartTimer = window.setTimeout(() => {
+          restartTimer = null
+          if (disposed || !shouldRestart) return
+          try {
+            rec.start()
+          } catch {
+            /* retried by onend/next tick */
+          }
+        }, Math.min(900, 150 * restartFailures))
       }
     },
     stop: () => {
+      // Pause, do NOT dispose: the manager calls stopListening() at the end
+      // of every turn and ask() again when it re-arms. Disposing here used
+      // to permanently kill the browser recognizer after the first turn.
+      if (disposed) return
+      shouldRestart = false
+      clearRestartTimer()
+      try {
+        rec.stop()
+      } catch {
+        /* noop */
+      }
+    },
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      shouldRestart = false
+      clearRestartTimer()
+      rec.onstart = null
+      rec.onend = null
+      rec.onerror = null
+      rec.onresult = null
+      rec.onspeechstart = null
       try {
         rec.stop()
       } catch {
@@ -84,6 +212,7 @@ export function createRecognition(handlers: {
       }
     },
     isSupported: true,
+    lang: handlers.language || 'en-US',
   }
 }
 
@@ -100,9 +229,6 @@ export function initVoices() {
   }
 }
 
-<<<<<<< Updated upstream
-export function speak(text: string, opts?: { rate?: number; pitch?: number; onEnd?: () => void }) {
-=======
 // Deterministic preference order for natural-sounding voices. We scan for the
 // first available voice matching any pattern (preferring en-US, falling back
 // to any English voice, then to the platform default). These names cover the
@@ -131,13 +257,10 @@ function pickVoice(): SpeechSynthesisVoice | null {
 }
 
 export function speak(text: string, opts?: { rate?: number; pitch?: number; volume?: number; lang?: string; onEnd?: () => void }) {
->>>>>>> Stashed changes
   if (!('speechSynthesis' in window)) {
     opts?.onEnd?.()
     return false
   }
-<<<<<<< Updated upstream
-=======
   const clean = text.replace(/[\u2014\u2013]/g, ', ').replace(/\s{2,}/g, ' ').trim()
   const utter = new SpeechSynthesisUtterance(clean)
   utter.rate = opts?.rate ?? 0.98
@@ -150,16 +273,7 @@ export function speak(text: string, opts?: { rate?: number; pitch?: number; volu
   if (voice) utter.voice = voice
   utter.onend = () => opts?.onEnd?.()
   utter.onerror = () => opts?.onEnd?.()
->>>>>>> Stashed changes
   window.speechSynthesis.cancel()
-  const utter = new SpeechSynthesisUtterance(text)
-  utter.rate = opts?.rate ?? 1.0
-  utter.pitch = opts?.pitch ?? 1.0
-  const preferred = cachedVoices.find(
-    (v) => v.lang.startsWith('en') && v.name.toLowerCase().includes('natural'),
-  ) || cachedVoices.find((v) => v.lang.startsWith('en') && v.name.toLowerCase().includes('google'))
-  if (preferred) utter.voice = preferred
-  utter.onend = () => opts?.onEnd?.()
   window.speechSynthesis.speak(utter)
   return true
 }
@@ -169,15 +283,18 @@ export function stopSpeaking() {
 }
 
 // ---------------------------------------------------------------------------
-// Tiny demo "music" engine: a soft arpeggio loop whose volume the system can
-// raise when fatigue escalates (demo of the in-car audio integration).
+// Ambient "engine hum" pad — soft, slow, and low by default. Volume rises
+// only when fatigue escalates (demo of the in-car audio integration). This
+// replaces the earlier fast arpeggio, which was too busy to sit in the
+// background comfortably.
 // ---------------------------------------------------------------------------
 export class DemoMusic {
   private ctx: AudioContext | null = null
   private master: GainNode | null = null
+  private filter: BiquadFilterNode | null = null
   private timer: number | null = null
   private step = 0
-  private _volume = 0.12
+  private _volume = 0.05
 
   get volume() {
     return this._volume
@@ -195,8 +312,12 @@ export class DemoMusic {
     this.ctx = new Ctor()
     this.master = this.ctx.createGain()
     this.master.gain.value = this._volume
+    this.filter = this.ctx.createBiquadFilter()
+    this.filter.type = 'lowpass'
+    this.filter.frequency.value = 900
+    this.filter.connect(this.master)
     this.master.connect(this.ctx.destination)
-    this.timer = window.setInterval(() => this.tick(), 420)
+    this.timer = window.setInterval(() => this.tick(), 900)
   }
 
   stop() {
@@ -205,23 +326,24 @@ export class DemoMusic {
     this.ctx?.close().catch(() => {})
     this.ctx = null
     this.master = null
+    this.filter = null
   }
 
   private tick() {
-    if (!this.ctx || !this.master) return
-    const freqs = [261.63, 329.63, 392.0, 523.25] // C E G C
+    if (!this.ctx || !this.master || !this.filter) return
+    const freqs = [130.81, 164.81, 196.0] // low, slow-moving pad tones
     const osc = this.ctx.createOscillator()
     const gain = this.ctx.createGain()
     osc.type = 'sine'
     osc.frequency.value = freqs[this.step % freqs.length]
     const t = this.ctx.currentTime
     gain.gain.setValueAtTime(0, t)
-    gain.gain.linearRampToValueAtTime(0.9, t + 0.03)
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.4)
+    gain.gain.linearRampToValueAtTime(0.5, t + 0.4)
+    gain.gain.linearRampToValueAtTime(0, t + 1.6)
     osc.connect(gain)
-    gain.connect(this.master)
+    gain.connect(this.filter)
     osc.start(t)
-    osc.stop(t + 0.42)
+    osc.stop(t + 1.7)
     this.step += 1
   }
 }

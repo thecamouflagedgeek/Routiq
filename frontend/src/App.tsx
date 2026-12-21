@@ -1,17 +1,9 @@
-<<<<<<< Updated upstream
-import { useCallback, useEffect, useState } from 'react'
-import { Navbar, type Page } from './components/Navbar'
-import { Dashboard } from './pages/Dashboard'
-import { Emergency } from './pages/Emergency'
-import { SleepDrive } from './pages/SleepDrive'
-=======
 import { useCallback, useEffect, useState } from "react";
 import { Navbar, type Page } from "./components/Navbar";
 import type { MemoryFilter } from "./components/memories/MemoriesView";
 import { Dashboard } from "./pages/Dashboard";
 import { Emergency } from "./pages/Emergency";
 import { SleepDrive } from "./pages/SleepDrive";
->>>>>>> Stashed changes
 
 function parseHash(): { page: Page; report: boolean } {
   const raw = window.location.hash.replace(/^#\/?/, '')
@@ -33,35 +25,6 @@ function readDark(): boolean {
 }
 
 export default function App() {
-<<<<<<< Updated upstream
-  const [route, setRoute] = useState(() => parseHash())
-  const [dark, setDark] = useState(() => {
-    try {
-      const saved = localStorage.getItem('routiq.dark')
-      if (saved !== null) return saved === 'true'
-    } catch { /* noop */ }
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
-  })
-
-  useEffect(() => {
-    const onHash = () => setRoute(parseHash())
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
-  }, [])
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark)
-    try { localStorage.setItem('routiq.dark', String(dark)) } catch { /* noop */ }
-  }, [dark])
-
-  const navigate = useCallback((page: Page) => {
-    window.location.hash = `#/${page}`
-  }, [])
-
-  const openReportHazard = useCallback(() => {
-    window.location.hash = '#/dashboard?report=1'
-  }, [])
-=======
   const [page, setPage] = useState<Page>(() => parseHash().page);
   const [reportOpen, setReportOpen] = useState(() => parseHash().report);
   const [dark, setDark] = useState(readDark);
@@ -101,7 +64,6 @@ export default function App() {
     // Drop ?report=1 so a reload does not reopen the form.
     if (parseHash().report) window.history.replaceState(null, "", "#/dashboard");
   }, []);
->>>>>>> Stashed changes
 
   const closeMemories = useCallback(() => setMemories(null), []);
 
@@ -110,25 +72,6 @@ export default function App() {
   const nav = { onNavigate: navigate, onReportHazard: openReport, onOpenMemories: setMemories, dark, onToggleDark: toggleDark };
 
   return (
-<<<<<<< Updated upstream
-    <div className="min-h-screen" style={{ background: 'var(--bg)', color: 'var(--text)' }}>
-      <Navbar
-        page={route.page}
-        onNavigate={navigate}
-        onReportHazard={openReportHazard}
-        dark={dark}
-        onToggleDark={() => setDark((d) => !d)}
-      />
-
-      {route.page === 'sleep' && <SleepDrive onGoEmergency={() => navigate('emergency')} />}
-      {route.page === 'emergency' && <Emergency onGoDashboard={() => navigate('dashboard')} />}
-      {route.page === 'dashboard' && (
-        <Dashboard
-          onOpenEmergency={() => navigate('emergency')}
-          initialReport={route.report}
-          dark={dark}
-        />
-=======
     <div className="min-h-dvh" style={{ background: "var(--bg)", color: "var(--text)" }}>
       {page === "dashboard" && (
         <>
@@ -146,7 +89,6 @@ export default function App() {
           />
           {!dockHidden && <Navbar variant="dock" {...nav} />}
         </>
->>>>>>> Stashed changes
       )}
       {page === "sleep" && <SleepDrive onGoDashboard={goDashboard} onGoEmergency={goEmergency} />}
       {page === "emergency" && <Emergency onGoDashboard={goDashboard} dark={dark} />}

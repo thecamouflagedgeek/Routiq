@@ -1,22 +1,3 @@
-<<<<<<< Updated upstream
-import L from 'leaflet'
-import { useEffect, useMemo, useState } from 'react'
-import { MapContainer, Marker, Polyline, TileLayer, useMap, useMapEvents } from 'react-leaflet'
-import { Crosshair, Maximize2, Minimize2 } from 'lucide-react'
-import { DEFAULT_MAP_CENTER, DEFAULT_ZOOM } from '../../config'
-import type { Hazard, Hospital, LatLng, RouteResponse, Segment } from '../../types'
-import {
-  endIcon,
-  HazardMarker,
-  HospitalMarker,
-  startIcon,
-  userLocationIcon,
-  vehicleIcon,
-} from './Markers'
-
-interface MapViewProps {
-  route?: RouteResponse | null
-=======
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AttributionControl, LngLatBounds, Map as MapLibreMap, setWorkerUrl } from 'maplibre-gl'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
@@ -49,22 +30,10 @@ interface MapViewProps {
   /** Every route the driver can choose from, the chosen one included. */
   options?: RouteResponse[]
   onSelectOption?: (route: RouteResponse) => void
->>>>>>> Stashed changes
   hazards?: Hazard[] | null
   hospitals?: Hospital[] | null
   showHospitals?: boolean
   userLocation?: { lat: number; lon: number } | null
-<<<<<<< Updated upstream
-  vehiclePosition?: LatLng | null
-  currentSegmentId?: number | null
-  selectedSegment?: Segment | null
-  onSelectSegment?: (segment: Segment | null) => void
-  hazardPickMode?: boolean
-  onPickLocation?: (lat: number, lon: number) => void
-  center?: [number, number]
-  zoom?: number
-  onReady?: (map: L.Map) => void
-=======
   /** Set while driving: the vehicle marker and camera take over. */
   navigation?: MapNavigation | null
   stop?: { lat: number; lon: number; name: string } | null
@@ -75,140 +44,10 @@ interface MapViewProps {
   center?: [number, number]
   zoom?: number
   onReady?: (map: MapLibreMap) => void
->>>>>>> Stashed changes
   onFullscreen?: () => void
   isFullscreen?: boolean
   startLabel?: string
   endLabel?: string
-<<<<<<< Updated upstream
-  dark?: boolean
-}
-
-function RouteLayer({
-  route,
-  selected,
-  currentSegmentId,
-  onSelect,
-}: {
-  route: RouteResponse
-  selected?: Segment | null
-  currentSegmentId?: number | null
-  onSelect?: (s: Segment | null) => void
-}) {
-  const casing = useMemo(
-    () => route.geometry.map((p) => [p[0], p[1]] as [number, number]),
-    [route],
-  )
-  return (
-    <>
-      {/* Electric Blue Glow Casing */}
-      <Polyline positions={casing} pathOptions={{ color: '#2563eb', weight: 12, opacity: 0.35, lineCap: 'round', lineJoin: 'round' }} />
-      {/* Main Route Line (Electric Blue for safe, amber/red for risk) */}
-      {route.segments.map((seg) => {
-        const isSelected = selected?.id === seg.id
-        const isCurrent = currentSegmentId === seg.id
-        // Primary route color is electric blue (#3b82f6) unless elevated risk
-        const segColor = seg.risk_level === 'SAFE' ? '#3b82f6' : seg.risk_color
-        return (
-          <Polyline
-            key={seg.id}
-            positions={seg.geometry.map((p) => [p[0], p[1]] as [number, number])}
-            pathOptions={{
-              color: segColor,
-              weight: isCurrent ? 9 : isSelected ? 8.5 : 6,
-              opacity: isCurrent ? 1 : isSelected ? 1 : 0.95,
-              lineCap: 'round',
-              lineJoin: 'round',
-            }}
-            eventHandlers={{ click: () => onSelect?.(seg) }}
-          />
-        )
-      })}
-      {/* current segment glow casing */}
-      {currentSegmentId != null && route.segments.map((seg) => {
-        if (seg.id !== currentSegmentId) return null
-        return (
-          <Polyline
-            key={`glow-${seg.id}`}
-            positions={seg.geometry.map((p) => [p[0], p[1]] as [number, number])}
-            pathOptions={{
-              color: seg.risk_color,
-              weight: 18,
-              opacity: 0.18,
-              lineCap: 'round',
-              lineJoin: 'round',
-            }}
-          />
-        )
-      })}
-    </>
-  )
-}
-
-function FlyToBounds({ bounds }: { bounds: L.LatLngBounds | null }) {
-  const map = useMap()
-  useEffect(() => {
-    if (bounds) {
-      map.fitBounds(bounds, {
-        paddingTopLeft: [410, 80],
-        paddingBottomRight: [60, 80],
-      })
-    }
-  }, [map, bounds])
-  return null
-}
-
-function FollowVehicle({ position }: { position: LatLng | null }) {
-  const map = useMap()
-  useEffect(() => {
-    if (!position) return
-    map.panTo([position[0], position[1]], { animate: true, duration: 0.4 })
-  }, [map, position])
-  return null
-}
-
-function MapEvents({
-  hazardPickMode,
-  onPick,
-}: {
-  hazardPickMode: boolean
-  onPick?: (lat: number, lon: number) => void
-}) {
-  useMapEvents({
-    click(e) {
-      if (hazardPickMode && onPick) onPick(e.latlng.lat, e.latlng.lng)
-    },
-  })
-  return null
-}
-
-function MapControls({
-  onFullscreen,
-  isFullscreen,
-}: {
-  onFullscreen: () => void
-  isFullscreen: boolean
-}) {
-  const map = useMap()
-  return (
-    <div className="absolute bottom-4 right-3 z-[1000] flex flex-col gap-2">
-      <button
-        className="map-btn"
-        title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen map'}
-        onClick={onFullscreen}
-      >
-        {isFullscreen ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
-      </button>
-      <button
-        className="map-btn"
-        title="Find my location"
-        onClick={() => map.locate({ setView: true, maxZoom: 15 })}
-      >
-        <Crosshair size={17} />
-      </button>
-    </div>
-  )
-=======
   emergencyRoute?: EmergencyRoute | null
   emergencyDestinationName?: string
   dark?: boolean
@@ -222,7 +61,6 @@ function MapControls({
   onSelectItem?: (item: MapItem) => void
   /** Press and hold, or right-click. */
   onHold?: (lat: number, lon: number) => void
->>>>>>> Stashed changes
 }
 
 export function MapView({
@@ -246,72 +84,6 @@ export function MapView({
   isFullscreen = false,
   startLabel,
   endLabel,
-<<<<<<< Updated upstream
-  dark,
-}: MapViewProps) {
-  const bounds = useMemo(() => {
-    if (!route || route.geometry.length < 2 || vehiclePosition) return null
-    const pts = route.geometry.map((p) => [p[0], p[1]] as [number, number])
-    return L.latLngBounds(pts)
-  }, [route, vehiclePosition])
-
-  const vehIcon = useMemo(() => vehicleIcon(), [])
-
-  const isDark = dark ?? document.documentElement.classList.contains('dark')
-  const tileUrl = isDark
-    ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-    : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png'
-
-  return (
-    <MapContainer
-      center={center}
-      zoom={zoom}
-      zoomControl={false}
-      attributionControl={false}
-      className="h-full w-full"
-      ref={(map) => { if (map) onReady?.(map) }}
-    >
-      <TileLayer
-        key={isDark ? 'dark-tiles' : 'light-tiles'}
-        attribution=""
-        url={tileUrl}
-      />
-
-      {route && (
-        <>
-          <RouteLayer
-            route={route}
-            selected={selectedSegment}
-            currentSegmentId={currentSegmentId}
-            onSelect={onSelectSegment}
-          />
-          {!vehiclePosition && (
-            <>
-              <Marker position={[route.start[0], route.start[1]]} icon={startIcon(startLabel ?? 'Start')} />
-              <Marker position={[route.end[0], route.end[1]]} icon={endIcon(endLabel ?? 'Destination')} />
-            </>
-          )}
-          {vehiclePosition && (
-            <Marker position={[vehiclePosition[0], vehiclePosition[1]]} icon={vehIcon} />
-          )}
-        </>
-      )}
-
-      {userLocation && !vehiclePosition && (
-        <Marker position={[userLocation.lat, userLocation.lon]} icon={userLocationIcon()} />
-      )}
-
-      {hazards?.map((h) => <HazardMarker key={h.id} hazard={h} />)}
-      {showHospitals && hospitals?.map((h) => <HospitalMarker key={h.id} hospital={h} />)}
-
-      {vehiclePosition
-        ? <FollowVehicle position={vehiclePosition} />
-        : <FlyToBounds bounds={bounds} />
-      }
-      <MapEvents hazardPickMode={hazardPickMode} onPick={onPickLocation} />
-      {onFullscreen && <MapControls onFullscreen={onFullscreen} isFullscreen={isFullscreen} />}
-    </MapContainer>
-=======
   emergencyRoute = null,
   emergencyDestinationName,
   dark = false,
@@ -552,6 +324,5 @@ function MapControls({ map, onFullscreen, isFullscreen }: { map: MapLibreMap; on
         </span>
       )}
     </div>
->>>>>>> Stashed changes
   )
 }

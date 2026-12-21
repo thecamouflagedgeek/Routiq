@@ -1,17 +1,10 @@
-import type { HazardSeverity, HazardType, Place, RiskLevel } from './types'
+import type { DriverRiskState, HazardSeverity, HazardType, Place, RiskLevel } from './types'
 
-export const API_BASE = import.meta.env.VITE_API_URL || '/api'
+export const API_BASE = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
 
 // ---------------------------------------------------------------------------
 // Risk palette (matches backend risk_level_for thresholds)
 // ---------------------------------------------------------------------------
-<<<<<<< Updated upstream
-export const RISK_META: Record<RiskLevel, { color: string; label: string; text: string }> = {
-  SAFE: { color: '#22c55e', label: 'SAFE', text: 'text-green-600' },
-  MODERATE: { color: '#facc15', label: 'MODERATE', text: 'text-yellow-500' },
-  HIGH: { color: '#f97316', label: 'HIGH', text: 'text-orange-500' },
-  CRITICAL: { color: '#ef4444', label: 'CRITICAL', text: 'text-red-500' },
-=======
 export function safetyLabel(level: RiskLevel): string {
   return RISK_META[level]?.label ?? level
 }
@@ -21,7 +14,6 @@ export const RISK_META: Record<RiskLevel, { color: string; ink: string; label: s
   MODERATE: { color: '#facc15', ink: 'var(--ink-moderate)', label: 'Moderate' },
   HIGH: { color: '#f97316', ink: 'var(--ink-high)', label: 'High' },
   CRITICAL: { color: '#ef4444', ink: 'var(--ink-critical)', label: 'Critical' },
->>>>>>> Stashed changes
 }
 
 // ---------------------------------------------------------------------------
@@ -181,3 +173,41 @@ export const SEVERITY_META: Record<HazardSeverity, { color: string; glyph: strin
 // ---------------------------------------------------------------------------
 export const DISCLAIMER =
   'Scores are estimates based on past accident data and live conditions. They are not a guarantee.'
+
+export const LANGUAGES: { code: string; label: string; native: string }[] = [
+  { code: 'auto', label: 'Auto-detect', native: 'Auto' },
+  { code: 'en-IN', label: 'English', native: 'English' },
+  { code: 'hi-IN', label: 'हिंदी', native: 'Hindi' },
+  { code: 'ta-IN', label: 'தமிழ்', native: 'Tamil' },
+  { code: 'te-IN', label: 'తెలుగు', native: 'Telugu' },
+  { code: 'kn-IN', label: 'ಕನ್ನಡ', native: 'Kannada' },
+  { code: 'ml-IN', label: 'മലയാളം', native: 'Malayalam' },
+  { code: 'mr-IN', label: 'मराठी', native: 'Marathi' },
+  { code: 'bn-IN', label: 'বাংলা', native: 'Bengali' },
+  { code: 'gu-IN', label: 'ગુજરાતી', native: 'Gujarati' },
+  { code: 'pa-IN', label: 'ਪੰਜਾਬੀ', native: 'Punjabi' },
+  { code: 'od-IN', label: 'ଓଡ଼ିଆ', native: 'Odia' },
+]
+
+export const RISK_STATE_META: Record<
+  DriverRiskState,
+  { color: string; riskLabel: RiskLevel; description: string }
+> = {
+  NORMAL: { color: '#22c55e', riskLabel: 'SAFE', description: 'Responses close to personal baseline' },
+  ATTENTION: { color: '#eab308', riskLabel: 'MODERATE', description: 'One or more responses noticeably slower' },
+  ELEVATED: { color: '#f97316', riskLabel: 'HIGH', description: 'Repeated delays / reduced engagement' },
+  HIGH_CONCERN: { color: '#ef4444', riskLabel: 'CRITICAL', description: 'Repeated severe delays or prolonged non-response' },
+}
+
+export const EMERGENCY_SEARCH_RADIUS_KM = 15
+
+const _devLocRaw = import.meta.env?.VITE_DEV_LOCATION as string | undefined
+const _devLocParts = (_devLocRaw ?? '').split(',').map((p) => Number(p.trim()))
+export const DEV_LOCATION: { lat: number; lon: number } | null =
+  _devLocParts.length === 2 &&
+  Number.isFinite(_devLocParts[0]) &&
+  Number.isFinite(_devLocParts[1]) &&
+  Math.abs(_devLocParts[0]) <= 90 &&
+  Math.abs(_devLocParts[1]) <= 180
+    ? { lat: _devLocParts[0], lon: _devLocParts[1] }
+    : null

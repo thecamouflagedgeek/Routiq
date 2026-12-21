@@ -66,21 +66,24 @@ class OsrmRoutingProvider:
 
     async def route(self, start: Point, end: Point) -> tuple[list[list[float]], float, float | None] | None:
         """Returns (geometry, duration_min, traffic) or None (no traffic info)."""
+        result = await self.route_with_steps(start, end, with_geometry=True)
+        if result is None:
+            return None
+        geometry, _distance, duration, _steps = result
+        return geometry, duration, None
+
+    async def duration(self, start: Point, end: Point) -> float | None:
+        """Road travel time in minutes, or None when no valid route exists.
+        No fabricated fallback — callers decide how to surface unavailability."""
         url = (
             f"{self._base}/route/v1/driving/{start[1]},{start[0]};{end[1]},{end[0]}"
-            "?overview=full&geometries=geojson&steps=false&alternatives=false"
+            "?overview=false&geometries=geojson&steps=false&alternatives=false"
         )
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 data = resp.json()
-<<<<<<< Updated upstream
-            route = data["routes"][0]
-            coords = route["geometry"]["coordinates"]  # [[lon, lat], ...]
-            geometry = [[lat, lon] for lon, lat in coords]
-            return geometry, route["duration"] / 60.0, None
-=======
             if not data.get("routes"):
                 return None
             return data["routes"][0]["duration"] / 60.0
@@ -208,7 +211,6 @@ class OsrmRoutingProvider:
                 resp.raise_for_status()
                 data = resp.json()
             return [_parse_osrm(route) for route in data.get("routes") or []]
->>>>>>> Stashed changes
         except Exception:
             return []
 
@@ -249,13 +251,18 @@ def _parse_osrm(route: dict) -> tuple[list[list[float]], float, float, list[dict
 class DemoRoutingProvider:
     """Synthetic but deterministic route: a gently curving polyline between
     two points with a couple of turn-like deviations. Looks like a real road
-    route on the map without needing any API."""
+    route on the map without needing any API. `variant` shifts the curve so
+    alternative-looking demo routes can be generated for the same endpoints."""
 
     name = "demo"
+
+    def __init__(self, variant: int = 0) -> None:
+        self.variant = variant
 
     async def route(self, start: Point, end: Point) -> list[list[float]]:
         lat1, lon1 = start
         lat2, lon2 = end
+        v = self.variant
 
         total_km = haversine_km(start, end)
         n = max(14, min(80, int(total_km / 0.22)))
@@ -265,7 +272,11 @@ class DemoRoutingProvider:
             lat2 - lat1,
         )
         perp = bearing + math.pi / 2
-        amplitude = max(0.0006, min(0.006, total_km * 0.0009))
+        amplitude = max(0.0006, min(0.006, total_km * (0.0009 + v * 0.00022)))
+        # different curve phases / frequencies per variant
+        freq = 2.4 + v * 0.8
+        phase = v * 1.9
+        humps = 1.0 + v
 
         pts: list[list[float]] = []
         for i in range(n + 1):
@@ -273,15 +284,15 @@ class DemoRoutingProvider:
             lat = lat1 + (lat2 - lat1) * t
             lon = lon1 + (lon2 - lon1) * t
             # curve: smooth sine hump + a couple of alternating deviations
-            turn = math.sin(math.pi * t * 2.4)
-            hump = math.sin(math.pi * t)
-            direction = 1.0 if _hash01("dir", i // 6, start, end) < 0.5 else -1.0
+            turn = math.sin(math.pi * t * freq + phase)
+            hump = math.sin(math.pi * t * humps)
+            direction = 1.0 if _hash01("dir", i // 6, v, start, end) < 0.5 else -1.0
             offset = direction * amplitude * hump * (0.55 + 0.45 * turn)
             lat += offset * math.sin(perp)
             lon += offset * math.cos(perp)
             # organic micro-jitter
-            lat += (_hash01("jlat", i, start, end) - 0.5) * 0.0004
-            lon += (_hash01("jlon", i, start, end) - 0.5) * 0.0004
+            lat += (_hash01("jlat", i, v, start, end) - 0.5) * 0.0004
+            lon += (_hash01("jlon", i, v, start, end) - 0.5) * 0.0004
             pts.append([round(lat, 6), round(lon, 6)])
         return pts
 
@@ -300,14 +311,6 @@ def polyline_length_km(pts: list[list[float]]) -> float:
                for i in range(len(pts) - 1))
 
 
-<<<<<<< Updated upstream
-async def get_route(start: Point, end: Point) -> tuple[list[list[float]], float, str, str, float | None]:
-    """Try live routing (TomTom when keyed, else OSRM), then the deterministic
-    demo route. Returns (geometry, duration_min, source, provider, traffic)."""
-    if settings.has_routing:
-        tom = TomTomRoutingProvider()
-        result = await tom.route(start, end)
-=======
 def _route(provider: str, geometry, distance_km, duration_min, steps, *, source="live", traffic=None) -> dict:
     return {"geometry": geometry, "distance_km": distance_km, "duration_min": duration_min,
             "steps": steps, "source": source, "provider": provider, "traffic": traffic}
@@ -332,7 +335,6 @@ async def get_route(start: Point, end: Point, via: Point | None = None) -> dict:
             return _route("geoapify", *result)
     if settings.has_routing and not via:
         result = await TomTomRoutingProvider().route(start, end)
->>>>>>> Stashed changes
         if result and len(result[0]) >= 2:
             geo, duration, traffic = result
             return _route("tomtom", geo, polyline_length_km(geo), duration, [], traffic=traffic)
@@ -422,17 +424,171 @@ async def get_route_options(start: Point, end: Point, limit: int = 3) -> list[di
     return options[:1] + sorted(options[1:], key=lambda r: r["duration_min"])[: limit - 1]
 
 
-async def get_duration_min(start: Point, end: Point) -> tuple[float, str]:
-    """Road ETA in minutes. Uses live routing when available, else a seeded estimate."""
+_TURN_MODIFIERS = {
+    "left": "Turn left",
+    "right": "Turn right",
+    "sharp left": "Turn sharp left",
+    "sharp right": "Turn sharp right",
+    "slight left": "Merge slightly left",
+    "slight right": "Merge slightly right",
+    "straight": "Continue straight",
+    "uturn": "Make a U-turn",
+}
+
+
+def _instruction_for(maneuver: dict, name: str) -> str:
+    """Build a human-readable instruction from a real OSRM maneuver.
+    Falls back to a generic continuation — never invents a turn."""
+    mtype = maneuver.get("type", "")
+    modifier = maneuver.get("modifier", "")
+    turn = _TURN_MODIFIERS.get(modifier, "")
+    onto = f" onto {name}" if name else ""
+    if mtype == "depart":
+        if modifier:
+            return f"Head {modifier}"
+        bearing_after = maneuver.get("bearing_after")
+        if bearing_after is not None:
+            return f"Head {_direction_name(float(bearing_after))}"
+        return "Head to the route"
+    if mtype == "arrive":
+        return "Arrive at destination"
+    if mtype in ("turn", "end of road"):
+        return f"{turn or 'Turn'}{onto}" if turn else f"Continue{onto}"
+    if mtype == "roundabout turn":
+        return f"At the roundabout, {turn.lower() or 'turn'}{onto}"
+    if mtype in ("roundabout", "rotary"):
+        return "Enter the roundabout"
+    if mtype in ("exit roundabout", "exit rotary"):
+        return f"Exit the roundabout{onto}"
+    if mtype in ("merge", "fork", "on ramp", "off ramp"):
+        return f"{turn or 'Merge'}{onto}" if turn else f"Keep going{onto}"
+    if mtype in ("new name", "continue", "notification", "use lane"):
+        return f"Continue{onto}"
+    return "Continue"
+
+
+def _direction_name(bearing: float) -> str:
+    dirs = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+    return dirs[int(((bearing % 360) + 22.5) // 45) % 8]
+
+
+async def get_osrm_duration_min(start: Point, end: Point) -> float | None:
+    """Live road travel time in minutes for ranking hospitals.
+
+    Uses TomTom when configured (existing live hierarchy), else OSRM.
+    Returns None when no live routing provider produced a valid route —
+    callers must NOT substitute a fabricated ETA."""
     if settings.has_routing:
         tom = TomTomRoutingProvider()
         result = await tom.route(start, end)
-        if result:
-            return result[1], "live"
+        if result and result[1] is not None:
+            return result[1]
     osrm = OsrmRoutingProvider()
-    result = await osrm.route(start, end)
-    if result:
-        return result[1], "live"
-    km = haversine_km(start, end)
-    speed = 38.0 + (_hash01("spd", start, end) - 0.5) * 10.0
-    return km / speed * 60.0, "estimated"
+    return await osrm.duration(start, end)
+
+
+async def get_osrm_durations_batch(
+    source: Point, destinations: list[Point]
+) -> list[float | None]:
+    """Batch road travel times for ranking multiple destinations at once.
+    
+    Uses OSRM /table endpoint — ONE call for all destinations. This is the
+    correct way to rank hospitals: 10-20x faster than N separate /route calls.
+    TomTom is skipped for batch queries (its Matrix API needs separate config).
+    
+    Returns a list aligned with destinations where None = no valid route."""
+    osrm = OsrmRoutingProvider()
+    return await osrm.durations_matrix(source, destinations)
+
+
+async def get_route_alternatives(start: Point, end: Point, max_alts: int = 3, *, live_only: bool = False) -> list[dict]:
+    """Real route alternatives for the ride bottom sheet (fastest first).
+
+    Tries live routing (TomTom single route, then OSRM alternatives=true) and
+    pads up to `max_alts` with deterministic demo variants so the UI always
+    has a few selectable options. Each dict: {"geometry", "distance_km",
+    "duration_min", "source", "provider"}.
+    """
+    out: list[dict] = []
+
+    if settings.has_routing:
+        tom = TomTomRoutingProvider()
+        result = await tom.route(start, end)
+        if result and len(result[0]) >= 2:
+            geo, duration, _ = result
+            out.append({
+                "geometry": geo,
+                "distance_km": round(polyline_length_km(geo), 2),
+                "duration_min": round(duration, 1),
+                "source": "live",
+                "provider": "tomtom",
+            })
+    if not out or live_only:
+        osrm = OsrmRoutingProvider()
+        alt = await osrm.route_with_alternatives(start, end, max_alts)
+        if alt:
+            for candidate in alt:
+                if not any(candidate["geometry"] == r["geometry"] for r in out):
+                    out.append(candidate)
+    if live_only:
+        return sorted(out, key=lambda r: r["duration_min"])[:max_alts]
+
+    # Pad with deterministic demo variants until we have max_alts options.
+    while len(out) < max_alts:
+        demo = DemoRoutingProvider(variant=len(out))
+        geo = await demo.route(start, end)
+        km = polyline_length_km(geo)
+        speed_kmh = max(24.0, 44.0 - len(out) * 8.0)
+        out.append({
+            "geometry": geo,
+            "distance_km": round(km, 2),
+            "duration_min": round(km / speed_kmh * 60.0, 1),
+            "source": "demo",
+            "provider": "demo",
+        })
+
+    out.sort(key=lambda r: r["duration_min"])
+    return out[:max_alts]
+
+
+async def get_emergency_route(
+    start: Point, end: Point
+) -> dict | None:
+    """Full navigation route from the driver to the selected hospital.
+
+    Returns {"source", "provider", "distance_km", "duration_min",
+    "geometry", "steps"}. Uses Geoapify when configured (fastest), then
+    OSRM. It never fabricates an emergency route."""
+    
+    # Try Geoapify first if configured
+    if settings.has_geoapify:
+        from app.providers.geoapify import GeoapifyProvider
+        geo = GeoapifyProvider()
+        result = await geo.route_with_steps(start, end)
+        if result and len(result[0]) >= 2:
+            geometry, distance_km, duration_min, steps = result
+            return {
+                "source": "live",
+                "provider": "geoapify",
+                "distance_km": round(distance_km, 2),
+                "duration_min": round(duration_min, 1),
+                "geometry": geometry,
+                "steps": steps,
+            }
+    
+    # Fall back to OSRM
+    osrm = OsrmRoutingProvider()
+    result = await osrm.route_with_steps(start, end, with_geometry=True)
+    if result and len(result[0]) >= 2:
+        geometry, distance_km, duration_min, steps = result
+        return {
+            "source": "live",
+            "provider": "osrm",
+            "distance_km": round(distance_km, 2),
+            "duration_min": round(duration_min, 1),
+            "geometry": geometry,
+            "steps": steps,
+        }
+    
+    return None
+
