@@ -32,6 +32,7 @@ import { useFatigue } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { assessFix, type GeoPosition, type GeoStatus } from "../lib/geolocation";
 import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
+import { fetchRouteOptions, shouldRequestOptions } from "../lib/routeOptions";
 import { useJourneyRecorder } from "../hooks/useJourneyRecorder";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useNavigation, type NavMode } from "../hooks/useNavigation";
@@ -620,11 +621,26 @@ export function Dashboard({
   /** Other ways to get there. They arrive after the first route, so it is never held up. */
   const findOptions = useCallback((shown: RouteResponse, from: Place, to: Place) => {
     const request = optionsRequest.current;
-    api.getRouteOptions([from.lat, from.lon], [to.lat, to.lon])
-      .then((found) => {
-        if (request === optionsRequest.current && found.length > 1) setOptions([shown, ...found.slice(1)]);
-      })
-      .catch((err) => console.warn("other routes could not be loaded", err));
+    // Compare routes only when a valid live route context exists.
+    if (!shouldRequestOptions(shown, from, to)) return;
+    void fetchRouteOptions({
+      shown,
+      from,
+      to,
+      load: (start, end) => api.getRouteOptions(start, end),
+    }).then((result) => {
+      if (request !== optionsRequest.current) return;
+      locationDiag("route_options_result", {
+        ok: result.ok,
+        count: result.options.length,
+        traffic_source: result.options[0]?.traffic_source ?? "none",
+      });
+      if (!result.ok) {
+        console.warn("other routes could not be loaded");
+        return;
+      }
+      if (result.options.length > 1) setOptions(result.options);
+    });
   }, []);
 
   const chooseOption = useCallback((next: RouteResponse) => {

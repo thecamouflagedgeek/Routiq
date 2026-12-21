@@ -1,5 +1,6 @@
 import { ArrowRight, LoaderCircle, Navigation, Play, Thermometer } from 'lucide-react'
 import { RISK_META, SEVERITY_META } from '../config'
+import { routeOptionTag, summarizeRouteOptions } from '../lib/routeOptions'
 import { warningDetail, warningLabel } from '../lib/warnings'
 import { formatDistance, formatMinutes, type RouteHazard } from '../lib/geo'
 import type { JourneyState, Place, RouteResponse, Segment } from '../types'
@@ -141,33 +142,34 @@ export function PlanningContent({
 
 /** The routes side by side, so time and safety can be weighed against each other. */
 function RouteChoice({ options, chosen, onSelect }: { options: RouteResponse[]; chosen: RouteResponse; onSelect: (route: RouteResponse) => void }) {
-  const fastest = Math.min(...options.map(o => o.duration_min))
-  const safest = Math.max(...options.map(o => Math.round(o.overall_score)))
-  const distinct = options.some(o => Math.round(o.overall_score) !== safest)
+  const summary = summarizeRouteOptions(options)
   return (
-    <div role="radiogroup" aria-label="Choose a route" className="mb-4 grid auto-cols-fr grid-flow-col gap-2">
-      {options.map((option, i) => {
-        const selected = option === chosen
-        const score = Math.round(option.overall_score)
-        const tag = option.duration_min === fastest ? 'Fastest' : distinct && score === safest ? 'Safest' : `${option.distance_km.toFixed(1)} km`
-        return (
-          <button
-            key={i}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            onClick={() => onSelect(option)}
-            className="min-h-[68px] min-w-0 cursor-pointer rounded-2xl border-2 px-2.5 py-2 text-left"
-            style={{ borderColor: selected ? 'var(--accent-ink)' : 'var(--border)', background: selected ? 'var(--accent-soft)' : 'transparent' }}
-          >
-            <span className="block truncate text-base font-semibold tabular-nums">{formatMinutes(option.duration_min)}</span>
-            <span className="mt-0.5 flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-3)' }}>
-              <span className="truncate">{tag}</span>
-              <span className="font-semibold tabular-nums" style={{ color: RISK_META[option.overall_risk].ink }}><span className="sr-only">Safety score </span>{score}</span>
-            </span>
-          </button>
-        )
-      })}
+    <div className="mb-4">
+      <div role="radiogroup" aria-label="Choose a route" className="grid auto-cols-fr grid-flow-col gap-2">
+        {options.map((option, i) => {
+          const selected = option === chosen
+          const score = Math.round(option.overall_score)
+          const tag = routeOptionTag(option, options)
+          return (
+            <button
+              key={i}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              onClick={() => onSelect(option)}
+              className="min-h-[68px] min-w-0 cursor-pointer rounded-2xl border-2 px-2.5 py-2 text-left"
+              style={{ borderColor: selected ? 'var(--accent-ink)' : 'var(--border)', background: selected ? 'var(--accent-soft)' : 'transparent' }}
+            >
+              <span className="block truncate text-base font-semibold tabular-nums">{formatMinutes(option.duration_min)}</span>
+              <span className="mt-0.5 flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-3)' }}>
+                <span className="truncate">{tag}</span>
+                <span className="font-semibold tabular-nums" style={{ color: RISK_META[option.overall_risk].ink }}><span className="sr-only">Safety score </span>{score}</span>
+              </span>
+            </button>
+          )
+        })}
+      </div>
+      {summary.note && <p className="mt-1.5 text-xs" style={{ color: 'var(--text-3)' }}>{summary.note}</p>}
     </div>
   )
 }
