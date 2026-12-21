@@ -1,7 +1,7 @@
 import { Room, RoomEvent, ConnectionState } from 'livekit-client'
 import { request } from '../api'
 import type { RouteResponse, LatLng, Hazard, DriverState, Segment, JourneyState } from '../../types'
-import type { GeoPosition, GeoStatus } from '../../hooks/useGeolocation'
+import { assessFix, type GeoPosition, type GeoStatus } from '../../lib/geolocation.ts'
 
 export interface Target {
   name: string
@@ -42,10 +42,16 @@ export interface Journey {
 }
 
 export function fix(position: GeoPosition | null): LatLng | null {
-  const timestamp = position?.timestamp
-  if (!position || typeof timestamp !== 'number' || !Number.isFinite(timestamp)) return null
-  const age = Date.now() - timestamp
-  if (age < 0 || age > 45000 || !Number.isFinite(position.lat) || !Number.isFinite(position.lon)) return null
+  if (!position) return null
+  // The assistant keeps its existing 45 s freshness rule. Coordinates are
+  // validated the same way as the rest of the app.
+  const check = assessFix(position, Date.now(), {
+    freshMs: 45_000,
+    recentMs: 45_000,
+    accurateM: Number.POSITIVE_INFINITY,
+    maxAccuracyM: Number.POSITIVE_INFINITY,
+  })
+  if (!check.usable) return null
   return [position.lat, position.lon]
 }
 
