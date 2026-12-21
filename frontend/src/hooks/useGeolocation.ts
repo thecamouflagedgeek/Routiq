@@ -4,6 +4,8 @@ export interface GeoPosition {
   lat: number
   lon: number
   accuracy_m?: number
+  accuracy?: number | null
+  speed?: number | null
   heading?: number | null
   timestamp?: number
 }
@@ -42,7 +44,7 @@ export function useGeolocation() {
       setLoading(true)
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp }
+          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp }
           setPosition(p)
           setError(null)
           setStatus('available')
@@ -68,7 +70,7 @@ export function useGeolocation() {
     }
     const id = navigator.geolocation.watchPosition(
       (pos) => {
-        setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp })
+        setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp })
         setError(null)
         setStatus('available')
       },
@@ -79,7 +81,7 @@ export function useGeolocation() {
         setError(err.message || 'Location unavailable')
         setStatus(statusFromError(err))
       },
-      { enableHighAccuracy: true, maximumAge: 15000 },
+      { enableHighAccuracy: true, maximumAge: 1000 },
     )
     // Always clear the watcher in cleanup. A module-level "already watching"
     // guard kept the subscription dead after React StrictMode's dev

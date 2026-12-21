@@ -9,6 +9,7 @@ import httpx
 
 from app.config import settings
 from app.providers.base import Point
+from app.providers.maneuvers import join_legs, osrm_maneuver, waypoint_index, waypoints_path, without_waypoint
 from app.providers.traffic import traffic_condition_from_routing
 
 
@@ -190,36 +191,61 @@ class OsrmRoutingProvider:
         Steps come straight from OSRM maneuvers (real turn instructions) —
         we never invent them. Returns None when no valid route exists.
         """
-        overview = "full" if with_geometry else "false"
+        routes = await self.navigate([start, end])
+        if not routes:
+            return None
+        geometry, distance_km, duration_min, steps = routes[0]
+        return (geometry if with_geometry else []), distance_km, duration_min, steps
+
+    async def navigate(
+        self, points: list[Point], alternatives: int = 0
+    ) -> list[tuple[list[list[float]], float, float, list[dict]]]:
+        """Routes through all points, best first; empty when there are none."""
         url = (
-            f"{self._base}/route/v1/driving/{start[1]},{start[0]};{end[1]},{end[0]}"
-            f"?overview={overview}&geometries=geojson&steps=true&alternatives=false"
+            f"{self._base}/route/v1/driving/{waypoints_path(points)}"
+            f"?overview=false&geometries=geojson&steps=true&alternatives={alternatives or 'false'}"
         )
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 data = resp.json()
-            if not data.get("routes"):
-                return None
-            route = data["routes"][0]
-            geometry: list[list[float]] = []
-            if with_geometry:
-                coords = route["geometry"]["coordinates"]  # [[lon, lat], ...]
-                geometry = [[lat, lon] for lon, lat in coords]
-            steps: list[dict] = []
-            for leg in route.get("legs", []):
-                for step in leg.get("steps", []):
-                    name = (step.get("name") or "").strip()
-                    steps.append({
-                        "instruction": _instruction_for(step.get("maneuver") or {}, name),
-                        "distance_m": int(round(step.get("distance") or 0)),
-                        "name": name,
-                    })
-            distance_km = route.get("distance", 0) / 1000.0
-            return geometry, distance_km, route["duration"] / 60.0, steps
+            return [_parse_osrm(route) for route in data.get("routes") or []]
         except Exception:
-            return None
+            return []
+
+
+def _parse_osrm(route: dict) -> tuple[list[list[float]], float, float, list[dict]]:
+    legs = []
+    for leg in route.get("legs", []):
+        line: list[list[float]] = []
+        steps: list[dict] = []
+        for step in leg.get("steps", []):
+            points = [[lat, lon] for lon, lat in step["geometry"]["coordinates"]]
+            if line and points and line[-1] == points[0]:
+                points = points[1:]
+                index = len(line) - 1
+            else:
+                index = len(line)
+            line.extend(points)
+            name = (step.get("name") or "").strip()
+            maneuver = step.get("maneuver") or {}
+            steps.append({
+                "instruction": _instruction_for(maneuver, name),
+                "maneuver": osrm_maneuver(maneuver, step.get("driving_side", "right")),
+                "name": name,
+                "index": min(index, max(0, len(line) - 1)),
+                "distance_m": int(round(step.get("distance") or 0)),
+                "duration_s": float(step.get("duration") or 0),
+            })
+        # The arrival repeats the last point.
+        while len(line) > 2 and line[-1] == line[-2]:
+            line.pop()
+        for step in steps:
+            step["index"] = min(step["index"], len(line) - 1)
+        legs.append((line, steps))
+    geometry, steps = join_legs(legs)
+    return geometry, route.get("distance", 0) / 1000.0, route["duration"] / 60.0, steps
 
 
 class DemoRoutingProvider:
@@ -285,37 +311,117 @@ def polyline_length_km(pts: list[list[float]]) -> float:
                for i in range(len(pts) - 1))
 
 
-async def get_route(start: Point, end: Point) -> tuple[list[list[float]], float, str, str, float | None]:
+def _route(provider: str, geometry, distance_km, duration_min, steps, *, source="live", traffic=None) -> dict:
+    return {"geometry": geometry, "distance_km": distance_km, "duration_min": duration_min,
+            "steps": steps, "source": source, "provider": provider, "traffic": traffic}
+
+
+async def get_route(start: Point, end: Point, via: Point | None = None) -> dict:
     """Try live routing (Geoapify when keyed, else TomTom, else OSRM), then the
-    deterministic demo route. Returns (geometry, duration_min, source,
-    provider, traffic).
+    deterministic demo route. `via` is a stop on the way.
+
+    `steps` is empty when the provider gives no turns (TomTom, demo): the app
+    then says so instead of guessing.
 
     Geoapify is used with traffic=approximated so journey ETAs reflect
     congestion-aware speeds instead of free-flow speed limits (the old OSRM
     behaviour showed e.g. 16.5 min for Bandra->Kandivali vs ~45-70 min real
     travel time)."""
+    points = [start, via, end] if via else [start, end]
     if settings.has_geoapify:
         from app.providers.geoapify import GeoapifyProvider
-        geoap = GeoapifyProvider()
-        result = await geoap.route_with_steps(start, end)
+        result = await GeoapifyProvider().navigate(points)
         if result and len(result[0]) >= 2:
-            geo, _dist, duration, _steps = result
-            return geo, duration, "live", "geoapify", None
-    if settings.has_routing:
-        tom = TomTomRoutingProvider()
-        result = await tom.route(start, end)
+            return _route("geoapify", *result)
+    if settings.has_routing and not via:
+        result = await TomTomRoutingProvider().route(start, end)
         if result and len(result[0]) >= 2:
             geo, duration, traffic = result
-            return geo, duration, "live", "tomtom", traffic
-    osrm = OsrmRoutingProvider()
-    result = await osrm.route(start, end)
-    if result and len(result[0]) >= 2:
-        geo, duration, _ = result
-        return geo, duration, "live", "osrm", None
+            return _route("tomtom", geo, polyline_length_km(geo), duration, [], traffic=traffic)
+    routes = await OsrmRoutingProvider().navigate(points)
+    if routes and len(routes[0][0]) >= 2:
+        return _route("osrm", *routes[0])
     demo = DemoRoutingProvider()
-    geo = await demo.route(start, end)
+    geo: list[list[float]] = []
+    for a, b in zip(points, points[1:]):
+        geo.extend(await demo.route(a, b))
     km = polyline_length_km(geo)
-    return geo, km / 40.0 * 60.0, "demo", "demo", None
+    return _route("demo", geo, km, km / 40.0 * 60.0, [], source="demo")
+
+
+def _same_road(a: list[list[float]], b: list[list[float]], within_m: float = 60.0) -> bool:
+    """True when nearly all of `a` runs along `b`."""
+    k = math.cos(math.radians(a[0][0])) * 111320
+    flat = [(p[1] * k, p[0] * 111320) for p in b]
+    sample = a[:: max(1, len(a) // 60)]
+    near = 0
+    for lat, lon in sample:
+        x, y = lon * k, lat * 111320
+        for (ax, ay), (bx, by) in zip(flat, flat[1:]):
+            dx, dy = bx - ax, by - ay
+            length = dx * dx + dy * dy
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / length)) if length else 0.0
+            if math.hypot(x - ax - t * dx, y - ay - t * dy) <= within_m:
+                near += 1
+                break
+    return near / len(sample) > 0.88
+
+
+def _bearing(a: list[float], b: list[float]) -> float:
+    return math.degrees(math.atan2((b[1] - a[1]) * math.cos(math.radians(a[0])), b[0] - a[0]))
+
+
+def _doubles_back(geometry: list[list[float]], index: int) -> bool:
+    if not 0 < index < len(geometry) - 1:
+        return True
+    turn = abs(_bearing(geometry[index - 1], geometry[index]) - _bearing(geometry[index], geometry[index + 1])) % 360
+    return min(turn, 360 - turn) > 100
+
+
+async def get_route_options(start: Point, end: Point, limit: int = 3) -> list[dict]:
+    """Different live routes, fastest first, with times from one provider so
+    they can be compared. May hold a single route; never padded with demos."""
+    osrm = OsrmRoutingProvider()
+    if not settings.has_geoapify:
+        found = [_route("osrm", *r) for r in await osrm.navigate([start, end], alternatives=3)]
+    else:
+        from app.providers.geoapify import GeoapifyProvider
+        geoapify = GeoapifyProvider()
+
+        async def along(shape: list[list[float]]):
+            """Geoapify has no alternatives of its own, so follow OSRM's road
+            through its midpoint to get a comparable time and its turns."""
+            middle = shape[len(shape) // 2]
+            result = await geoapify.navigate([start, (middle[0], middle[1]), end])
+            if not result:
+                return None
+            geometry, km, minutes, steps = result
+            stop = waypoint_index(steps)
+            if stop is None or _doubles_back(geometry, stop):
+                return None
+            return geometry, km, minutes, without_waypoint(steps)
+
+        async def shapes():
+            others = await osrm.navigate([start, end], alternatives=3)
+            return await asyncio.gather(*(along(r[0]) for r in others[:3]))
+
+        best, simple, others = await asyncio.gather(
+            geoapify.navigate([start, end]),
+            geoapify.navigate([start, end], "less_maneuvers"),
+            shapes(),
+        )
+        found = [_route("geoapify", *r) for r in (best, simple, *others) if r]
+    options: list[dict] = []
+    for option in found:
+        if len(option["geometry"]) < 2:
+            continue
+        if options and option["duration_min"] > options[0]["duration_min"] * 1.6:
+            continue
+        if any(_same_road(option["geometry"], kept["geometry"]) for kept in options):
+            continue
+        options.append(option)
+    # The first one is the route the app already shows, so it stays first.
+    return options[:1] + sorted(options[1:], key=lambda r: r["duration_min"])[: limit - 1]
 
 
 _TURN_MODIFIERS = {

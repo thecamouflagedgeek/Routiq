@@ -1,14 +1,36 @@
 import { useEffect, useRef, useState } from 'react'
 import { Mic, MicOff, RefreshCw, X } from 'lucide-react'
-import L from 'leaflet'
+import { LngLatBounds, Marker, type Map as MapLibreMap } from 'maplibre-gl'
 import { request } from '../services/api'
 import { SarvamVadCapture } from '../services/audio/sarvamCapture'
 import { AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
+import type { RouteHazard } from '../lib/geo'
+import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCommands'
+import type { WakeState } from '../services/audio/wakeWord'
+import { memories } from '../services/memoryStore'
+import { preferences, setPreference } from '../services/preferences'
+import { speak, stopSpeaking } from '../services/speech'
 import type { JourneyState, RouteResponse, TTSResponse } from '../types'
+
+const QUICK = ['Hazards ahead', 'Find petrol nearby', 'How much time is left']
 
 interface Props {
   journey: Journey
-  map: L.Map | null
+  /** The drive in progress, for answers about time and what is ahead. */
+  trip: { remaining_s: number; remaining_m: number; driven_m: number } | null
+  hazards: RouteHazard[]
+  /** Saves where the driver is and returns what to say about it. */
+  onSavePlace: (signal: AbortSignal) => Promise<string>
+  /** "Hey Routiq" was heard, with whatever was said after it. */
+  wake: { id: number; command: string } | null
+  wakeState: WakeState
+  map: MapLibreMap | null
+  /** Set while driving: screen offsets that keep clear of the navigation panels. */
+  driving: { top: number; bottom: number } | null
+  /** The open card, so the map controls can keep clear of it. */
+  cardRef: (card: HTMLElement | null) => void
+  /** Called before the map is moved to show places. */
+  onShowPlaces: () => void
   blocked: boolean
   active: boolean
   setActive: (active: boolean) => void
@@ -30,13 +52,14 @@ export function RoutiqAssist(props: Props) {
   const [open, setOpen] = useState(false)
   const [level, setLevel] = useState(0)
   const audio = useRef<AudioContext | null>(null)
-  const { active, blocked, setActive } = props
+  const { active, blocked, setActive, wake } = props
+  /** What to do first in a new conversation: a request already spoken, or a greeting. */
+  const opening = useRef<string | null>(null)
+  const ask = useRef<(text: string) => void>(() => {})
 
-  function start() {
+  function start(command = '') {
     if (blocked) return
-    if (!fix(latest.current.journey.position)) {
-      void latest.current.journey.refreshLocation()
-    }
+    opening.current = command
     setOpen(true)
     setHeard('')
     setReply('')
@@ -46,6 +69,15 @@ export function RoutiqAssist(props: Props) {
     setStatus('Connecting')
     setActive(true)
   }
+
+  const woken = useRef(0)
+  useEffect(() => {
+    if (!wake || wake.id === woken.current) return
+    woken.current = wake.id
+    start(wake.command)
+    // start() only reads the latest props and refs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wake])
 
   useEffect(() => {
     const output = audio.current
@@ -63,6 +95,8 @@ export function RoutiqAssist(props: Props) {
     }
     let turn = new AbortController()
     let source: AudioBufferSourceNode | undefined
+    let browserVoice = false
+    let spokenUntil = 0
     let pending: { target: Target; expires: number; route: Journey['route'] } | undefined
     let last = ''
     let history: string[] = []
@@ -70,12 +104,17 @@ export function RoutiqAssist(props: Props) {
     let previousAt = 0
     let language = 'en-IN'
     let idle = 0
-    const markers = L.layerGroup()
+    let markers: Marker[] = []
+    const clearMarkers = () => {
+      for (const marker of markers) marker.remove()
+      markers = []
+    }
     const session = new AssistSession()
     const interrupt = () => {
       turn.abort()
       turn = new AbortController()
       if (source) { source.onended = null; source.stop(); source = undefined }
+      if (browserVoice) { browserVoice = false; stopSpeaking() }
     }
     const disconnect = (reason: string) => {
       if (disposed) return
@@ -93,21 +132,71 @@ export function RoutiqAssist(props: Props) {
     const mark = (places: Target[]) => {
       const map = latest.current.map
       if (!map) return
-      markers.clearLayers().addTo(map)
+      clearMarkers()
+      const bounds = new LngLatBounds()
       for (const p of places) {
+        const element = document.createElement('div')
+        element.className = 'assist-pin'
         const label = document.createElement('span')
         label.textContent = p.name + (p.drive_min != null ? ' · ~' + p.drive_min + ' min' : '')
-        L.circleMarker([p.lat, p.lon], {radius: 9, color: '#fff', fillColor: '#2563eb', fillOpacity: 1})
-          .bindTooltip(label, {permanent: p === places[0]}).addTo(markers)
+        // Only the first choice is named, so labels do not pile up.
+        if (p === places[0]) element.append(label)
+        else element.title = label.textContent
+        markers.push(new Marker({ element }).setLngLat([p.lon, p.lat]).addTo(map))
+        bounds.extend([p.lon, p.lat])
       }
-      if (places.length) map.fitBounds(places.map(p => [p.lat, p.lon]), {padding: [70, 90], maxZoom: 16})
+      if (places.length) {
+        latest.current.onShowPlaces()
+        map.fitBounds(bounds, {padding: 90, maxZoom: 16})
+      }
+    }
+
+    const listen = () => {
+      spokenUntil = Date.now()
+      setStatus('Listening')
+      resetTimer()
+    }
+    /** Say it with Routiq's voice, or the browser's when that one is unavailable. */
+    const say = async (text: string, signal: AbortSignal) => {
+      const { voiceVolume: volume } = preferences()
+      if (volume === 0) return listen()
+      try {
+        if (output.state !== 'running') throw new Error('audio locked')
+        const data = await request<TTSResponse>('/assist/tts', { method: 'POST', body: JSON.stringify({ text, language }), signal }, 25000)
+        if (signal.aborted) return
+        if (!data.audio_base64) throw new Error('no audio')
+        const bytes = Uint8Array.from(atob(data.audio_base64), c => c.charCodeAt(0))
+        const buffer = await output.decodeAudioData(bytes.buffer)
+        if (speechCheck) await speechCheck
+        if (signal.aborted) return
+        source = output.createBufferSource()
+        source.buffer = buffer
+        const gain = output.createGain()
+        gain.gain.value = volume
+        source.connect(gain).connect(output.destination)
+        source.onended = () => {
+          if (!signal.aborted) { source = undefined; listen() }
+        }
+        setStatus('Speaking')
+        source.start()
+      } catch {
+        if (signal.aborted || disposed) return
+        browserVoice = true
+        setStatus('Speaking')
+        speak(text, { volume, lang: language, onEnd: () => {
+          if (signal.aborted || disposed) return
+          browserVoice = false
+          listen()
+        } })
+      }
     }
 
     async function respond(text: string, detected: string | null) {
       const signal = turn.signal
       finalTranscript = text
       const command = text.toLowerCase().replace(/[.,!?।]/g, '').trim()
-      if (/^(please )?(stop listening|stop routiq|सुनना बंद करो|सुनना बंद कर दो|बंद करो)$/.test(command)) {
+      const local = localCommand(text)
+      if (local?.kind === 'end' || /^(please )?(stop listening|stop routiq|सुनना बंद करो|सुनना बंद कर दो|बंद करो)$/.test(command)) {
         setActive(false)
         setOpen(false)
         return
@@ -123,7 +212,8 @@ export function RoutiqAssist(props: Props) {
       const confirm = /^(yes( please| go ahead| take me there)?|confirm|go ahead|हाँ|हां|हाँ चलो|जी हाँ|haan)$/.test(command)
       const cancel = /^(no|cancel|no thanks|नहीं|रद्द करो)$/.test(command)
       const choice = pending
-      if (!repeat && choice) pending = undefined
+      const kept = local?.kind === 'go' ? savedPlace(local.name) : null
+      if (!repeat) pending = undefined
       let proposal: Target | null = null
       let answer = ''
       try {
@@ -131,7 +221,7 @@ export function RoutiqAssist(props: Props) {
         else if (cancel && choice) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
         else if (confirm && choice) {
           const gps = fix(journey.position)
-          if (!gps || choice.route !== journey.route || Date.now() > choice.expires) {
+          if (!choice || !gps || choice.route !== journey.route || Date.now() > choice.expires) {
             answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'No current confirmation or GPS fix. Route unchanged.'
           } else {
             const target = choice.target
@@ -142,24 +232,38 @@ export function RoutiqAssist(props: Props) {
             if (route.source !== 'live' || latest.current.journey.route !== journey.route || latest.current.blocked)
               throw new Error()
             latest.current.apply(route, target)
-            markers.clearLayers()
+            clearMarkers()
             previous = []
             history = []
             answer = hindi ? 'रास्ता अपडेट हो गया।' : 'Route updated.'
           }
+        } else if (local?.kind === 'time') {
+          answer = timeAnswer(latest.current.trip, journey.destination.split(',')[0], hindi)
+        } else if (local?.kind === 'hazards') {
+          answer = hazardsAnswer(latest.current.hazards, latest.current.trip?.driven_m ?? 0, hindi)
+        } else if (local?.kind === 'save') {
+          answer = await latest.current.onSavePlace(signal)
+          if (signal.aborted) return
+        } else if (kept === 'unset') {
+          answer = 'You have not set that place yet. You can add it in Settings.'
+        } else if (kept) {
+          proposal = kept
+          answer = hindi ? `${kept.name} का रास्ता लगाऊँ? हाँ या नहीं बोलें।` : `Change your route to ${kept.name}? Say yes or no.`
         } else {
           if (Date.now() - previousAt > 120000 && previous.length) {
             previous = []
             history = []
-            markers.clearLayers()
+            clearMarkers()
           }
+          // Being tired is about stopping, so look for somewhere to do that.
+          const question = local?.kind === 'tired' ? 'Find a rest stop for a break nearby' : text
           let context = { ...latest.current.journey, journeyState: journeyState.current }
           if (!fix(context.position)) {
             const refreshed = await latest.current.journey.refreshLocation()
             if (refreshed) context = { ...context, position: refreshed }
           }
           const result = await session.ask({
-            text,
+            text: question,
             language,
             history,
             previous,
@@ -171,7 +275,7 @@ export function RoutiqAssist(props: Props) {
             if (!signal.aborted) setStatus('Listening')
             return
           }
-          answer = result.reply
+          answer = local?.kind === 'tired' ? `${hindi ? 'पहले सुरक्षित जगह पर रुकें।' : 'Please stop somewhere safe before you drive on.'} ${result.reply}` : result.reply
           if (result.journey) {
             journeyState.current = result.journey
             latest.current.syncJourney(result.journey, result.journey_route ?? null)
@@ -188,11 +292,11 @@ export function RoutiqAssist(props: Props) {
                 }
             latest.current.apply(result.journey_route, target)
             previous = []
-            markers.clearLayers()
+            clearMarkers()
           }
           if (result.tools.includes('nearby') && !result.places.length) {
             previous = []
-            markers.clearLayers()
+            clearMarkers()
           }
           if (result.places.length) {
             if (!previous.length || previous[0].name !== result.places[0].name) previousAt = Date.now()
@@ -204,27 +308,10 @@ export function RoutiqAssist(props: Props) {
         }
         last = answer
         setReply(answer)
-        const data = await request<TTSResponse>('/assist/tts', { method: 'POST',
-          body: JSON.stringify({ text: answer, language }), signal }, 25000)
-        if (signal.aborted) return
-        if (!data.audio_base64) throw new Error()
-        const bytes = Uint8Array.from(atob(data.audio_base64), c => c.charCodeAt(0))
-        const buffer = await output!.decodeAudioData(bytes.buffer)
-        if (signal.aborted) return
-        if (speechCheck) await speechCheck
-        if (signal.aborted) return
-        if (output!.state !== 'running') throw new Error()
-        source = output!.createBufferSource()
-        source.buffer = buffer
-        source.connect(output!.destination)
-        source.onended = () => {
-          if (!signal.aborted) { source = undefined; setStatus('Listening'); resetTimer() }
-        }
-        setStatus('Speaking')
-        source.start()
         if (proposal) pending = {target: proposal, route: journey.route, expires: Date.now() + 45000}
+        await say(answer, signal)
       } catch {
-        if (!signal.aborted) disconnect(answer ? answer + ' · Audio unavailable.' : 'Request failed. Route unchanged.')
+        if (!signal.aborted) disconnect('That did not work. Your route is unchanged.')
       }
     }
 
@@ -233,6 +320,11 @@ export function RoutiqAssist(props: Props) {
       onPartial: setHeard,
       onFinal: (text, lang) => {
         if (disposed) return
+        const speaking = source !== undefined || browserVoice || Date.now() - spokenUntil < 1500
+        if (text && speaking && isEcho(text, last)) {
+          releasePlayback()
+          return
+        }
         if (text) interrupt()
         releasePlayback()
         if (text) void respond(text, lang)
@@ -253,27 +345,40 @@ export function RoutiqAssist(props: Props) {
           setHeard('…')
         }
         if (event.kind === 'error') disconnect(event.error === 'not-allowed'
-          ? 'Allow microphone access on HTTPS or localhost.' : event.error || 'Microphone unavailable.')
+          ? 'Allow microphone access to talk to Routiq.' : event.error || 'Microphone unavailable.')
       },
     })
     resetTimer()
     void mic.start().then(ok => {
       if (disposed) return
-      if (!ok) { disconnect('Allow microphone access on HTTPS or localhost.'); return }
-      setStatus('Listening')
+      if (!ok) { disconnect('Allow microphone access to talk to Routiq.'); return }
       void session.connect()
+      ask.current = text => {
+        interrupt()
+        releasePlayback()
+        void respond(text, null)
+      }
+      const first = opening.current
+      opening.current = null
+      if (first) void respond(first, null)
+      else {
+        last = 'I’m listening. What’s up?'
+        setReply(last)
+        void say(last, turn.signal)
+      }
     }).catch(() => disconnect('Microphone unavailable.'))
     document.addEventListener('visibilitychange', background)
     window.addEventListener('offline', offline)
     window.addEventListener('pagehide', offline)
     return () => {
       disposed = true
+      ask.current = () => {}
       resumePlayback?.()
       clearTimeout(idle)
       interrupt()
       mic.stop()
       session.close()
-      markers.remove()
+      clearMarkers()
       void output.close()
       document.removeEventListener('visibilitychange', background)
       window.removeEventListener('offline', offline)
@@ -289,32 +394,64 @@ export function RoutiqAssist(props: Props) {
     }
   }, [blocked, active, setActive])
 
-  return <aside aria-label="Routiq Assist" className="absolute right-3 top-20 z-[1070] md:right-16 md:top-auto md:bottom-24">
-    {!open ? <button disabled={blocked} onClick={start}
-      className="flex items-center gap-2 rounded-full bg-blue-600 px-4 py-3 text-sm font-semibold text-white shadow-lg disabled:opacity-50">
-      <Mic size={17}/> Ask Routiq
-    </button> : <div className="w-[min(19rem,92vw)] rounded-2xl bg-slate-950/95 p-3 text-sm text-white shadow-xl">
-      <div className="flex items-center gap-2">
-        <div className="flex h-7 items-center gap-0.5 text-blue-400" aria-hidden>
-          {[.3,.6,.9,.5,1,.7,.4].map((h,i) => <i key={i}
-            className={'w-1 rounded-full bg-current transition-all ' + (active ? 'animate-pulse' : '')}
-            style={{height: 4 + h * (status === 'Speaking' ? 20 : active ? 5 + 18 * level : 0), animationDelay: i * 90 + 'ms'}}/>)}
-        </div>
-        <strong className="flex-1" role="status">{status}</strong>
-        {active ? <button aria-label="Mute" className="p-2" onClick={() => {setActive(false); setStatus('Muted')}}><MicOff size={18}/></button>
-          : <button disabled={blocked} aria-label={status === 'Muted' ? 'Unmute' : 'Reconnect'} className="p-2" onClick={start}>
-            {status === 'Muted' ? <Mic size={18}/> : <RefreshCw size={18}/>}</button>}
-        <button aria-label="Close Routiq Assist" className="p-2" onClick={() => {setOpen(false); setActive(false)}}><X size={18}/></button>
+  const { driving, wakeState } = props
+  const waiting = wakeState === 'listening' || wakeState === 'heard'
+  const round = 'flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full hover:bg-white/10'
+  return <aside aria-label="Routiq Assist"
+    className={driving ? 'absolute right-3 z-[1070] lg:right-8' : 'absolute right-3 top-[max(12px,env(safe-area-inset-top))] z-[1210] md:top-4 lg:right-8 lg:top-8'}
+    style={driving ? (open ? { top: driving.top } : { bottom: driving.bottom }) : undefined}>
+    {!open ? driving ? (
+      <button disabled={blocked} onClick={() => start()} aria-label={waiting ? 'Ask Routiq. Listening for Hey Routiq' : 'Ask Routiq'} title="Ask Routiq"
+        className="nav-btn relative disabled:opacity-50" style={{ background: 'var(--blue)', color: 'var(--on-accent)' }}>
+        <Mic size={22}/>
+        {waiting && <span className={`wake-dot ${wakeState === 'heard' ? 'wake-heard' : ''}`} />}
+      </button>
+    ) : (
+      <div className="flex items-center overflow-hidden rounded-full bg-[var(--blue)] text-[var(--on-accent)] shadow-lg">
+        <button disabled={blocked} onClick={() => start()}
+          className="flex min-h-[44px] cursor-pointer items-center gap-2 pl-4 pr-4 text-sm font-semibold active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50">
+          <span className="relative"><Mic size={17}/>{waiting && <span className={`wake-dot ${wakeState === 'heard' ? 'wake-heard' : ''}`} />}</span>
+          {wakeState === 'heard' ? 'Yes?' : waiting ? 'Say “Hey Routiq”' : 'Ask Routiq'}
+        </button>
+        {waiting && (
+          <button aria-label="Stop listening for Hey Routiq" title="Stop listening for Hey Routiq" onClick={() => setPreference('voiceMode', 'manual')}
+            className="flex h-11 w-11 cursor-pointer items-center justify-center border-l border-current/25"><MicOff size={16}/></button>
+        )}
       </div>
-      {heard && <p className="mt-1 line-clamp-2 text-blue-200">{heard}</p>}
-      {reply && <p className="mt-1 max-h-24 overflow-auto">{reply}</p>}
-      {!fix(props.journey.position) && <small className="text-amber-300">
-        {props.journey.geoStatus === 'denied' ? 'Location permission denied · name an area instead.'
-          : props.journey.geoStatus === 'timeout' ? 'GPS timed out · name an area instead.'
-          : props.journey.position ? 'GPS fix is stale · name an area instead.'
-          : props.journey.geoStatus === 'unknown' ? 'Waiting for GPS · name an area instead.'
-          : 'Location unavailable · name an area instead.'}
-      </small>}
-    </div>}
+    ) : (
+      <section ref={props.cardRef} className="w-[min(19rem,92vw)] rounded-2xl border border-white/10 bg-slate-950 p-3 text-sm text-white shadow-xl" aria-label="Talking to Routiq">
+        <div className="flex items-center gap-2">
+          <div className="flex h-7 items-center gap-0.5 text-blue-400" aria-hidden>
+            {[.3, .6, .9, .5, 1, .7, .4].map((h, i) => <i key={i}
+              className={`w-1 rounded-full bg-current transition-all ${active ? 'animate-pulse' : ''}`}
+              style={{ height: 4 + h * (status === 'Speaking' ? 20 : active ? 5 + 18 * level : 0), animationDelay: `${i * 90}ms` }} />)}
+          </div>
+          <strong className="flex-1" role="status">{LABEL[status] ?? status}</strong>
+          {active ? <button aria-label="Mute microphone" title="Mute microphone" className={round} onClick={() => {setActive(false); setStatus('Muted')}}><MicOff size={18}/></button>
+            : <button disabled={blocked} aria-label={status === 'Muted' ? 'Unmute microphone' : 'Reconnect'} className={round} onClick={() => start()}>
+              {status === 'Muted' ? <Mic size={18}/> : <RefreshCw size={18}/>}</button>}
+          <button aria-label="End conversation" title="End conversation" className={round} onClick={() => {setOpen(false); setActive(false)}}><X size={18}/></button>
+        </div>
+        {heard && <p className="mt-1 line-clamp-2 text-blue-200">{heard}</p>}
+        {reply && <p className="mt-1 max-h-24 overflow-auto" aria-live="polite">{reply}</p>}
+        {active && status !== 'Connecting' && !heard && (
+          <div className="scrollbar-hide -mx-3 mt-2 flex gap-2 overflow-x-auto px-3">
+            {QUICK.map(text => <button key={text} onClick={() => ask.current(text)} className="min-h-[44px] shrink-0 cursor-pointer rounded-xl bg-white/10 px-3 font-medium hover:bg-white/20">{text}</button>)}
+          </div>
+        )}
+        {!fix(props.journey.position) && <p className="mt-1 text-xs text-amber-300">No GPS. Answers use your planned route.</p>}
+      </section>
+    )}
   </aside>
+}
+
+const LABEL: Record<string, string> = { Connecting: 'Opening the microphone', Thinking: 'One moment', Disconnected: 'Stopped' }
+
+/** A place the driver saved, by name; "unset" for a home or work they never set. */
+function savedPlace(name: string): Target | 'unset' | null {
+  const wanted = name.toLowerCase().replace(/[.,!?]/g, '').replace(/^(the|my) /, '').replace(/ (please|now)$/, '').trim()
+  const { places } = memories()
+  const found = places.find(p => (wanted === 'home' || wanted === 'work') ? p.category === wanted : p.name.toLowerCase() === wanted)
+  if (found) return { name: found.name, lat: found.lat, lon: found.lon }
+  return wanted === 'home' || wanted === 'work' ? 'unset' : null
 }

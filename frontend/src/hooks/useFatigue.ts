@@ -116,6 +116,8 @@ export function useFatigue(onGoEmergency?: () => void) {
   const roadContextRef = useRef<RoadContext | null>(null)
   const managerRef = useRef<ConversationManager | null>(null)
   const modeRef = useRef<'live' | 'demo'>('live')
+  const deafUntilRef = useRef(0)
+  const wakeRef = useRef<((text: string) => boolean) | null>(null)
   const onEmergencyRef = useRef(onGoEmergency)
   onEmergencyRef.current = onGoEmergency
 
@@ -244,6 +246,15 @@ export function useFatigue(onGoEmergency?: () => void) {
       setAudioSupported(s.supported)
     })
     const offSpeech = t.onSpeech((e) => {
+      if (performance.now() < deafUntilRef.current && (e.finalText || e.interimText)) {
+        manager.onSpeechEvent({ kind: 'result', finalText: '' })
+        return
+      }
+      // "Hey Routiq" is for the assistant, not an answer to a check-in.
+      if (e.finalText && wakeRef.current?.(e.finalText)) {
+        manager.onSpeechEvent({ kind: 'result', finalText: '' })
+        return
+      }
       manager.onSpeechEvent({
         kind: e.kind,
         finalText: e.finalText,
@@ -299,6 +310,16 @@ export function useFatigue(onGoEmergency?: () => void) {
     manager.pause()
     transportRef.current?.stop()
   }, [manager])
+
+  /** Ignore what the microphone hears while navigation is speaking. */
+  const ignoreSpeech = useCallback((forMs: number) => {
+    deafUntilRef.current = performance.now() + forMs
+  }, [])
+
+  /** Called with everything the driver says; returns true when it took the words. */
+  const setWakeHandler = useCallback((handler: ((text: string) => boolean) | null) => {
+    wakeRef.current = handler
+  }, [])
 
   const pause = useCallback(() => manager.pause(), [manager])
   const resume = useCallback(() => manager.resume(), [manager])
@@ -406,6 +427,8 @@ export function useFatigue(onGoEmergency?: () => void) {
     start,
     stop,
     pause,
+    ignoreSpeech,
+    setWakeHandler,
     yieldMicrophone,
     resume,
     recover,

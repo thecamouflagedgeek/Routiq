@@ -1,42 +1,55 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  ArrowRight,
-  List,
-  MapPin,
-  MapPinned,
-  Pause,
-  Play,
-  Plus,
-  RotateCcw,
-  Route,
-  Square,
-  Thermometer,
-  X,
-} from "lucide-react";
-import L from "leaflet";
+import type { ReactNode } from "react";
+import { MapPin } from "lucide-react";
+import { LngLatBounds, type Map as MapLibreMap } from "maplibre-gl";
+import { BottomSheet, type SheetSnap } from "../components/BottomSheet";
+import { CriticalAlert } from "../components/CriticalAlert";
 import { HazardForm } from "../components/HazardForm";
-import { RoutiqAssist } from "../components/RoutiqAssist";
+import type { MemoryLayer } from "../components/map/MemoryMarkers";
 import { MapView } from "../components/map/MapView";
-import { DesktopColumnNav, type Page } from "../components/Navbar";
-import { PlaceAutocomplete } from "../components/PlaceAutocomplete";
-import { SavedPlaces } from "../components/SavedPlaces";
-import { SegmentPanel } from "../components/SegmentPanel";
-import { RiskBadge, SectionLabel } from "../components/ui";
-import {
-  DEFAULT_END,
-  DEFAULT_START,
-  HAZARD_TYPES,
-  RISK_META,
-  SEVERITY_META,
-} from "../config";
+import type { Track } from "../components/map/RouteLayers";
+import { ItemCard } from "../components/memories/ItemCard";
+import { JourneyEditor } from "../components/memories/JourneyEditor";
+import { JourneySummary } from "../components/memories/JourneySummary";
+import { isSelected, type MapItem } from "../components/memories/mapItem";
+import { MemoriesView, type MemoryFilter } from "../components/memories/MemoriesView";
+import { PlaceEditor } from "../components/memories/PlaceEditor";
+import { SuggestionCard } from "../components/memories/SuggestionCard";
+import type { CameraMode, Insets, MapNavigation, Orientation } from "../components/map/mapTypes";
+import { AvatarPicker } from "../components/navigation/AvatarPicker";
+import { NavAlert, NavBanner, type HazardAhead } from "../components/navigation/NavBanner";
+import { NavControls, RecenterButton } from "../components/navigation/NavControls";
+import { NavPanel } from "../components/navigation/NavPanel";
+import { NavSearch } from "../components/navigation/NavSearch";
+import { Wordmark } from "../components/Navbar";
+import { PlanningContent } from "../components/PlanningContent";
+import { RouteBreakdown, SegmentPanel } from "../components/SegmentPanel";
+import { RoutiqAssist } from "../components/RoutiqAssist";
+import { Button, Modal } from "../components/ui";
+import { DEFAULT_END, DEFAULT_START, RISK_META } from "../config";
+import { useEdges } from "../hooks/useEdges";
 import { useFatigue } from "../hooks/useFatigue";
 import { useGeolocation, type GeoPosition } from "../hooks/useGeolocation";
+import { useJourneyRecorder } from "../hooks/useJourneyRecorder";
+import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useNavigation, type NavMode } from "../hooks/useNavigation";
+import { useNavVoice } from "../hooks/useNavVoice";
+import { usePlaceSuggestions } from "../hooks/usePlaceSuggestions";
 import { useSimulation } from "../hooks/useSimulation";
-import { api } from "../services/api";
+import { useWakeLock } from "../hooks/useWakeLock";
+import { useWakeWord } from "../hooks/useWakeWord";
+import { loadAvatar, saveAvatar } from "../lib/avatars";
+import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../lib/geo";
+import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
+import { buildRouteLine, projectOnRoute, type NavFix } from "../lib/navigation";
+import { afterWakePhrase } from "../lib/wakePhrase";
+import { roadAt, warningLabel } from "../lib/warnings";
+import { api, friendlyError } from "../services/api";
+import { memories as currentMemories, saveJourney, savePlace, useMemories } from "../services/memoryStore";
+import { recordPlaceVisit } from "../services/places";
+import { preferences, usePreferences } from "../services/preferences";
 import type {
   Hazard,
-  HazardType,
   JourneyState,
   Place,
   RiskLevel,
@@ -44,8 +57,11 @@ import type {
   RouteResponse,
   Segment,
 } from "../types";
+import { RoutePlanner, type RouteField } from "./RoutePlanner";
 
-type PickMode = "start" | "end" | "hazard" | null;
+type PickMode = RouteField | "hazard" | "save" | null;
+
+const JOURNEY_KEY = "roadsafe.activeJourney";
 
 interface StoredJourney {
   state: JourneyState
@@ -54,7 +70,7 @@ interface StoredJourney {
 
 function readStoredJourney(): StoredJourney | null {
   try {
-    const raw = localStorage.getItem("roadsafe.activeJourney")
+    const raw = localStorage.getItem(JOURNEY_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as StoredJourney | JourneyState
     const state = (parsed as { state?: JourneyState }).state ?? (parsed as JourneyState)
@@ -66,372 +82,135 @@ function readStoredJourney(): StoredJourney | null {
   }
 }
 
-/* ------------------------------------------------------------------ *
- * Mockup palette (reference design)
- * ------------------------------------------------------------------ */
-const C = {
-  sidebar: "#14171f",
-  card: "#1a1e27",
-  pill: "#1e222b",
-  border: "rgba(255,255,255,0.08)",
-  borderStrong: "rgba(255,255,255,0.12)",
-  text: "#ffffff",
-  muted: "#8b93a3",
-  faint: "#5d6472",
-  orange: "#ff6600",
-  blue: "#3b82f6",
-  purple: "#8b5cf6",
-  yellow: "#facc15",
-};
-
-/** Great-circle distance in metres between two [lat, lon] points. */
-function distanceM(
-  a: { lat: number; lon: number } | [number, number],
-  b: { lat: number; lon: number } | [number, number],
-): number {
-  const [lat1, lon1] = Array.isArray(a) ? a : [a.lat, a.lon];
-  const [lat2, lon2] = Array.isArray(b) ? b : [b.lat, b.lon];
-  const R = 6371000;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const h =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
-}
-
-function formatDistance(m: number): string {
-  return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
-}
-
-function hazardTypeLabel(type: HazardType): string {
-  return HAZARD_TYPES.find((t) => t.value === type)?.label ?? type;
-}
-
-/** Show the demo hazard popup once the vehicle gets this close to a hazard. */
+/** Announce a hazard once the vehicle is this close to it. */
 const HAZARD_PROXIMITY_M = 500;
+const ALERT_MS = 7000;
+/** Resting height of the planning sheet on phones, as a share of the screen. */
+const SHEET_HALF = 0.56;
+/** Further than this from the route, the driver is asked before navigation starts. */
+const START_NEAR_M = 150;
+/** Wait between attempts to find a new route after leaving the old one. */
+const REROUTE_EVERY_MS = 15000;
+/** Real driving is viewed close up; the sped-up demo needs more road in view. */
+const NAV_ZOOM = { live: 16.8, demo: 15.4 } as const;
 
-/* ================================================================== *
- *  Pre-drive planning content (shared by the desktop sidebar and the
- *  mobile bottom sheet so both stay pixel-identical)
- * ================================================================== */
-function PlanningContent({
-  start,
-  end,
-  route,
-  loading,
-  hazards,
-  compact,
-  onStartSelect,
-  onEndSelect,
-  onUseMyLocation,
-  onPickOnMap,
-  pickingStart,
-  pickingEnd,
-  onStartDemo,
-  onToggleSegments,
-  onReportHazard,
-  onSelectSavedPlace,
-}: {
-  start: Place | null;
-  end: Place | null;
-  route: RouteResponse | null;
-  loading: boolean;
-  hazards: Hazard[];
-  compact?: boolean;
-  onStartSelect: (p: Place) => void;
-  onEndSelect: (p: Place) => void;
-  onUseMyLocation: (which: "start" | "end") => void;
-  onPickOnMap: (which: "start" | "end") => void;
-  pickingStart: boolean;
-  pickingEnd: boolean;
-  onStartDemo: () => void;
-  onToggleSegments: () => void;
-  onReportHazard: () => void;
-  onSelectSavedPlace: (p: Place) => void;
-}) {
-  const [showSafety, setShowSafety] = useState(false);
+type StartIssue = { kind: "no-gps"; text: string } | { kind: "far"; distance: number; lat: number; lon: number };
 
-  const riskColor = route ? RISK_META[route.overall_risk].color : C.yellow;
-  const riskLabel = route ? RISK_META[route.overall_risk].label : "MODERATE";
-  const temp =
-    route?.weather?.temp_c != null ? `${route.weather.temp_c.toFixed(1)}°C` : null;
-
-  return (
-    <div className="space-y-3 md:space-y-3.5">
-      {/* 1. Hero */}
-      <div>
-        <h1
-          className={
-            compact
-              ? "text-lg font-black leading-[1.15] tracking-tight text-white"
-              : "text-[26px] font-black leading-[1.12] tracking-tight text-white"
-          }
-        >
-          Know the road.
-          <br />
-          <span style={{ color: C.orange }}>Before you drive it.</span>
-        </h1>
-        <p className="mt-1 text-[11px] font-medium leading-relaxed md:mt-1.5 md:text-xs" style={{ color: C.muted }}>
-          Live hazard alerts and drowsiness monitoring for your route.
-        </p>
-      </div>
-
-      {/* 2. START DEMO DRIVE */}
-      {route && (
-        <button
-          onClick={onStartDemo}
-          disabled={loading}
-          className="flex w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl py-3 text-sm font-black text-white transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-50 md:gap-3 md:py-3.5"
-          style={{
-            background: C.orange,
-            boxShadow: "0 8px 24px rgba(255,102,0,0.35)",
-          }}
-        >
-          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-white/20">
-            <Play size={13} fill="white" />
-          </span>
-          START DEMO DRIVE
-        </button>
-      )}
-
-      {/* 3. Route summary card */}
-      <div
-        className="rounded-2xl p-3 md:p-4"
-        style={{ background: C.card, border: `1px solid ${C.border}` }}
-      >
-        {/* top row — Best Route + temperature */}
-        <div className="flex items-center justify-between">
-          <span className="flex items-center gap-2 text-sm font-bold text-white">
-            <span
-              className="flex h-6 w-6 items-center justify-center rounded-md"
-              style={{ background: "rgba(59,130,246,0.16)" }}
-            >
-              <Route size={14} style={{ color: C.blue }} />
-            </span>
-            Best Route
-          </span>
-          {temp && (
-            <span className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: C.muted }}>
-              <Thermometer size={13} />
-              {temp}
-            </span>
-          )}
-        </div>
-
-        {/* stats */}
-        <div className="mt-2.5 grid grid-cols-2 gap-2.5 md:mt-3.5 md:gap-3">
-          <div>
-            <div
-              className="text-[10px] font-extrabold uppercase tracking-[0.14em]"
-              style={{ color: C.faint }}
-            >
-              Estimated time
-            </div>
-            <div className="mt-0.5 text-xl font-black leading-none text-white md:text-2xl">
-              {route ? `${route.duration_min.toFixed(1)} min` : "--"}
-            </div>
-          </div>
-          <div>
-            <div
-              className="text-[10px] font-extrabold uppercase tracking-[0.14em]"
-              style={{ color: C.faint }}
-            >
-              Distance
-            </div>
-            <div className="mt-0.5 text-xl font-black leading-none text-white md:text-2xl">
-              {route ? `${route.distance_km.toFixed(1)} km` : "--"}
-            </div>
-          </div>
-        </div>
-
-        {/* sub row */}
-        <div className="mt-2 flex items-center justify-between text-[11px] font-medium md:mt-3" style={{ color: C.muted }}>
-          <span>
-            {route ? `Fastest route · ${route.segments.length} segments` : "Planning a safer route…"}
-          </span>
-          {route && (
-            <button
-              onClick={() => setShowSafety((v) => !v)}
-              className="cursor-pointer font-bold transition-colors hover:text-white"
-              style={{ color: C.muted }}
-            >
-              Safety Score
-            </button>
-          )}
-        </div>
-
-        {showSafety && route && (
-          <div
-            className="mt-2 flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-bold"
-            style={{
-              background: "rgba(255,102,0,0.10)",
-              color: C.orange,
-              border: "1px solid rgba(255,102,0,0.25)",
-            }}
-          >
-            <span>Route safety rating</span>
-            <span className="text-sm font-black">
-              {route.overall_score}/100
-            </span>
-          </div>
-        )}
-
-        {/* bottom row — risk + details */}
-        <div
-          className="mt-2.5 flex items-center justify-between border-t pt-2.5 md:mt-3 md:pt-3"
-          style={{ borderColor: "rgba(255,255,255,0.07)" }}
-        >
-          <span className="flex items-center gap-1.5 text-xs font-black tracking-wide" style={{ color: riskColor }}>
-            <span className="h-2 w-2 rounded-full" style={{ background: riskColor }} />
-            {riskLabel}
-          </span>
-          <button
-            onClick={onToggleSegments}
-            className="flex cursor-pointer items-center gap-1 text-xs font-bold transition-colors"
-            style={{ color: "#c7ccd6" }}
-          >
-            Details
-            <ArrowRight size={13} />
-          </button>
-        </div>
-      </div>
-
-      {/* 4. Location inputs */}
-      <div className="space-y-2 md:space-y-2.5">
-        <PlaceAutocomplete
-          value={start}
-          placeholder="Start — e.g. Bandra West"
-          variant="start"
-          onSelect={onStartSelect}
-          onUseMyLocation={() => onUseMyLocation("start")}
-          onPickOnMap={() => onPickOnMap("start")}
-          picking={pickingStart}
-        />
-        <PlaceAutocomplete
-          value={end}
-          placeholder="Destination — e.g. Malad West"
-          variant="end"
-          onSelect={onEndSelect}
-          onUseMyLocation={() => onUseMyLocation("end")}
-          onPickOnMap={() => onPickOnMap("end")}
-          picking={pickingEnd}
-        />
-      </div>
-
-      {/* 5. Saved places */}
-      <SavedPlaces onSelectPlace={onSelectSavedPlace} />
-
-      {/* 6. Live road hazards */}
-      {hazards.length > 0 && (
-        <div
-          className="rounded-2xl p-3 md:p-3.5"
-          style={{ background: C.card, border: `1px solid ${C.border}` }}
-        >
-          <div className="mb-2 flex items-center justify-between">
-            <span
-              className="text-[10px] font-extrabold uppercase tracking-widest"
-              style={{ color: C.faint }}
-            >
-              Live road hazards
-            </span>
-            <button
-              onClick={onReportHazard}
-              className="flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition-colors hover:opacity-80"
-              style={{
-                background: C.pill,
-                color: "#c7ccd6",
-                border: `1px solid ${C.border}`,
-              }}
-            >
-              <Plus size={12} /> Report
-            </button>
-          </div>
-          <ul className="space-y-1.5">
-            {hazards.slice(0, 3).map((h) => (
-              <li
-                key={h.id}
-                className="flex items-center justify-between gap-2 text-xs"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: SEVERITY_META[h.severity].color }}
-                  />
-                  <span className="truncate font-semibold text-white">
-                    {h.description}
-                  </span>
-                  {h.source === "user" && (
-                    <span
-                      className="rounded px-1.5 py-0.5 text-[9px] font-extrabold text-white"
-                      style={{ background: C.text }}
-                    >
-                      YOU
-                    </span>
-                  )}
-                </span>
-                <span
-                  className="shrink-0 text-[10px] font-medium"
-                  style={{ color: C.faint }}
-                >
-                  {h.distance_m != null ? `${Math.round(h.distance_m)} m` : ""}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </div>
-  );
+/** Load the hazards in a circle that covers the whole route. */
+function fetchRouteHazards(route: RouteResponse): Promise<Hazard[]> {
+  const box = new LngLatBounds();
+  for (const [lat, lon] of route.geometry) box.extend([lon, lat]);
+  const center = box.getCenter();
+  const corner = box.getNorthEast();
+  const radius = distanceM([center.lat, center.lng], [corner.lat, corner.lng]) + 400;
+  return api.getHazards(center.lat, center.lng, Math.ceil(Math.min(radius, 50000)), 60);
 }
 
-/* ================================================================== */
+/** A named place for coordinates; the coordinates stay usable without a name. */
+async function placeAt(lat: number, lon: number, fallbackName: string): Promise<Place> {
+  let name = fallbackName;
+  let address = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+  try {
+    const found = await api.reverseGeocode(lat, lon);
+    name = found.name || name;
+    address = found.formattedAddress || address;
+  } catch {
+    // Offline or unknown spot: keep the fallback.
+  }
+  return { label: name, name, sublabel: address, formattedAddress: address, lat, lon, city: "" };
+}
+
+function pointPlace(point: [number, number] | RouteResponse["start"], label: string): Place {
+  return { label, name: label, sublabel: "", lat: point[0], lon: point[1], city: "" };
+}
+
 export function Dashboard({
-  initialReport = false,
-  dark,
   onOpenEmergency,
-  onNavigate,
-  onToggleDark,
-  showPlanning = false,
+  reportOpen,
+  onOpenReport,
+  onCloseReport,
+  memoriesOpen,
+  onOpenMemories,
+  onCloseMemories,
+  dark,
+  nav,
+  onDockHiddenChange,
 }: {
   onOpenEmergency: () => void;
-  onNavigate: (p: Page) => void;
-  onToggleDark: () => void;
-  initialReport?: boolean;
-  dark?: boolean;
-  showPlanning?: boolean;
+  reportOpen: boolean;
+  onOpenReport: () => void;
+  onCloseReport: () => void;
+  /** The memories view, opened from the navigation bar or from settings. */
+  memoriesOpen: MemoryFilter | null;
+  onOpenMemories: (filter: MemoryFilter) => void;
+  onCloseMemories: () => void;
+  dark: boolean;
+  /** Navigation bar shown under the map on large screens. */
+  nav: ReactNode;
+  onDockHiddenChange: (hidden: boolean) => void;
 }) {
+  const wide = useMediaQuery("(min-width: 768px)");
+  const desktop = useMediaQuery("(min-width: 1024px)");
+  // While driving, a sideways phone has room beside the map but not above it.
+  const sideways = useMediaQuery("(orientation: landscape) and (max-height: 500px)");
+
   const [start, setStart] = useState<Place | null>(DEFAULT_START);
   const [end, setEnd] = useState<Place | null>(DEFAULT_END);
   const [route, setRoute] = useState<RouteResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [selected, setSelected] = useState<Segment | null>(null);
+  const [routeError, setRouteError] = useState<string | null>(null);
   const [hazards, setHazards] = useState<Hazard[]>([]);
-  const [showList, setShowList] = useState(false);
+
+  // The planner edits a draft, so backing out leaves the current route alone.
+  const [draft, setDraft] = useState<{ start: Place | null; end: Place | null }>({ start: null, end: null });
+  const [plannerOpen, setPlannerOpen] = useState(false);
+  const [plannerField, setPlannerField] = useState<RouteField>("end");
+  const [snap, setSnap] = useState<SheetSnap>("half");
+
+  const [selected, setSelected] = useState<Segment | null>(null);
+  const [fromBreakdown, setFromBreakdown] = useState(false);
+  const [showBreakdown, setShowBreakdown] = useState(false);
   const [pickMode, setPickMode] = useState<PickMode>(null);
-  const [reportOpen, setReportOpen] = useState(false);
-  const [reportLocation, setReportLocation] = useState<{
-    lat: number;
-    lon: number;
-  } | null>(null);
-  const [reportPreset, setReportPreset] = useState<
-    { type?: HazardType } | undefined
-  >(undefined);
+  const [reportLocation, setReportLocation] = useState<{ lat: number; lon: number } | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [riskAlert, setRiskAlert] = useState<Segment | null>(null);
-  const [hazardAlert, setHazardAlert] = useState<{
-    hazard: Hazard;
-    distance_m: number;
-  } | null>(null);
+  const [hazardAlert, setHazardAlert] = useState<HazardAhead | null>(null);
   const [activeJourney, setActiveJourney] = useState<StoredJourney | null>(null);
   const [journeyError, setJourneyError] = useState<string | null>(null);
-  // Hazard ids that already fired their proximity popup this drive.
+  const [map, setMap] = useState<MapLibreMap | null>(null);
+  const [options, setOptions] = useState<RouteResponse[]>([]);
+
+  // ── navigation state ──
+  const [navMode, setNavMode] = useState<NavMode | null>(null);
+  const [camera, setCamera] = useState<CameraMode>("follow");
+  const [orientation, setOrientation] = useState<Orientation>("heading");
+  const [avatar, setAvatar] = useState(loadAvatar);
+  const [choosingAvatar, setChoosingAvatar] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [confirmExit, setConfirmExit] = useState(false);
+  const [stop, setStop] = useState<Place | null>(null);
+  const [rerouting, setRerouting] = useState(false);
+  const [navError, setNavError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [startIssue, setStartIssue] = useState<StartIssue | null>(null);
+
+  // ── saved places and memories ──
+  const prefs = usePreferences();
+  const { places, visits, journeys, photos } = useMemories();
+  const [item, setItem] = useState<MapItem | null>(null);
+  const [editingPlace, setEditingPlace] = useState<{ place: SavedPlace; mode: "new" | "edit" | "known" } | null>(null);
+  const [editingJourney, setEditingJourney] = useState<Journey | null>(null);
+  const [finished, setFinished] = useState<Journey | null>(null);
+  const [toast, setToast] = useState<{ text: string; show: MapItem } | null>(null);
+  const [wake, setWake] = useState<{ id: number; command: string } | null>(null);
+  /** Sleep Drive runs only when the driver asked for it, here or in Settings. */
+  const [sleepOn, setSleepOn] = useState(false);
+
   const alertedHazardIdsRef = useRef<Set<string>>(new Set());
-  const mapRef = useRef<L.Map | null>(null);
+  const requestRef = useRef(0);
   const geo = useGeolocation();
-  const { position: geoPosition, status: geoStatus, getPosition: getGeoPosition } = geo;
+  const { error: geoError, position: geoPosition, status: geoStatus, getPosition } = geo;
 
   // last segment's risk level, to detect route colour changes mid-drive
   const prevRiskRef = useRef<RiskLevel | null>(null);
@@ -477,112 +256,171 @@ export function Dashboard({
   }, []);
 
   // ── simulation ──────────────────────────────────────────────────────────
-  const {
-    sim,
-    start: simStart,
-    pause: simPause,
-    resume: simResume,
-    reset: simReset,
-  } = useSimulation(route);
-  const isSimulating = sim.phase === "running" || sim.phase === "paused";
+  const { sim, start: simStart, pause: simPause, resume: simResume, reset: simReset } = useSimulation(route);
+  const cumulative = useMemo(() => (route ? cumulativeM(route.geometry) : [0]), [route]);
+  const routeHazards = useMemo(
+    () => (route ? hazardsAlongRoute(hazards, route.geometry, cumulative) : []),
+    [route, hazards, cumulative],
+  );
+  // A driver's own report stays visible even when it is off this route.
+  const mapHazards = useMemo(() => {
+    const onRoute = new Set(routeHazards.map((h) => h.id));
+    return hazards.filter((h) => onRoute.has(h.id) || h.source === "user");
+  }, [hazards, routeHazards]);
 
-  /** Nearest hazard to the moving vehicle marker (driving banner + popup). */
-  const nextHazard = useMemo(() => {
-    if (!isSimulating || !sim.position || hazards.length === 0) return null;
-    let best: Hazard | null = null;
-    let bestDist = Infinity;
-    for (const h of hazards) {
-      const d = distanceM(sim.position, h);
-      if (d < bestDist) {
-        bestDist = d;
-        best = h;
-      }
+  // ── navigation ──────────────────────────────────────────────────────────
+  // The demo feeds the same code as the phone's GPS, so both behave alike.
+  const fix = useMemo<NavFix | null>(() => {
+    if (navMode === "demo") {
+      return sim.position
+        ? { lat: sim.position[0], lon: sim.position[1], speed: sim.speed, timestamp: Date.now() }
+        : null;
     }
-    return best ? { hazard: best, distance_m: bestDist } : null;
-  }, [isSimulating, sim.position, hazards]);
+    return geoPosition ? { ...geoPosition, timestamp: geoPosition.timestamp ?? Date.now() } : null;
+  }, [navMode, sim.position, sim.speed, geoPosition]);
+  const trip = useNavigation({ route, cumulative, mode: navMode, fix });
+  const { progress: navProgress, clearOffRoute } = trip;
 
-  const etaMin = route
-    ? Math.max(0, route.duration_min * (1 - sim.progress))
-    : null;
-  const speedKmh =
-    sim.phase === "running" && route && route.duration_min > 0
-      ? route.distance_km / (route.duration_min / 60)
-      : 0;
+  const drivePhase = !navMode
+    ? "idle"
+    : trip.arrived
+      ? "finished"
+      : navMode === "demo" && sim.phase === "paused"
+        ? "paused"
+        : "running";
+  const isDriving = drivePhase === "running" || drivePhase === "paused";
+  const drivenM = navProgress?.along_m ?? 0;
+  const currentSegment = navProgress?.segment ?? null;
+  useWakeLock(isDriving);
 
+  /** Nearest hazard still in front of the vehicle. */
+  const nextHazard = useMemo<HazardAhead | null>(() => {
+    if (!isDriving) return null;
+    const hazard = routeHazards.find((h) => h.along_m > drivenM);
+    return hazard ? { hazard, distance_m: hazard.along_m - drivenM } : null;
+  }, [isDriving, routeHazards, drivenM]);
 
-  // ── risk ping: as soon as the route colour changes (new segment risk
-  // level), fire a popup + notification showing that road's score ──────
+  // Ping when the road's risk level changes mid-drive.
   useEffect(() => {
-    if (!isSimulating) {
+    if (!isDriving) {
       prevRiskRef.current = null;
       return;
     }
-    const seg = sim.currentSegment;
+    const seg = currentSegment;
     if (!seg) return;
     if (prevRiskRef.current != null && seg.risk_level !== prevRiskRef.current) {
       setRiskAlert(seg);
       playPing();
     }
     prevRiskRef.current = seg.risk_level;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally reacts only when the segment id changes
-  }, [sim.currentSegment?.id, sim.phase, isSimulating, playPing]);
+  }, [currentSegment, isDriving, playPing]);
 
-  // auto-dismiss the risk popup after 7s
   useEffect(() => {
-    if (!riskAlert) return;
-    const t = setTimeout(() => setRiskAlert(null), 7000);
+    // A hazard alert covers this one; the clock starts once it is visible.
+    if (!riskAlert || hazardAlert) return;
+    const t = setTimeout(() => setRiskAlert(null), ALERT_MS);
     return () => clearTimeout(t);
-  }, [riskAlert]);
+  }, [riskAlert, hazardAlert]);
 
-  // ── hazard proximity popup: fires once per hazard when the moving
-  // vehicle marker first gets within HAZARD_PROXIMITY_M of it ───────────
+  // Announce each hazard once, as the vehicle approaches it.
   useEffect(() => {
-    if (!isSimulating || !sim.position) return;
-    let nearest: { hazard: Hazard; distance_m: number } | null = null;
-    for (const h of hazards) {
-      if (alertedHazardIdsRef.current.has(h.id)) continue;
-      const d = distanceM(sim.position, h);
-      if (d <= HAZARD_PROXIMITY_M && (!nearest || d < nearest.distance_m)) {
-        nearest = { hazard: h, distance_m: d };
-      }
-    }
-    if (nearest) {
-      alertedHazardIdsRef.current.add(nearest.hazard.id);
-      setHazardAlert(nearest);
-      playPing();
-    }
-  }, [isSimulating, sim.position, hazards, playPing]);
+    if (!nextHazard || nextHazard.distance_m > HAZARD_PROXIMITY_M) return;
+    if (alertedHazardIdsRef.current.has(nextHazard.hazard.id)) return;
+    alertedHazardIdsRef.current.add(nextHazard.hazard.id);
+    if (nextHazard.hazard.severity === "low") return; // the sign on the map is enough
+    setHazardAlert(nextHazard);
+    playPing();
+  }, [nextHazard, playPing]);
 
-  // auto-dismiss the hazard popup after 7s
   useEffect(() => {
     if (!hazardAlert) return;
-    const t = setTimeout(() => setHazardAlert(null), 7000);
+    const t = setTimeout(() => setHazardAlert(null), ALERT_MS);
     return () => clearTimeout(t);
   }, [hazardAlert]);
 
-  // clear the popups when the drive ends
   useEffect(() => {
-    if (sim.phase === "finished" || sim.phase === "idle") {
+    if (drivePhase === "finished" || drivePhase === "idle") {
       setRiskAlert(null);
       setHazardAlert(null);
     }
-  }, [sim.phase]);
+  }, [drivePhase]);
 
-  // ── fatigue (Sleep Drive running in background during sim) ───────────────
+  // ── fatigue (Sleep Drive runs in the background during a drive) ──────────
   const fatigue = useFatigue(onOpenEmergency);
-  const setRoadContext = fatigue.setRoadContext;
   const {
     phase: fatiguePhase,
     start: startFatigue,
     stop: stopFatigue,
+    recover: recoverFatigue,
     yieldMicrophone,
     resume: resumeFatigue,
+    ignoreSpeech,
+    setWakeHandler,
+    setRoadContext,
   } = fatigue;
   const [assisting, setAssisting] = useState(false);
-  const safetyPriority = fatigue.phase === "alert" ||
+  const safetyPriority =
+    fatiguePhase === "alert" ||
     ["ELEVATED", "HIGH_CONCERN"].includes(fatigue.driver.state) ||
     riskAlert?.risk_level === "CRITICAL";
   const resumeSleep = useRef(false);
+  const navRequest = useRef(0);
+  const restartDemo = useRef(false);
+
+  const voice = useNavVoice({
+    routeKey: route,
+    progress: navProgress,
+    active: drivePhase === "running" && fatiguePhase !== "alert",
+    arrived: drivePhase === "finished",
+    busy: fatigue.speaking || assisting,
+    fallbackSpeed: 8,
+    onSpeak: ignoreSpeech,
+  });
+
+  const { announce } = voice;
+  useEffect(() => {
+    if (!hazardAlert || !["high", "critical"].includes(hazardAlert.hazard.severity)) return;
+    announce(`${warningLabel(hazardAlert.hazard)} in ${formatDistance(hazardAlert.distance_m)}.`);
+  }, [hazardAlert, announce]);
+
+  const recorder = useJourneyRecorder(navProgress, routeHazards);
+  const lastTrip = useRef({ start, end, route });
+  useEffect(() => { lastTrip.current = { start, end, route } });
+  const { begin: beginRecording, finish: finishRecording } = recorder;
+  useEffect(() => {
+    const { start: from, route: along } = lastTrip.current;
+    if (navMode && along) beginRecording(navMode === "demo", from, along);
+  }, [navMode, beginRecording]);
+  useEffect(() => {
+    const { end: to, route: along } = lastTrip.current;
+    if (drivePhase !== "finished" || !along) return;
+    const journey = finishRecording(to, along);
+    if (!journey) return;
+    setFinished(journey);
+    if (preferences().journeyHistory && !journey.demo) {
+      saveJourney(journey).catch((error) => console.warn("journey not kept", error));
+    }
+  }, [drivePhase, finishRecording]);
+
+  const endDrive = useCallback(() => {
+    navRequest.current++;
+    setNavMode(null);
+    setCamera("follow");
+    setOrientation("heading");
+    setStop(null);
+    setRerouting(false);
+    setNavError(null);
+    setNotice(null);
+    setConfirmExit(false);
+    setSearching(false);
+    setChoosingAvatar(false);
+    simReset();
+    stopFatigue();
+    setFinished(null);
+    setItem(null);
+    alertedHazardIdsRef.current.clear();
+  }, [simReset, stopFatigue]);
+
   const assistLocationRequest = useRef<Promise<GeoPosition | null> | null>(null);
   const lastAssistLocationRequest = useRef(0);
 
@@ -595,7 +433,7 @@ export function Dashboard({
       return Promise.resolve(geoPosition);
     }
     lastAssistLocationRequest.current = Date.now();
-    const request = getGeoPosition();
+    const request = getPosition();
     assistLocationRequest.current = request;
     void request.then(
       () => {
@@ -606,41 +444,72 @@ export function Dashboard({
       },
     );
     return request;
-  }, [getGeoPosition, geoPosition, geoStatus]);
-
-  /** End the demo drive: reset the simulation and stop fatigue monitoring. */
-  const handleEndDrive = useCallback(() => {
-    simReset();
-    fatigue.stop();
-    setRiskAlert(null);
-    setHazardAlert(null);
-    alertedHazardIdsRef.current.clear();
-  }, [simReset, fatigue]);
+  }, [getPosition, geoPosition, geoStatus]);
 
   useEffect(() => {
-    if (!assisting) return;
-    const age = Date.now() - (geoPosition?.timestamp ?? 0);
-    if (age < 0 || age > 30000) void refreshAssistLocation();
-  }, [assisting, geoPosition, refreshAssistLocation]);
+    if (!assisting || geoError) return;
+    const refresh = () => {
+      if (Date.now() - (geoPosition?.timestamp ?? 0) > 30000) void refreshAssistLocation();
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 10000);
+    return () => window.clearInterval(timer);
+  }, [assisting, geoError, geoPosition, refreshAssistLocation]);
+
   useEffect(() => {
     if (assisting && !safetyPriority && fatiguePhase !== "idle" && fatiguePhase !== "paused") {
       resumeSleep.current = true;
       yieldMicrophone();
     } else if ((!assisting || safetyPriority) && resumeSleep.current) {
       resumeSleep.current = false;
-      if (fatiguePhase === "paused" && isSimulating) resumeFatigue();
+      if (fatiguePhase === "paused" && isDriving) resumeFatigue();
     }
-  }, [assisting, safetyPriority, isSimulating, fatiguePhase, yieldMicrophone, resumeFatigue]);
+  }, [assisting, safetyPriority, isDriving, fatiguePhase, yieldMicrophone, resumeFatigue]);
 
-  // auto-start/stop fatigue with simulation
   useEffect(() => {
-    if (sim.phase === "running" && fatiguePhase === "idle" && !assisting) {
-      startFatigue();
-    }
-    if (sim.phase === "idle" && fatiguePhase !== "idle") {
+    if (sleepOn && drivePhase === "running" && fatiguePhase === "idle" && !assisting) startFatigue();
+    if ((!sleepOn || drivePhase === "idle" || drivePhase === "finished") && fatiguePhase !== "idle") {
+      resumeSleep.current = false;
       stopFatigue();
     }
-  }, [sim.phase, assisting, fatiguePhase, startFatigue, stopFatigue]);
+  }, [sleepOn, drivePhase, assisting, fatiguePhase, startFatigue, stopFatigue]);
+
+  // ── "Hey Routiq" ──
+  const canWake = prefs.voiceMode === "wake" && !assisting && !safetyPriority && (navMode === null || (isDriving && prefs.drivingAssistant));
+  const wakeCount = useRef(0);
+  const onWake = useCallback((command: string) => {
+    ensureAudio();
+    playPing();
+    setWake({ id: ++wakeCount.current, command });
+  }, [ensureAudio, playPing]);
+  // Sleep Drive holds the microphone while it runs, so it passes the phrase on.
+  const sleepListening = fatiguePhase !== "idle" && fatiguePhase !== "paused";
+  const wakeState = useWakeWord(canWake && !sleepListening, onWake);
+  useEffect(() => {
+    setWakeHandler(canWake ? (text) => {
+      const command = afterWakePhrase(text);
+      if (command === null) return false;
+      onWake(command);
+      return true;
+    } : null);
+    return () => setWakeHandler(null);
+  }, [canWake, onWake, setWakeHandler]);
+
+  const { suggestion, dismiss: dismissSuggestion } = usePlaceSuggestions({
+    enabled: prefs.placeSuggestions && !geoError,
+    position: geoPosition,
+    driving: navMode === "live" && drivePhase !== "finished",
+    getPosition,
+  });
+
+  // A critical fatigue alert asks the driver to stop, so the demo car stops too.
+  useEffect(() => {
+    if (fatiguePhase === "alert" && sim.phase === "running") simPause();
+  }, [fatiguePhase, sim.phase, simPause]);
+
+  const driveShare = navProgress
+    ? Math.max(0, Math.min(1, drivenM / Math.max(1, cumulative[cumulative.length - 1])))
+    : 0;
 
   // Give the in-drive assistant the live route + position context so
   // "near me / on my route" place search, road-safety replies and journey
@@ -656,18 +525,10 @@ export function Dashboard({
       }
       return;
     }
-    const simActive =
-      sim.phase === "running" ||
-      sim.phase === "paused" ||
-      sim.phase === "finished";
-    const progress = simActive
-      ? Math.max(0, Math.min(1, sim.progress || 0))
-      : 0;
-    const anchor =
-      (sim.position
-        ? { lat: sim.position[0], lon: sim.position[1] }
-        : null) ??
-      geo.position ?? { lat: route.start[0], lon: route.start[1] };
+    const progress = driveShare;
+    const anchor = navProgress
+      ? { lat: navProgress.position[0], lon: navProgress.position[1] }
+      : geo.position ?? { lat: route.start[0], lon: route.start[1] };
     const step = Math.max(1, Math.ceil(route.geometry.length / 120));
     const geometry = route.geometry.filter(
       (_, i) => i % step === 0 || i === route.geometry.length - 1,
@@ -686,7 +547,7 @@ export function Dashboard({
       destination: end?.name ?? end?.label ?? end?.formattedAddress,
       progress,
       remaining_km: Math.max(0, route.distance_km * (1 - progress)),
-      remaining_min: Math.max(0, route.duration_min * (1 - progress)),
+      remaining_min: navProgress ? navProgress.remaining_s / 60 : route.duration_min,
     };
     setRoadContext(ctx);
     try {
@@ -698,303 +559,580 @@ export function Dashboard({
     route,
     geo.position,
     geo.status,
-    sim.phase,
-    sim.position,
-    sim.progress,
+    navProgress,
+    driveShare,
     end,
     setRoadContext,
   ]);
 
   // ── route loading ────────────────────────────────────────────────────────
-  const loadRoute = useCallback(async (s: Place, e: Place) => {
-    setLoading(true);
-    setSelected(null);
-    setShowList(false);
-    simReset();
-    try {
-      const r = await api.getRoute([s.lat, s.lon], [e.lat, e.lon]);
-      setRoute(r);
-      const mid = r.geometry[Math.floor(r.geometry.length / 2)];
-      const hz = await api.getHazards(mid[0], mid[1], 3000, 8);
-      setHazards(hz);
-    } catch (err) {
-      console.error("route failed", err);
-    } finally {
-      setLoading(false);
-    }
+  const optionsRequest = useRef(0);
+  const showRoute = useCallback((next: RouteResponse) => {
+    setRoute(next);
+    setOptions([]);
+    optionsRequest.current++;
+    setHazards([]);
+    setRouteError(null);
+    setLoading(false);
+    const request = ++requestRef.current;
+    fetchRouteHazards(next)
+      .then((found) => {
+        if (request === requestRef.current) setHazards(found);
+      })
+      .catch((err) => console.warn("hazards could not be loaded", err));
   }, []);
 
-  const applyStoredJourney = useCallback(
-    (stored: StoredJourney) => {
-      setActiveJourney(stored)
-      setJourneyError(null)
-      if (!stored.route) return
-      setRoute(stored.route)
-      const mid = stored.route.geometry[Math.floor(stored.route.geometry.length / 2)]
-      if (mid) {
-        api.getHazards(mid[0], mid[1], 3000, 8).then(setHazards).catch(() => {})
+  /** Other ways to get there. They arrive after the first route, so it is never held up. */
+  const findOptions = useCallback((shown: RouteResponse, from: Place, to: Place) => {
+    const request = optionsRequest.current;
+    api.getRouteOptions([from.lat, from.lon], [to.lat, to.lon])
+      .then((found) => {
+        if (request === optionsRequest.current && found.length > 1) setOptions([shown, ...found.slice(1)]);
+      })
+      .catch((err) => console.warn("other routes could not be loaded", err));
+  }, []);
+
+  const chooseOption = useCallback((next: RouteResponse) => {
+    if (next === route) return;
+    const all = options;
+    showRoute(next);
+    setOptions(all);
+    setSelected(null);
+    setShowBreakdown(false);
+  }, [route, options, showRoute]);
+
+  /** Resolves true once this route is on screen; a newer request wins over it. */
+  const loadRoute = useCallback(
+    async (from: Place, to: Place): Promise<boolean> => {
+      const request = ++requestRef.current;
+      setLoading(true);
+      setRouteError(null);
+      setSelected(null);
+      setShowBreakdown(false);
+      simReset();
+      try {
+        const next = await api.getRoute([from.lat, from.lon], [to.lat, to.lon]);
+        if (request !== requestRef.current) return false;
+        setStart(from);
+        setEnd(to);
+        showRoute(next);
+        if (next.source === "live") findOptions(next, from, to);
+        return true;
+      } catch (err) {
+        if (request !== requestRef.current) return false;
+        console.error("route failed", err);
+        setLoading(false);
+        setRouteError(friendlyError(err, "Could not find a route between these places. Please try again."));
+        return false;
       }
-      const temp = stored.state.temporary_destination
-      setStart({
-        label: "Journey start",
-        sublabel: "",
-        lat: stored.route.start[0],
-        lon: stored.route.start[1],
-        city: "",
-      })
-      setEnd({
-        label: temp?.title ?? stored.state.original_destination ?? "Destination",
-        sublabel: "",
-        lat: stored.route.end[0],
-        lon: stored.route.end[1],
-        city: "",
-      })
-      simReset()
     },
-    [simReset],
-  )
+    [simReset, showRoute, findOptions],
+  );
 
-  const initialJourneyLoaded = useRef(false)
+  /** Choose a destination straight from the planning panel. */
+  const goTo = useCallback(
+    async (place: Place) => {
+      if (!start) return;
+      setEnd(place);
+      setRoute(null);
+      if (await loadRoute(start, place)) {
+        recordPlaceVisit(start);
+        recordPlaceVisit(place);
+      }
+    },
+    [start, loadRoute],
+  );
+
+  const initialLoaded = useRef(false);
   useEffect(() => {
-    if (initialJourneyLoaded.current) return
-    initialJourneyLoaded.current = true
-    const stored = readStoredJourney()
+    if (initialLoaded.current) return;
+    initialLoaded.current = true;
+    const stored = readStoredJourney();
+    if (stored) setActiveJourney(stored);
     if (stored?.route) {
-      applyStoredJourney(stored)
+      const stop = stored.state.temporary_destination;
+      setStart(pointPlace(stored.route.start, "Journey start"));
+      setEnd(pointPlace(stored.route.end, stop?.title ?? stored.state.original_destination ?? "Destination"));
+      showRoute(stored.route);
     } else {
-      loadRoute(DEFAULT_START, DEFAULT_END)
+      void loadRoute(DEFAULT_START, DEFAULT_END);
     }
-  }, [applyStoredJourney, loadRoute])
-
-  useEffect(() => {
-    if (initialReport) {
-      openHazardForm();
-      window.history.replaceState(null, "", "#/dashboard");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialReport]);
+  }, [loadRoute, showRoute]);
 
   const resumeOriginal = useCallback(async () => {
-    if (!activeJourney) return
-    if (!geo.position) {
-      setJourneyError("Enable GPS to resume the original journey.")
-      return
-    }
-    setJourneyError(null)
+    if (!activeJourney || !geoPosition) return;
+    setJourneyError(null);
     try {
-      const res = await api.journeyResume(
-        activeJourney.state.session_id,
-        geo.position.lat,
-        geo.position.lon,
-      )
-      const nextRoute = res.route_response ?? null
-      setActiveJourney({ state: res.state, route: nextRoute })
-      if (nextRoute) {
-        setRoute(nextRoute)
-        const mid = nextRoute.geometry[Math.floor(nextRoute.geometry.length / 2)]
-        if (mid) {
-          api.getHazards(mid[0], mid[1], 3000, 8).then(setHazards).catch(() => {})
-        }
-        setEnd({
-          label:
-            res.state.temporary_destination?.title ??
-            res.state.original_destination ??
-            "Destination",
-          sublabel: "",
-          lat: nextRoute.end[0],
-          lon: nextRoute.end[1],
-          city: "",
-        })
+      const res = await api.journeyResume(activeJourney.state.session_id, geoPosition.lat, geoPosition.lon);
+      const next = res.route_response ?? null;
+      setActiveJourney({ state: res.state, route: next });
+      if (next) {
+        setStart(pointPlace(next.start, "Current location"));
+        setEnd(pointPlace(next.end, res.state.temporary_destination?.title ?? res.state.original_destination ?? "Destination"));
+        showRoute(next);
       }
-      simReset()
     } catch (err) {
-      setJourneyError(
-        err instanceof Error ? err.message : "Could not resume the original journey.",
-      )
+      setJourneyError(friendlyError(err, "Could not resume the journey. Please try again."));
     }
-  }, [activeJourney, geo.position, simReset])
+  }, [activeJourney, geoPosition, showRoute]);
 
-  const onPickMapLocation = useCallback(
-    async (lat: number, lon: number) => {
-      if (pickMode === "start" || pickMode === "end") {
-        let label = `Pinned (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
-        let sublabel = "Map location";
-        try {
-          const rev = await api.reverseGeocode(lat, lon);
-          if (rev?.formattedAddress) {
-            label = rev.name || rev.formattedAddress;
-            sublabel = rev.formattedAddress;
-          }
-        } catch (e) {
-          console.error("Reverse geocode error:", e);
-        }
-        const place: Place = {
-          label,
-          sublabel,
-          lat,
-          lon,
-          city: "Mumbai",
-          formattedAddress: sublabel,
-        };
-        if (pickMode === "start") {
-          setStart(place);
-          if (end) loadRoute(place, end);
-        } else {
-          setEnd(place);
-          if (start) loadRoute(start, place);
-        }
-        setPickMode(null);
-      } else if (pickMode === "hazard") {
-        setReportLocation({ lat, lon });
-        setPickMode(null);
-        setReportOpen(true);
-      }
+  const clearJourney = useCallback(() => {
+    setActiveJourney(null);
+    setJourneyError(null);
+    try {
+      localStorage.removeItem(JOURNEY_KEY);
+    } catch {
+      /* storage unavailable */
+    }
+  }, [])
+
+  // ── planner ──────────────────────────────────────────────────────────────
+  const openPlanner = useCallback(
+    (field: RouteField) => {
+      setRouteError(null);
+      setDraft({ start, end });
+      setPlannerField(field);
+      setSnap("half");
+      setPlannerOpen(true);
     },
-    [pickMode, end, start, loadRoute],
+    [start, end],
   );
-
-  const useMyLocationForPlace = useCallback(
-    async (which: "start" | "end") => {
-      const fix = await geo.getPosition();
-      if (!fix) return;
-      let label = "My location";
-      let sublabel = "Current GPS position";
-      try {
-        const rev = await api.reverseGeocode(fix.lat, fix.lon);
-        if (rev?.formattedAddress) {
-          label = rev.name || "My location";
-          sublabel = rev.formattedAddress;
-        }
-      } catch (e) {
-        console.error("Reverse geocode error:", e);
-      }
-      const place: Place = {
-        label,
-        sublabel,
-        lat: fix.lat,
-        lon: fix.lon,
-        city: "Mumbai",
-        formattedAddress: sublabel,
-      };
-      if (which === "start") {
-        setStart(place);
-        if (end) loadRoute(place, end);
-      } else {
-        setEnd(place);
-        if (start) loadRoute(start, place);
-      }
-    },
-    [geo, end, start, loadRoute],
-  );
-
-  const openHazardForm = useCallback(
-    (opts?: {
-      lat?: number;
-      lon?: number;
-      type?: HazardType;
-      segment?: Segment;
-    }) => {
-      setReportPreset(opts?.type ? { type: opts.type } : undefined);
-      if (opts?.lat != null && opts?.lon != null)
-        setReportLocation({ lat: opts.lat, lon: opts.lon });
-      else setReportLocation(null);
-      setReportOpen(true);
-    },
-    [],
-  );
-
-  const onSubmitted = useCallback((h: Hazard) => {
-    setHazards((prev) => [h, ...prev.filter((x) => x.id !== h.id)]);
+  const closePlanner = useCallback(() => {
+    setPlannerOpen(false);
+    setSnap("half");
   }, []);
 
-  const worst = useMemo(() => {
-    if (!route?.segments.length) return null;
-    return [...route.segments].sort(
-      (a, b) => a.safety_score - b.safety_score,
-    )[0];
-  }, [route]);
-
-  const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-      setFullscreen(false);
-    } else {
-      document.documentElement.requestFullscreen().catch(() => {});
-      setFullscreen(true);
-    }
+  // ── saving and showing places ──
+  const openPlaceEditor = useCallback((at: { name: string; address: string; lat: number; lon: number }) => {
+    const known = findAt(currentMemories().places, at.lat, at.lon);
+    setItem(null);
+    setEditingPlace(known ? { place: known, mode: "known" } : {
+      mode: "new",
+      place: {
+        id: crypto.randomUUID(), name: at.name, category: "favourite", address: at.address, lat: at.lat, lon: at.lon,
+        note: "", tags: [], photoIds: [], savedAt: Date.now(), visitedAt: null, visits: 0,
+      },
+    });
   }, []);
 
-  const segments = route?.segments ?? [];
-
-  // ── start demo ──────────────────────────────────────────────────────────
-  const handleStartDemo = useCallback(() => {
-    if (!route) return;
+  /** Bring something into the part of the map that no panel covers. */
+  const reveal = useCallback((next: MapItem) => {
     setSelected(null);
-    setShowList(false);
-    setRiskAlert(null);
-    setHazardAlert(null);
-    alertedHazardIdsRef.current.clear();
-    ensureAudio(); // unlock audio for the ping notification (user gesture)
-    simStart();
-  }, [route, simStart, ensureAudio]);
+    setShowBreakdown(false);
+    setItem(next);
+    if (!map) return;
+    const { places: allPlaces, visits: allVisits, journeys: allJourneys, photos: allPhotos } = currentMemories();
+    const left = wide && !desktop ? 360 : 0;
+    const bottom = wide ? 0 : Math.min(400, window.innerHeight * 0.52);
+    let at: { lat: number; lon: number } | undefined;
+    if (next.kind === "warning") at = next.hazards[0];
+    else if (next.kind === "pin") at = next;
+    else if (next.kind === "place") at = allPlaces.find((p) => p.id === next.id);
+    else if (next.kind === "visit") at = allVisits.find((v) => v.id === next.id);
+    else if (next.kind === "photo") {
+      const photo = allPhotos.find((p) => p.id === next.id);
+      at = photo && photo.lat !== null && photo.lon !== null
+        ? { lat: photo.lat, lon: photo.lon }
+        : allPlaces.find((p) => p.photoIds.includes(next.id)) ?? allJourneys.find((j) => j.photoIds.includes(next.id))?.end;
+    } else {
+      const journey = allJourneys.find((j) => j.id === next.id);
+      if (journey && journey.track.length > 1) {
+        const box = new LngLatBounds();
+        for (const [lat, lon] of journey.track) box.extend([lon, lat]);
+        map.fitBounds(box, { padding: { top: 130, right: 60, bottom: bottom + 40, left: left + 60 }, maxZoom: 16, duration: 700 });
+        return;
+      }
+      at = journey?.end;
+    }
+    if (!at) return;
+    map.easeTo({ center: [at.lon, at.lat], zoom: Math.max(map.getZoom(), 14.5), offset: [left / 2, (60 - bottom) / 2], duration: 700 });
+  }, [map, wide, desktop]);
 
-  const planningProps = {
-    start,
-    end,
-    route,
-    loading,
-    hazards,
-    onStartSelect: (p: Place) => {
-      setStart(p);
-      if (end) loadRoute(p, end);
+  const selectItem = useCallback((next: MapItem) => {
+    if (navMode) setItem(next);
+    else reveal(next);
+  }, [navMode, reveal]);
+
+  const dropPin = useCallback(async (lat: number, lon: number) => {
+    const pin: MapItem = { kind: "pin", lat, lon, name: "Dropped pin", address: `${lat.toFixed(4)}, ${lon.toFixed(4)}` };
+    navigator.vibrate?.(12);
+    selectItem(pin);
+    const found = await placeAt(lat, lon, pin.name);
+    setItem((now) => (now === pin ? { ...pin, name: found.name || pin.name, address: found.sublabel } : now));
+  }, [selectItem]);
+
+  /** For "save this place", spoken while driving: no form, details can wait. */
+  const saveHere = useCallback(async (signal: AbortSignal): Promise<string> => {
+    const at = navProgress?.position ?? (geoPosition && !geoError ? [geoPosition.lat, geoPosition.lon] : null);
+    if (!at) return "I do not know where you are. Turn on location and try again.";
+    const known = findAt(currentMemories().places, at[0], at[1]);
+    if (known) return `${known.name} is already in your places.`;
+    const found = await placeAt(at[0], at[1], "Saved stop");
+    if (signal.aborted) return "";
+    const name = found.name || found.label;
+    try {
+      await savePlace({
+        id: crypto.randomUUID(), name, category: "other", address: found.sublabel, lat: at[0], lon: at[1],
+        note: "", tags: [], photoIds: [], savedAt: Date.now(), visitedAt: null, visits: 0,
+      });
+    } catch {
+      return "I could not save it. This device may be out of storage.";
+    }
+    return `Saved ${name} to your places. Add photos or a note when you are parked.`;
+  }, [navProgress, geoPosition, geoError]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), ALERT_MS);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const onPickLocation = useCallback(
+    async (lat: number, lon: number) => {
+      const mode = pickMode;
+      if (!mode) return;
+      setPickMode(null);
+      if (mode === "hazard") {
+        setReportLocation({ lat, lon });
+        return;
+      }
+      if (mode === "save") {
+        const found = await placeAt(lat, lon, "Pinned place");
+        openPlaceEditor({ name: found.name || found.label, address: found.sublabel, lat, lon });
+        return;
+      }
+      setPlannerField(mode);
+      const place = await placeAt(lat, lon, "Pinned location");
+      setDraft((d) => ({ ...d, [mode]: place }));
     },
-    onEndSelect: (p: Place) => {
-      setEnd(p);
-      if (start) loadRoute(start, p);
+    [pickMode, openPlaceEditor],
+  );
+
+  const closeReport = useCallback(() => {
+    setReportLocation(null);
+    onCloseReport();
+  }, [onCloseReport]);
+
+  // ── fullscreen ───────────────────────────────────────────────────────────
+  useEffect(() => {
+    const sync = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", sync);
+    return () => document.removeEventListener("fullscreenchange", sync);
+  }, []);
+  const toggleFullscreen = useCallback(() => {
+    const change = document.fullscreenElement
+      ? document.exitFullscreen()
+      : document.documentElement.requestFullscreen();
+    change.catch(() => {});
+  }, []);
+
+  const beginDrive = useCallback((mode: NavMode) => {
+    setSelected(null);
+    setShowBreakdown(false);
+    setStartIssue(null);
+    setNavError(null);
+    setNotice(null);
+    setItem(null);
+    setFinished(null);
+    setSleepOn(preferences().sleepDriveAuto);
+    setAvatar(loadAvatar()); // may have been changed in Settings
+    setCamera("follow");
+    setOrientation("heading");
+    alertedHazardIdsRef.current.clear();
+    setNavMode(mode);
+    if (mode === "demo") simStart();
+  }, [simStart]);
+
+  const startDemo = useCallback(() => {
+    if (!route) return;
+    ensureAudio(); // browsers only unlock audio inside a tap
+    beginDrive("demo");
+  }, [route, ensureAudio, beginDrive]);
+
+  /** Real navigation starts only from a real position. */
+  const startDrive = useCallback(async () => {
+    if (!route || starting) return;
+    ensureAudio();
+    setStartIssue(null);
+    setStarting(true);
+    const here = await getPosition();
+    setStarting(false);
+    if (!here) {
+      setStartIssue({ kind: "no-gps", text: "Routiq needs your location to guide you. Allow location access for this site, then try again." });
+      return;
+    }
+    const { off_m } = projectOnRoute(buildRouteLine(route, cumulative), here.lat, here.lon);
+    if (off_m > Math.max(START_NEAR_M, here.accuracy ?? 0)) {
+      setStartIssue({ kind: "far", distance: off_m, lat: here.lat, lon: here.lon });
+      return;
+    }
+    beginDrive("live");
+  }, [route, starting, cumulative, ensureAudio, getPosition, beginDrive]);
+
+  const startFromHere = useCallback(async () => {
+    if (startIssue?.kind !== "far" || !end) return;
+    setStarting(true);
+    const from = await placeAt(startIssue.lat, startIssue.lon, "Current location");
+    const ready = await loadRoute({ ...from, name: "Current location" }, end);
+    setStarting(false);
+    setStartIssue(null);
+    if (ready) beginDrive("live");
+  }, [startIssue, end, loadRoute, beginDrive]);
+
+  /** New route from where the vehicle is now. Navigation carries on until it arrives. */
+  const rerouteTo = useCallback(
+    async (to: Place, via: Place | null): Promise<boolean> => {
+      const at = navProgress?.position;
+      if (!at) return false;
+      const request = ++navRequest.current;
+      setRerouting(true);
+      setNavError(null);
+      try {
+        const next = await api.getRoute([at[0], at[1]], [to.lat, to.lon], via ? [via.lat, via.lon] : undefined);
+        if (request !== navRequest.current) return false;
+        // A made-up line is fine for a demo, never for a real driver.
+        if (navMode === "live" && next.source !== "live") throw new Error("no live route");
+        restartDemo.current = navMode === "demo";
+        setStart(pointPlace(next.start, navMode === "demo" ? "Demo position" : "Current location"));
+        setEnd(to);
+        setStop(via);
+        clearOffRoute();
+        showRoute(next);
+        return true;
+      } catch (err) {
+        if (request !== navRequest.current) return false;
+        console.warn("reroute failed", err);
+        setNavError(friendlyError(err, "Could not find a new route from here."));
+        return false;
+      } finally {
+        if (request === navRequest.current) setRerouting(false);
+      }
     },
-    onUseMyLocation: useMyLocationForPlace,
-    onPickOnMap: (which: "start" | "end") => setPickMode(which),
-    pickingStart: pickMode === "start",
-    pickingEnd: pickMode === "end",
-    onStartDemo: handleStartDemo,
-    onToggleSegments: () => {
-      setShowList((v) => !v);
-      setSelected(null);
-    },
-    onReportHazard: () => openHazardForm(),
-    onSelectSavedPlace: (place: Place) => {
-      setEnd(place);
-      if (start) loadRoute(start, place);
-    },
+    [navProgress, navMode, clearOffRoute, showRoute],
+  );
+
+  // A new route resets the demo; carry on along it.
+  useEffect(() => {
+    if (!restartDemo.current || !route) return;
+    restartDemo.current = false;
+    simStart();
+  }, [route, simStart]);
+
+  // Off the route: look for a new one, at most every few seconds.
+  const lastReroute = useRef(0);
+  const reroute = useRef(() => {});
+  useEffect(() => {
+    reroute.current = () => {
+      lastReroute.current = Date.now();
+      if (end) void rerouteTo(end, stop);
+    };
+  });
+  useEffect(() => {
+    if (!trip.offRoute || rerouting || !isDriving) return;
+    const wait = Math.max(0, REROUTE_EVERY_MS - (Date.now() - lastReroute.current));
+    const timer = window.setTimeout(() => reroute.current(), wait);
+    return () => window.clearTimeout(timer);
+  }, [trip.offRoute, rerouting, isDriving]);
+
+  // Once the stop is reached, a later reroute must not send the driver back to it.
+  useEffect(() => {
+    if (!stop || !trip.path) return;
+    const at = trip.path.steps.find((s) => s.maneuver === "waypoint")?.along_m;
+    if (at === undefined || drivenM < at - 25) return;
+    setNotice(`You have reached ${stop.name ?? stop.label}.`);
+    setStop(null);
+  }, [stop, trip.path, drivenM]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), ALERT_MS);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  // Phones stay silent while parked, so only call it lost when last seen moving.
+  const [gpsStale, setGpsStale] = useState(false);
+  const moving = navProgress?.moving ?? false;
+  useEffect(() => {
+    setGpsStale(false);
+    if (navMode !== "live" || !moving) return;
+    const timer = window.setTimeout(() => setGpsStale(true), 20000);
+    return () => window.clearTimeout(timer);
+  }, [navMode, moving, geoPosition]);
+  const gpsLost = navMode === "live" && (Boolean(geoError) || gpsStale);
+
+  // ── navigation layout ──
+  const [bannerRef, banner] = useEdges();
+  const [panelRef, panel] = useEdges();
+  const [assistRef, assistCard] = useEdges();
+  const beside = wide || sideways;
+  const panelTop = panel ? window.innerHeight - panel.top : 0;
+  const bannerBottom = banner?.bottom ?? 0;
+
+  const planning = !navMode && pickMode === null;
+  const dockHidden = !planning || plannerOpen;
+  useEffect(() => {
+    onDockHiddenChange(dockHidden);
+  }, [dockHidden, onDockHiddenChange]);
+  useEffect(() => () => onDockHiddenChange(false), [onDockHiddenChange]);
+
+  const insets = useMemo<Insets>(() => {
+    if (navMode) {
+      return beside
+        ? { top: 0, right: 0, bottom: 0, left: 400 }
+        : { top: bannerBottom, right: 0, bottom: panelTop, left: 0 };
+    }
+    return {
+      // Top leaves room for the destination label, right for the map buttons.
+      top: wide ? 72 : 124,
+      right: 40,
+      bottom: planning && !wide ? Math.round(window.innerHeight * SHEET_HALF) : 0,
+      left: planning && wide && !desktop ? 360 : 0,
+    };
+  }, [navMode, beside, bannerBottom, panelTop, planning, wide, desktop]);
+
+  const driving = navMode !== null;
+  const memoryLayer = useMemo<MemoryLayer>(() => ({
+    // Whatever is selected shows even when its layer is off; a drive shows only places.
+    places: prefs.showPlaces ? places : places.filter((p) => isSelected(item, "place", p.id)),
+    visits: driving ? [] : prefs.showVisits ? visits : visits.filter((v) => isSelected(item, "visit", v.id)),
+    journeys: driving ? [] : journeys.filter((j) => (prefs.showMemories && j.saved) || isSelected(item, "journey", j.id)),
+    photos: driving ? [] : prefs.showMemories ? photos : photos.filter((p) => isSelected(item, "photo", p.id)),
+  }), [prefs.showPlaces, prefs.showVisits, prefs.showMemories, places, visits, journeys, photos, item, driving]);
+  const tracks = useMemo<Track[]>(() => (driving ? [] : journeys
+    .map((j) => ({ id: j.id, points: j.track, selected: isSelected(item, "journey", j.id) }))
+    .filter((t) => t.points.length > 1 && (prefs.showRoutes || t.selected))), [prefs.showRoutes, journeys, item, driving]);
+
+  const distanceTo = (lat: number, lon: number): { m: number; ahead: boolean } | null => {
+    const known = navProgress && routeHazards.find((h) => h.lat === lat && h.lon === lon);
+    if (known && navProgress && known.along_m > drivenM) return { m: known.along_m - drivenM, ahead: true };
+    const at = navProgress?.position ?? (geoPosition && !geoError ? [geoPosition.lat, geoPosition.lon] : null);
+    return at ? { m: distanceM([at[0], at[1]], [lat, lon]), ahead: false } : null;
   };
 
-  const showPlanningPanel =
-    !isSimulating && sim.phase !== "finished" && showPlanning;
+  const mapNavigation = useMemo<MapNavigation | null>(
+    () =>
+      navMode && trip.path && navProgress
+        ? {
+            path: trip.path,
+            progress: navProgress,
+            camera,
+            orientation,
+            avatar,
+            zoom: NAV_ZOOM[navMode],
+            onExplore: () => setCamera("free"),
+            onVehicleClick: () => setChoosingAvatar(true),
+          }
+        : null,
+    [navMode, trip.path, navProgress, camera, orientation, avatar],
+  );
+
+  const toggleCompass = () => {
+    const next = orientation === "heading" ? "north" : "heading";
+    setOrientation(next);
+    // Following does this by itself; a map moved by hand is turned in place.
+    if (camera === "free") map?.easeTo({ bearing: next === "north" ? 0 : navProgress?.heading ?? 0, pitch: next === "north" ? 0 : 48, duration: 500 });
+    if (camera === "overview" && next === "heading") setCamera("follow");
+  };
+
+  const planner = (
+    <RoutePlanner
+      start={draft.start}
+      end={draft.end}
+      initialField={plannerField}
+      loading={loading}
+      routeError={routeError}
+      gpsStatus={geo.status}
+      gpsPosition={geoPosition ? [geoPosition.lat, geoPosition.lon] : null}
+      getCurrentLocation={async () => {
+        const fix = await getPosition();
+        return fix ? placeAt(fix.lat, fix.lon, "Current location") : null;
+      }}
+      onStartChange={(place) => setDraft((d) => ({ ...d, start: place }))}
+      onEndChange={(place) => setDraft((d) => ({ ...d, end: place }))}
+      onPickOnMap={setPickMode}
+      onBack={() => {
+        if (route) setRouteError(null);
+        closePlanner();
+      }}
+      onSavePlace={(place) => openPlaceEditor({ name: place.name || place.label, address: place.formattedAddress || place.sublabel, lat: place.lat, lon: place.lon })}
+      onFindRoutes={async () => (draft.start && draft.end ? loadRoute(draft.start, draft.end) : false)}
+    />
+  );
+
+  const planningContent = (
+    <PlanningContent
+      start={start}
+      end={end}
+      route={route}
+      options={options}
+      onSelectOption={chooseOption}
+      starting={starting}
+      onStartDemo={startDemo}
+      loading={loading}
+      routeError={routeError}
+      hazards={routeHazards}
+      journey={
+        // Without a stop or a pending change the card would only repeat the route.
+        activeJourney &&
+        (activeJourney.state.temporary_destination || activeJourney.state.pending_permanent_change) ? {
+          state: activeJourney.state,
+          error: journeyError,
+          canResume: Boolean(geoPosition),
+          onResume: () => void resumeOriginal(),
+          onDismiss: clearJourney,
+        } : null
+      }
+      onRetry={() => {
+        if (start && end) void loadRoute(start, end);
+      }}
+      onOpenPlanner={openPlanner}
+      onStartDrive={() => void startDrive()}
+      onOpenBreakdown={() => {
+        setSelected(null);
+        setShowBreakdown(true);
+      }}
+      onSelectSegment={(segment) => {
+        setFromBreakdown(false);
+        setSelected(segment);
+      }}
+      onReportHazard={onOpenReport}
+      onSelectSavedPlace={(place) => void goTo(place)}
+      onSavePlace={() => {
+        setItem(null);
+        setPickMode("save");
+      }}
+      onOpenMemories={() => onOpenMemories("all")}
+      onSelectHazard={(hazard) => reveal({ kind: "warning", hazards: [hazard] })}
+    />
+  );
 
   return (
-    <div
-      className="relative h-screen w-full overflow-hidden"
-      style={{ background: "var(--bg-2)" }}
-    >
-      <RoutiqAssist active={assisting} setActive={setAssisting}
-        blocked={safetyPriority || loading || sim.phase === "finished"}
-        map={mapRef.current}
-        journey={{ route, position: geo.position, geoStatus: geo.status,
-          journeyState: activeJourney?.state ?? null, refreshLocation: refreshAssistLocation,
-          hazards, selected,
-          destination: end?.label ?? "", simulation: sim.currentSegment,
-          driver: fatigue.phase === "idle" ? null : fatigue.driver }}
-        apply={(next, target) => {
-          const place = (point: [number, number], label: string): Place => ({
-            lat: point[0], lon: point[1], name: label, label, sublabel: "Routiq Assist", city: "",
-          });
-          simReset();
-          setSelected(null);
-          setShowList(false);
-          setStart(place(next.start, "Current location"));
-          if (!target.route) setEnd(place(next.end, target.name));
-          setRoute(next);
-          setHazards(next.hazards.filter(h => h.source !== "demo"));
+    <div className="relative h-dvh w-full overflow-hidden" style={{ background: "var(--bg-2)" }}>
+      <RoutiqAssist
+        active={assisting}
+        setActive={setAssisting}
+        blocked={safetyPriority || loading || drivePhase === "finished"}
+        map={map}
+        driving={isDriving ? { top: beside ? 16 : bannerBottom + 8, bottom: beside ? 28 : panelTop + 12 } : null}
+        cardRef={assistRef}
+        trip={navProgress ? { remaining_s: navProgress.remaining_s, remaining_m: navProgress.remaining_m, driven_m: drivenM } : null}
+        hazards={routeHazards}
+        onSavePlace={saveHere}
+        wake={wake}
+        wakeState={wakeState}
+        onShowPlaces={() => {
+          if (navMode) setCamera("free");
+        }}
+        journey={{
+          route,
+          position: geoError ? null : geoPosition,
+          geoStatus: geo.status,
+          journeyState: activeJourney?.state ?? null,
+          refreshLocation: refreshAssistLocation,
+          hazards: routeHazards,
+          selected,
+          destination: end?.label ?? "",
+          simulation: navMode === "demo" ? currentSegment : null,
+          driver: fatiguePhase === "idle" ? null : fatigue.driver,
         }}
         syncJourney={(state, nextRoute) => {
           if (!state.original_route && !state.original_destination &&
@@ -1007,612 +1145,442 @@ export function Dashboard({
             /* storage unavailable — in-memory journey still works */
           }
         }}
+        apply={(next, target) => {
+          requestRef.current++;
+          optionsRequest.current++;
+          navRequest.current++;
+          setRerouting(false);
+          if (navMode === "demo") restartDemo.current = true;
+          else simReset();
+          clearOffRoute();
+          setStop(null);
+          setOptions([]);
+          setSelected(null);
+          setShowBreakdown(false);
+          setRouteError(null);
+          setStart(pointPlace(next.start, "Current location"));
+          if (!target.route) setEnd(pointPlace(next.end, target.name));
+          setRoute(next);
+          setHazards(next.hazards.filter((h) => h.source !== "demo"));
+        }}
       />
-      {/* ── Map ── below lg it fills the screen; at lg+ the frame and the
-          column nav form one flush flex-col beside the left panel ── */}
-      <div
-        className={`absolute inset-0 z-0 flex items-center justify-center lg:flex-col lg:items-stretch lg:justify-start lg:gap-2 ${
-          showPlanningPanel ? "lg:left-[400px]" : ""
-        }`}
-      >
-        <div className="car-frame relative h-full w-full overflow-hidden lg:h-auto lg:min-h-0 lg:flex-1 lg:rounded-t-[28px] lg:border lg:border-white/15 lg:bg-[#0b0d12] lg:p-3">
-          <div className="h-full w-full lg:overflow-hidden lg:rounded-[20px]">
-            <MapView
-              route={route}
-              hazards={hazards}
-              selectedSegment={selected}
-              vehiclePosition={sim.position}
-              currentSegmentId={sim.currentSegment?.id ?? null}
-              onSelectSegment={(s) => {
-                if (!isSimulating) {
-                  setSelected(s);
-                  setShowList(false);
-                }
+
+      {/* Map: full screen below lg; framed beside the planning panel from lg up. */}
+      <main className={`absolute inset-0 z-0 flex flex-col lg:gap-2 lg:p-3 ${planning ? "lg:left-[400px]" : ""}`}>
+        <h1 className="sr-only">Routiq route map</h1>
+        <div className="relative min-h-0 w-full flex-1 overflow-hidden lg:rounded-[28px] lg:border lg:border-[var(--border)]">
+          <MapView
+            route={route}
+            hazards={prefs.showWarnings || item?.kind === "warning" ? mapHazards : null}
+            memories={memoryLayer}
+            tracks={tracks}
+            selectedItem={item}
+            onSelectItem={selectItem}
+            onHold={(lat, lon) => void dropPin(lat, lon)}
+            selectedSegment={selected}
+            options={options}
+            onSelectOption={chooseOption}
+            navigation={mapNavigation}
+            stop={stop ? { lat: stop.lat, lon: stop.lon, name: stop.name ?? stop.label } : null}
+            onSelectSegment={(segment) => {
+              if (isDriving || pickMode) return;
+              setItem(null);
+              setShowBreakdown(false);
+              setFromBreakdown(false);
+              setSelected(segment);
+            }}
+            userLocation={geoError ? null : geoPosition}
+            pickMode={pickMode !== null}
+            onPickLocation={onPickLocation}
+            onReady={setMap}
+            onFullscreen={toggleFullscreen}
+            isFullscreen={fullscreen}
+            startLabel={start?.name ?? start?.label ?? "Start"}
+            endLabel={end?.name ?? end?.label ?? "Destination"}
+            dark={dark}
+            insets={insets}
+          />
+          {route && planning && desktop && !item && (
+            <ul
+              aria-label="Route risk colours"
+              className="absolute bottom-4 left-4 z-[1040] flex gap-4 rounded-2xl border px-4 py-2.5 text-xs font-medium"
+              style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+            >
+              {(Object.keys(RISK_META) as RiskLevel[]).map((level) => (
+                <li key={level} className="flex items-center gap-2">
+                  <span className="h-2 w-4 rounded-full" style={{ background: RISK_META[level].color }} />
+                  {RISK_META[level].label}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        {planning && desktop && nav}
+      </main>
+
+      {!wide && !navMode && (
+        <div
+          className="pointer-events-none absolute left-3 top-[max(12px,env(safe-area-inset-top))] z-[1050] flex h-11 items-center rounded-full border px-4"
+          style={{ background: "var(--surface)", borderColor: "var(--border)", boxShadow: "var(--shadow-sm)" }}
+        >
+          <Wordmark dark={dark} className="h-5 w-auto" />
+        </div>
+      )}
+
+      {planning && wide && (
+        <aside
+          aria-label="Route planning"
+          className="absolute inset-y-0 left-0 z-[1050] flex w-[360px] flex-col border-r lg:w-[400px]"
+          style={{ background: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <div className="shrink-0 px-6 pb-4 pt-6">
+            <Wordmark dark={dark} className="h-7 w-auto" />
+          </div>
+          {plannerOpen ? (
+            <div className="min-h-0 flex-1 px-6 pb-2">{planner}</div>
+          ) : (
+            <div className="slim-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-28 lg:pb-6">{planningContent}</div>
+          )}
+        </aside>
+      )}
+
+      {planning && !wide && (
+        <BottomSheet
+          label={plannerOpen ? "Route search" : "Route planning"}
+          snap={snap}
+          half={plannerOpen ? 0.82 : SHEET_HALF}
+          onSnap={setSnap}
+          away={item !== null}
+          onClose={plannerOpen ? closePlanner : undefined}
+        >
+          {plannerOpen ? planner : (
+            <div className="slim-scroll h-full overflow-y-auto px-4 pb-[calc(84px+env(safe-area-inset-bottom))]">{planningContent}</div>
+          )}
+        </BottomSheet>
+      )}
+
+      {isDriving && route && !pickMode && (
+        <>
+          <div
+            ref={bannerRef}
+            className={`absolute top-[max(12px,env(safe-area-inset-top))] z-[1060] ${beside ? "left-3 w-[368px] lg:left-7 lg:top-7" : "inset-x-3"}`}
+          >
+            <NavBanner
+              progress={navProgress}
+              hasSteps={Boolean(route.steps?.length)}
+              destination={end?.name ?? end?.label ?? "Destination"}
+              stop={stop ? stop.name ?? stop.label : null}
+              rerouting={rerouting}
+              offRoute={trip.offRoute}
+            />
+            <NavAlert
+              hazard={hazardAlert}
+              risk={riskAlert}
+              notice={
+                navError && !searching
+                  ? { text: navError, action: { label: "Try again", run: () => reroute.current() }, onDismiss: () => setNavError(null) }
+                  : gpsLost
+                    ? { text: "No GPS signal. Showing your last known position." }
+                    : notice
+                      ? { text: notice, onDismiss: () => setNotice(null) }
+                      : null
+              }
+              onDismissHazard={() => setHazardAlert(null)}
+              onOpenHazard={({ hazard }) => {
+                setHazardAlert(null);
+                setItem({ kind: "warning", hazards: [hazard] });
               }}
-              hazardPickMode={pickMode === "hazard"}
-              onPickLocation={onPickMapLocation}
-              onReady={(m) => {
-                mapRef.current = m;
+              onOpenRisk={(segment) => {
+                setRiskAlert(null);
+                setFromBreakdown(false);
+                setSelected(segment);
               }}
-              onFullscreen={toggleFullscreen}
-              isFullscreen={fullscreen}
-              startLabel={start?.name ?? start?.label ?? "Start"}
-              endLabel={end?.name ?? end?.label ?? "Destination"}
-              dark={dark}
-              overlaySidebar={showPlanningPanel}
             />
           </div>
-        </div>
 
-        {/* Desktop column nav — lg+ only, directly under the map frame */}
-        <DesktopColumnNav
-          page="dashboard"
-          onNavigate={onNavigate}
-          onReportHazard={() => openHazardForm()}
-          dark={!!dark}
-          onToggleDark={onToggleDark}
+          <div
+            className="absolute right-3 z-[1055] flex flex-col flex-wrap-reverse content-start items-center gap-2.5 lg:right-8"
+            style={{
+              // Sits above the Ask Routiq button, and wraps when the screen is short.
+              bottom: (beside ? 28 : panelTop + 12) + 60,
+              maxHeight: `calc(100dvh - ${(beside ? 28 : panelTop + 12) + 60}px - ${assistCard ? assistCard.bottom + 12 : beside ? 16 : bannerBottom + 12}px)`,
+            }}
+          >
+            <NavControls
+              map={map}
+              camera={camera}
+              orientation={orientation}
+              voice={voice}
+              onCompass={toggleCompass}
+              onSearch={() => {
+                setNavError(null);
+                setSearching(true);
+              }}
+              onOverview={() => setCamera((c) => (c === "overview" ? "follow" : "overview"))}
+            />
+          </div>
+
+          {camera !== "follow" && (
+            <div className="absolute left-3 z-[1055] lg:left-7" style={{ bottom: panelTop + 12 }}>
+              <RecenterButton onClick={() => setCamera("follow")} />
+            </div>
+          )}
+
+          <div ref={panelRef} className={`absolute bottom-0 z-[1060] ${beside ? "left-3 w-[368px] md:bottom-4 lg:bottom-7 lg:left-7" : "inset-x-0"}`}>
+            <NavPanel
+              route={route}
+              progress={navProgress}
+              demo={navMode === "demo" ? { paused: sim.phase === "paused", onToggle: sim.phase === "paused" ? simResume : simPause } : null}
+              voice={{
+                on: sleepOn,
+                micBlocked: fatigue.micBlocked,
+                onToggle: setSleepOn,
+              }}
+              nextHazard={nextHazard}
+              stop={stop ? stop.name ?? stop.label : null}
+              onExit={() => setConfirmExit(true)}
+              onEmergency={onOpenEmergency}
+              onChooseAvatar={() => setChoosingAvatar(true)}
+              onReportHazard={() => {
+                if (navProgress) setReportLocation({ lat: navProgress.position[0], lon: navProgress.position[1] });
+                onOpenReport();
+              }}
+            />
+          </div>
+        </>
+      )}
+
+      {searching && isDriving && (
+        <NavSearch
+          near={navProgress ? [navProgress.position[0], navProgress.position[1]] : null}
+          stop={stop ? stop.name ?? stop.label : null}
+          busy={rerouting}
+          error={navError}
+          onAddStop={async (place) => {
+            if (end && (await rerouteTo(end, place))) {
+              recordPlaceVisit(place);
+              setSearching(false);
+            }
+          }}
+          onNewDestination={async (place) => {
+            if (await rerouteTo(place, null)) {
+              recordPlaceVisit(place);
+              setSearching(false);
+            }
+          }}
+          onRemoveStop={async () => {
+            if (end && (await rerouteTo(end, null))) setSearching(false);
+          }}
+          onClose={() => setSearching(false)}
         />
-      </div>
+      )}
 
-      {activeJourney && (
-        <div
-          className="absolute right-3 top-[52px] z-[1050] w-72 rounded-xl p-3 shadow-xl backdrop-blur-md"
-          style={{
-            background: "rgba(20,23,31,0.9)",
-            border: `1px solid ${C.borderStrong}`,
+      {choosingAvatar && (
+        <AvatarPicker
+          value={avatar}
+          onClose={() => setChoosingAvatar(false)}
+          onDone={(next) => {
+            setAvatar(next);
+            saveAvatar(next);
+            setChoosingAvatar(false);
           }}
+        />
+      )}
+
+      {confirmExit && isDriving && (
+        <Modal title="End navigation?" subtitle={end ? `You have not reached ${end.name ?? end.label} yet.` : undefined} onClose={() => setConfirmExit(false)}>
+          <div className="grid grid-cols-2 gap-2 pt-4">
+            <Button variant="quiet" onClick={() => setConfirmExit(false)}>Keep driving</Button>
+            <Button variant="danger" onClick={endDrive}>End</Button>
+          </div>
+        </Modal>
+      )}
+
+      {startIssue && (
+        <Modal
+          title={startIssue.kind === "far" ? "You are not at the start" : "Your location is off"}
+          subtitle={
+            startIssue.kind === "far"
+              ? `This route is ${formatDistance(startIssue.distance)} away from you. Routiq can guide you from where you are now.`
+              : startIssue.text
+          }
+          onClose={() => setStartIssue(null)}
         >
-          <div
-            className="text-[9px] font-extrabold uppercase tracking-widest"
-            style={{ color: C.faint }}
-          >
-            {activeJourney.state.temporary_destination &&
-            (activeJourney.state.original_destination ||
-              activeJourney.state.original_route ||
-              activeJourney.state.original_destination_coordinates)
-              ? "Temporary stop"
-              : "Journey"}
-          </div>
-          <div className="mt-1 truncate text-sm font-black text-white">
-            {activeJourney.state.temporary_destination?.title ??
-              activeJourney.state.original_destination ??
-              "Destination"}
-          </div>
-          <div className="mt-0.5 text-[11px]" style={{ color: C.muted }}>
-            {activeJourney.state.temporary_destination ? (
-              <>
-                To {activeJourney.state.temporary_destination.title}
-                {activeJourney.state.active_route
-                  ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
-                  : ""}
-                {activeJourney.state.stop_status === "arrived" ? " · arrived" : ""}
-                {activeJourney.state.original_destination
-                  ? ` · original: ${activeJourney.state.original_destination}`
-                  : ""}
-              </>
+          <div className="space-y-2 pt-4">
+            {startIssue.kind === "far" ? (
+              <Button className="w-full" disabled={starting} onClick={() => void startFromHere()}>{starting ? "Finding a route…" : "Navigate from my location"}</Button>
             ) : (
-              <>
-                Original destination:{" "}
-                {activeJourney.state.original_destination ?? "—"}
-                {activeJourney.state.active_route
-                  ? ` · ${activeJourney.state.active_route.distance_km.toFixed(1)} km`
-                  : ""}
-              </>
+              <Button className="w-full" disabled={starting} onClick={() => void startDrive()}>Try again</Button>
             )}
+            <Button variant="quiet" className="w-full" onClick={startDemo}>Watch a demo drive</Button>
           </div>
-          {activeJourney.state.pending_permanent_change && (
-            <div className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] font-bold text-amber-300">
-              Pending permanent: {activeJourney.state.pending_permanent_change}{" "}
-              — say yes to confirm.
-            </div>
-          )}
-          {activeJourney.state.temporary_destination &&
-            (activeJourney.state.original_destination ||
-              activeJourney.state.original_route ||
-              activeJourney.state.original_destination_coordinates) &&
-            activeJourney.state.stop_status !== "ended" && (
-              <button
-                onClick={resumeOriginal}
-                disabled={!geo.position}
-                className="mt-2 w-full rounded-full bg-white px-3 py-2 text-[11px] font-black text-black disabled:opacity-50"
-              >
-                Resume original journey
-              </button>
-            )}
-          {journeyError && (
-            <div className="mt-2 text-[11px] font-semibold text-red-400">
-              {journeyError}
-            </div>
-          )}
-        </div>
+        </Modal>
       )}
 
-      {/* ── Risk-colour legend ── */}
-      {route && (
-        <div
-          className={`absolute z-[1040] rounded-xl px-2.5 py-2 shadow-xl backdrop-blur-md ${
-            isSimulating
-              ? "bottom-24 left-3 md:bottom-28"
-              : showPlanningPanel
-                ? "left-3 top-[52px] md:left-[372px] md:top-4 lg:left-[424px] lg:top-8"
-                : "left-3 top-[52px] md:top-4"
-          }`}
-          style={{
-            background: "rgba(20,23,31,0.85)",
-            border: `1px solid ${C.borderStrong}`,
+      {fatiguePhase === "alert" && (
+        <CriticalAlert
+          onRecover={() => {
+            recoverFatigue();
+            if (navMode === "demo") simResume();
           }}
-          aria-label="Route risk legend"
-        >
-          <div
-            className="mb-1.5 text-[9px] font-extrabold uppercase tracking-widest"
-            style={{ color: C.faint }}
-          >
-            Route risk
-          </div>
-          <ul className="space-y-1">
-            {(Object.keys(RISK_META) as RiskLevel[]).map((level) => (
-              <li key={level} className="flex items-center gap-2 text-[10px] font-bold text-white">
-                <span
-                  className="h-2.5 w-2.5 shrink-0 rounded-full"
-                  style={{ background: RISK_META[level].color }}
-                />
-                {RISK_META[level].label}
-              </li>
-            ))}
-          </ul>
-        </div>
+          onEmergency={onOpenEmergency}
+          onEnd={endDrive}
+        />
       )}
 
-      {/* ═══════════════════════════════════════════════════════════════════
-          Brand pill — always visible on the map (even when planning is hidden)
-      ═══════════════════════════════════════════════════════════════════ */}
-      {!isSimulating && sim.phase !== "finished" && (
+      {item && (
         <div
-          className={`absolute top-4 z-[1100] hidden -translate-x-1/2 items-center gap-2.5 rounded-2xl px-5 py-2 shadow-2xl backdrop-blur-md transition-[left] duration-300 md:flex ${
-            showPlanningPanel
-              ? "md:left-[calc(50%+180px)] lg:left-[calc(50%+200px)]"
-              : "left-1/2"
-          }`}
-          style={{
-            background: C.pill,
-            border: `1px solid ${C.borderStrong}`,
-          }}
+          className={`absolute z-[1065] ${navMode
+            ? beside ? "bottom-4 left-[392px] w-[min(380px,calc(100vw-476px))]" : "inset-x-3"
+            : "inset-x-3 bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-[100px] md:left-[376px] md:right-auto md:w-[min(380px,calc(100vw-392px))] lg:bottom-[112px] lg:left-[428px]"}`}
+          style={navMode && !beside ? { bottom: panelTop + 12 } : undefined}
         >
-          <img
-            src={dark ? "/routiqinverted.png" : "/routiqlogo.png"}
-            alt="Routiq"
-            className="h-9 w-[132px] object-cover"
-            style={{ objectPosition: "center 51%" }}
+          <ItemCard
+            item={item}
+            driving={driving}
+            onClose={() => setItem(null)}
+            onSelect={selectItem}
+            onNavigate={(to) => {
+              setItem(null);
+              if (navMode) void rerouteTo(toPlace(to), null);
+              else void goTo(toPlace(to));
+            }}
+            onSavePlace={openPlaceEditor}
+            onEditPlace={(place) => setEditingPlace({ place, mode: "edit" })}
+            onEditJourney={setEditingJourney}
+            onReport={(lat, lon) => {
+              setItem(null);
+              setReportLocation({ lat, lon });
+              onOpenReport();
+            }}
+            roadOf={(hazard) => (route ? roadAt(route.segments, hazard.lat, hazard.lon) : null)}
+            distanceTo={distanceTo}
           />
         </div>
       )}
 
-      {/* ═══════════════════════════════════════════════════════════════════
-          DESKTOP LEFT SIDEBAR — mockup planning panel (only when Navigate is active)
-      ═══════════════════════════════════════════════════════════════════ */}
-      {showPlanningPanel && (
-        <aside
-          className="absolute inset-y-0 left-0 z-[1050] hidden w-[360px] flex-col overflow-hidden md:flex lg:w-[400px]"
-          style={{
-            background: C.sidebar,
-            borderRight: `1px solid ${C.border}`,
-            boxShadow: "20px 0 60px rgba(0,0,0,0.45)",
-          }}
-        >
-          <div className="slim-scroll scrollbar-hide flex-1 overflow-y-auto p-5">
-            <PlanningContent {...planningProps} />
-          </div>
-        </aside>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════
-          MOBILE BOTTOM SHEET (same content, Uber-style) — only when Navigate is active
-      ═══════════════════════════════════════════════════════════════════ */}
-      {showPlanningPanel && (
-        <div
-          className="fixed inset-x-3 bottom-[76px] z-[1050] max-h-[55vh] overflow-y-auto rounded-3xl p-3 md:p-3.5 slim-scroll md:hidden"
-          style={{
-            background: "rgba(20,23,31,0.92)",
-            backdropFilter: "blur(16px)",
-            WebkitBackdropFilter: "blur(16px)",
-            border: `1px solid ${C.borderStrong}`,
-            boxShadow: "0 -12px 40px rgba(0,0,0,0.5)",
-          }}
-        >
-          <div className="mb-2 flex justify-center">
-            <span
-              className="h-1.5 w-12 rounded-full"
-              style={{ background: "rgba(255,255,255,0.2)" }}
+      {!navMode && (toast || (suggestion && !item && !plannerOpen && !memoriesOpen)) && (
+        <div className="absolute inset-x-3 top-[calc(max(12px,env(safe-area-inset-top))+108px)] z-[1250] md:left-auto md:right-4 md:top-20 md:w-[360px] lg:right-24">
+          {toast ? (
+            <div role="status" className="sheet-up flex min-h-[56px] items-center gap-3 rounded-2xl pl-4 pr-1.5 text-sm font-semibold" style={{ background: "var(--text)", color: "var(--surface)", boxShadow: "var(--shadow-lg)" }}>
+              <span className="min-w-0 flex-1 truncate">{toast.text}</span>
+              <button type="button" className="min-h-[44px] shrink-0 cursor-pointer px-3 underline underline-offset-4" onClick={() => { setToast(null); reveal(toast.show); }}>Show</button>
+            </div>
+          ) : suggestion && (
+            <SuggestionCard
+              suggestion={suggestion}
+              onView={(place) => reveal({ kind: "place", id: place.id })}
+              onSave={openPlaceEditor}
+              onDismiss={dismissSuggestion}
             />
-          </div>
-          <PlanningContent {...planningProps} compact />
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════
-          Driving mode banner — shown instead of the planning panel/sheet
-          while the demo drive is running or paused
-      ═══════════════════════════════════════════════════════════════════ */}
-      {isSimulating && (
-        <div className="absolute inset-x-0 top-14 z-[1060] px-2 sm:px-3 md:top-3 md:px-4">
-          <div
-            className="mx-auto flex min-h-[56px] max-w-3xl flex-wrap items-center justify-center gap-x-3 gap-y-2 rounded-2xl px-3 py-2 shadow-2xl backdrop-blur-md md:flex-nowrap md:justify-between md:px-4"
-            style={{
-              background: "rgba(30,34,43,0.94)",
-              border: `1px solid ${C.borderStrong}`,
-            }}
-          >
-            <span
-              className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide"
-              style={{ color: C.orange }}
-            >
-              <span
-                className="h-2 w-2 rounded-full pulse-dot"
-                style={{ background: C.orange }}
-              />
-              LIVE DEMO
-            </span>
-
-            {nextHazard ? (
-              <span className="flex items-center gap-1.5 text-sm font-bold text-white">
-                <AlertTriangle
-                  size={16}
-                  style={{
-                    color: SEVERITY_META[nextHazard.hazard.severity].color,
-                  }}
-                />
-                <span>
-                  Next: {hazardTypeLabel(nextHazard.hazard.type)} ·{" "}
-                  {formatDistance(nextHazard.distance_m)}
-                </span>
-              </span>
-            ) : (
-              <span className="text-sm font-semibold" style={{ color: C.muted }}>
-                No hazards nearby
-              </span>
-            )}
-
-            <span className="text-xs font-semibold sm:text-sm" style={{ color: C.muted }}>
-              ETA {etaMin != null ? `${etaMin.toFixed(1)} min` : "--"} ·{" "}
-              {Math.round(speedKmh)} km/h · {Math.round(sim.progress * 100)}%
-            </span>
-
-            <span className="flex items-center gap-2">
-              {sim.phase === "running" ? (
-                <button
-                  type="button"
-                  onClick={simPause}
-                  className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl px-4 text-sm font-bold transition-colors"
-                  style={{ background: C.card, color: "#fff", border: `1px solid ${C.borderStrong}` }}
-                >
-                  <Pause size={14} /> Pause
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={simResume}
-                  className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl px-4 text-sm font-bold transition-colors"
-                  style={{ background: C.orange, color: "#fff" }}
-                >
-                  <Play size={14} /> Resume
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleEndDrive}
-                className="flex min-h-[52px] cursor-pointer items-center gap-2 rounded-xl bg-red-600 px-5 text-sm font-black text-white shadow-lg transition-opacity hover:opacity-90 active:scale-[0.98]"
-              >
-                <Square size={15} fill="white" /> End drive
-              </button>
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════
-          Risk-change ping notification (fires when the route colour changes)
-      ═══════════════════════════════════════════════════════════════════ */}
-      {riskAlert && (
-        <button
-          onClick={() => {
-            setSelected(riskAlert);
-            setRiskAlert(null);
-          }}
-          className="slide-in-up absolute right-2 top-20 z-[1100] w-[calc(100%-1rem)] max-w-[320px] cursor-pointer overflow-hidden rounded-xl text-left shadow-2xl transition-transform hover:scale-[1.02] active:scale-[0.99] md:right-3 md:top-36 md:max-w-[340px] md:rounded-2xl"
-          style={{
-            background: C.pill,
-            border: `1px solid ${RISK_META[riskAlert.risk_level].color}66`,
-            boxShadow: `0 14px 44px rgba(0,0,0,0.65), 0 0 0 1px ${RISK_META[riskAlert.risk_level].color}22`,
-          }}
-        >
-          <div className="flex items-center justify-between px-4 pt-3">
-            <span
-              className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-widest"
-              style={{ color: RISK_META[riskAlert.risk_level].color }}
-            >
-              <AlertTriangle size={12} /> New road ahead
-            </span>
-            <span className="text-[10px] font-medium" style={{ color: C.faint }}>
-              ping · just now
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-3 px-4 pb-2.5 pt-2">
-            <div className="min-w-0">
-              <div className="truncate text-sm font-bold text-white">
-                {riskAlert.name}
-              </div>
-              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <RiskBadge level={riskAlert.risk_level} />
-            <span className="text-[10px] font-medium hidden sm:inline" style={{ color: C.faint }}>
-              {riskAlert.distance_km.toFixed(1)} km
-            </span>
-              </div>
-            </div>
-            <div className="flex shrink-0 flex-col items-end">
-              <span
-                className="text-3xl font-black leading-none"
-                style={{ color: RISK_META[riskAlert.risk_level].color }}
-              >
-                {riskAlert.safety_score}
-              </span>
-              <span className="mt-0.5 text-[10px] font-semibold" style={{ color: C.faint }}>
-                / 100
-              </span>
-            </div>
-          </div>
-          <div
-            className="flex items-center justify-center gap-1 py-2 text-[11px] font-bold text-white"
-            style={{ background: `${RISK_META[riskAlert.risk_level].color}1f` }}
-          >
-            Tap for breakdown &amp; explanation <ArrowRight size={12} />
-          </div>
-        </button>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════
-          Hazard proximity popup — shown once per hazard, then dismisses
-      ═══════════════════════════════════════════════════════════════════ */}
-      {hazardAlert && (
-        <div
-          className="slide-in-up absolute bottom-24 left-1/2 z-[1100] w-[calc(100%-1rem)] max-w-[360px] -translate-x-1/2 overflow-hidden rounded-2xl shadow-2xl md:bottom-28"
-          style={{
-            background: C.pill,
-            border: `1px solid ${SEVERITY_META[hazardAlert.hazard.severity].color}66`,
-            boxShadow: `0 14px 44px rgba(0,0,0,0.65), 0 0 0 1px ${SEVERITY_META[hazardAlert.hazard.severity].color}22`,
-          }}
-          role="alert"
-        >
-          <div className="flex items-start justify-between gap-3 px-4 pt-3">
-            <span
-              className="flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-widest"
-              style={{ color: SEVERITY_META[hazardAlert.hazard.severity].color }}
-            >
-              <AlertTriangle size={12} /> Hazard nearby ·{" "}
-              {formatDistance(hazardAlert.distance_m)}
-            </span>
-            <button
-              type="button"
-              onClick={() => setHazardAlert(null)}
-              className="cursor-pointer rounded-full p-1 transition-colors hover:bg-white/10"
-              style={{ color: C.muted }}
-              title="Dismiss"
-              aria-label="Dismiss hazard alert"
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <div className="px-4 pb-3 pt-1.5">
-            <div className="text-sm font-black text-white">
-              {hazardTypeLabel(hazardAlert.hazard.type)}
-            </div>
-            <div className="mt-0.5 text-xs leading-relaxed" style={{ color: C.muted }}>
-              {hazardAlert.hazard.description}
-            </div>
-            <span
-              className="mt-2 inline-block rounded-full px-2 py-0.5 text-[10px] font-bold"
-              style={{
-                background: `${SEVERITY_META[hazardAlert.hazard.severity].color}1f`,
-                color: SEVERITY_META[hazardAlert.hazard.severity].color,
-              }}
-            >
-              {SEVERITY_META[hazardAlert.hazard.severity].label} severity
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════
-          Finished state
-      ═══════════════════════════════════════════════════════════════════ */}
-      {sim.phase === "finished" && (
-        <div className="absolute inset-0 z-[1200] flex items-center justify-center bg-black/40 backdrop-blur-sm">
-          <div
-            className="w-72 rounded-2xl p-6 text-center shadow-2xl md:w-80 md:rounded-3xl md:p-8"
-            style={{
-              background: C.pill,
-              border: `1px solid ${C.borderStrong}`,
-            }}
-          >
-            <div className="mb-3 text-4xl">🏁</div>
-            <h2 className="text-xl font-black text-white">Drive Complete</h2>
-            <p className="mt-1 text-sm" style={{ color: C.muted }}>
-              Route of {route?.distance_km.toFixed(1)} km · Safety:{" "}
-              {route?.overall_score}/100
-            </p>
-            <div className="mt-5 flex gap-2">
-              <button
-                onClick={() => {
-                  simReset();
-                  fatigue.stop();
-                }}
-                className="flex-1 cursor-pointer rounded-2xl py-3 text-sm font-bold text-white transition-opacity hover:opacity-90"
-                style={{ background: C.orange }}
-              >
-                <RotateCcw size={14} className="mr-1 inline" />
-                Reset
-              </button>
-              <button
-                onClick={onOpenEmergency}
-                className="flex-1 cursor-pointer rounded-2xl py-3 text-sm font-bold text-white transition-opacity hover:opacity-90"
-                style={{ background: "#dc2626" }}
-              >
-                🚨 Emergency
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════
-          Route segment list drawer (pre-drive)
-      ═══════════════════════════════════════════════════════════════════ */}
-      {showList && route && !isSimulating && (
-        <aside
-          className="slide-in-right absolute bottom-20 right-2 top-14 z-[1050] flex w-[calc(100%-1rem)] max-w-[340px] flex-col overflow-hidden rounded-xl shadow-2xl md:bottom-24 md:right-4 md:top-16 md:w-[320px] md:rounded-2xl"
-          style={{
-            background: C.pill,
-            border: `1px solid ${C.borderStrong}`,
-          }}
-        >
-          <div
-            className="flex items-center justify-between p-4"
-            style={{ borderBottom: `1px solid ${C.border}` }}
-          >
-            <div className="flex items-center gap-2">
-              <List size={16} style={{ color: C.muted }} />
-              <SectionLabel>Route breakdown</SectionLabel>
-            </div>
-            <button
-              onClick={() => setShowList(false)}
-              className="cursor-pointer"
-              style={{ color: C.faint }}
-            >
-              <ArrowRight size={16} className="rotate-180" />
-            </button>
-          </div>
-          <div className="slim-scroll flex-1 overflow-y-auto p-2">
-            {segments.map((seg, i) => (
-              <button
-                key={seg.id}
-                onClick={() => {
-                  setSelected(seg);
-                  setShowList(false);
-                }}
-                className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-white/5"
-              >
-                <span
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-black text-white"
-                  style={{ backgroundColor: seg.risk_color }}
-                >
-                  {i + 1}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-bold text-white">
-                    {seg.name}
-                  </span>
-                  <span
-                    className="block text-[11px] font-semibold"
-                    style={{ color: C.faint }}
-                  >
-                    {seg.distance_km.toFixed(1)} km
-                  </span>
-                </span>
-                <span
-                  className="text-sm font-black"
-                  style={{ color: seg.risk_color }}
-                >
-                  {seg.safety_score}
-                </span>
-              </button>
-            ))}
-          </div>
-          {worst && (
-            <div
-              className="p-3"
-              style={{ borderTop: `1px solid ${C.border}` }}
-            >
-              <div
-                className="rounded-xl p-3"
-                style={{
-                  background: "rgba(239,68,68,0.08)",
-                  border: "1px solid rgba(239,68,68,0.25)",
-                }}
-              >
-                <div className="text-[10px] font-extrabold uppercase tracking-widest text-red-500">
-                  Most dangerous segment
-                </div>
-                <div className="mt-0.5 flex items-center justify-between">
-                  <span className="text-xs font-bold text-white">
-                    {worst.name}
-                  </span>
-                  <span className="text-lg font-black text-red-500">
-                    {worst.safety_score}
-                  </span>
-                </div>
-                <button
-                  onClick={() => {
-                    setSelected(worst);
-                    setShowList(false);
-                  }}
-                  className="mt-2 flex w-full cursor-pointer items-center justify-center gap-1 rounded-lg bg-red-500 py-1.5 text-xs font-bold text-white hover:bg-red-600"
-                >
-                  <MapPinned size={13} /> Inspect Segment Risk
-                </button>
-              </div>
-            </div>
           )}
-        </aside>
+        </div>
       )}
 
-      {/* Segment panel (pre-drive, or opened from the mid-drive risk popup) */}
-      {selected && (
-        <SegmentPanel
-          segment={selected}
-          onClose={() => setSelected(null)}
-          onReportHazard={(seg) => {
-            const mid = seg.geometry[Math.floor(seg.geometry.length / 2)];
-            openHazardForm({ lat: mid[0], lon: mid[1] });
+      {finished && route && (
+        <JourneySummary
+          journey={finished}
+          segments={route.segments}
+          ask={prefs.journeySuggestions}
+          onSavePlace={() => openPlaceEditor({ name: finished.end.name, address: end?.formattedAddress || end?.sublabel || "", lat: finished.end.lat, lon: finished.end.lon })}
+          onSaved={(journey) => {
+            endDrive();
+            setToast({ text: "Journey saved", show: { kind: "journey", id: journey.id } });
+          }}
+          onClose={endDrive}
+        />
+      )}
+
+      {editingPlace && (
+        <PlaceEditor
+          key={editingPlace.place.id}
+          place={editingPlace.place}
+          mode={editingPlace.mode}
+          onClose={() => setEditingPlace(null)}
+          onSaved={(place) => {
+            setEditingPlace(null);
+            if (!finished && !navMode) setToast({ text: `${place.name} saved`, show: { kind: "place", id: place.id } });
           }}
         />
       )}
 
-      {/* Hazard report modal */}
-      <HazardForm
-        key={`${reportOpen}-${reportPreset?.type ?? "none"}`}
-        open={reportOpen}
-        onClose={() => setReportOpen(false)}
-        defaultLocation={reportLocation}
-        preset={reportPreset}
-        picking={pickMode === "hazard"}
-        onPickFromMap={() => {
-          setReportOpen(false);
-          setPickMode("hazard");
-        }}
-        onUseMyLocation={async () => {
-          const fix = await geo.getPosition();
-          if (fix) setReportLocation({ lat: fix.lat, lon: fix.lon });
-        }}
-        onSubmitted={onSubmitted}
-      />
+      {editingJourney && (
+        <JourneyEditor journey={editingJourney} onClose={() => setEditingJourney(null)} onSaved={() => setEditingJourney(null)} />
+      )}
 
-      {pickMode === "hazard" && (
-        <div className="absolute bottom-6 left-1/2 z-[1060] -translate-x-1/2">
-          <div
-            className="flex items-center gap-2 rounded-full px-5 py-3 text-xs font-bold text-white shadow-2xl"
-            style={{ background: C.text }}
-          >
-            <MapPin size={14} style={{ color: C.orange }} />
-            Click on the map to place hazard
-            <button
-              onClick={() => setPickMode(null)}
-              className="ml-2 cursor-pointer rounded-full px-2.5 py-0.5 text-[10px]"
-              style={{ background: "rgba(255,255,255,0.15)" }}
-            >
-              Cancel
-            </button>
-          </div>
+      {memoriesOpen && !navMode && (
+        <MemoriesView
+          initial={memoriesOpen}
+          onClose={onCloseMemories}
+          onSelect={(next) => {
+            onCloseMemories();
+            reveal(next);
+          }}
+        />
+      )}
+
+      {showBreakdown && route && !isDriving && (
+        <RouteBreakdown
+          route={route}
+          onClose={() => setShowBreakdown(false)}
+          onSelect={(segment) => {
+            setShowBreakdown(false);
+            setFromBreakdown(true);
+            setSelected(segment);
+          }}
+        />
+      )}
+
+      {selected && (
+        <SegmentPanel
+          key={selected.id}
+          segment={selected}
+          onClose={() => setSelected(null)}
+          onBack={
+            fromBreakdown
+              ? () => {
+                  setSelected(null);
+                  setShowBreakdown(true);
+                }
+              : undefined
+          }
+          onReportHazard={(segment) => {
+            const middle = segment.geometry[Math.floor(segment.geometry.length / 2)];
+            setReportLocation({ lat: middle[0], lon: middle[1] });
+            setSelected(null);
+            onOpenReport();
+          }}
+        />
+      )}
+
+      {reportOpen && (
+        <HazardForm
+          hidden={pickMode === "hazard"}
+          location={reportLocation}
+          onClose={closeReport}
+          onPickFromMap={() => setPickMode("hazard")}
+          onUseMyLocation={async () => {
+            const fix = await getPosition();
+            if (fix) setReportLocation({ lat: fix.lat, lon: fix.lon });
+            return Boolean(fix);
+          }}
+          onSubmitted={(hazard) => setHazards((prev) => [hazard, ...prev.filter((h) => h.id !== hazard.id)])}
+        />
+      )}
+
+      {pickMode && (
+        <div
+          role="status"
+          className="absolute inset-x-4 bottom-[max(24px,env(safe-area-inset-bottom))] z-[1200] mx-auto flex max-w-sm items-center gap-3 rounded-2xl border py-2 pl-4 pr-2 text-sm font-medium"
+          style={{ background: "var(--surface)", borderColor: "var(--border)", boxShadow: "var(--shadow-lg)" }}
+        >
+          <MapPin size={18} className="shrink-0" style={{ color: "var(--accent-ink)" }} />
+          <span className="flex-1">
+            {pickMode === "save" ? "Tap the place you want to save" : `Tap the map to set the ${pickMode === "end" ? "destination" : pickMode}`}
+          </span>
+          <Button variant="quiet" className="min-h-[44px]" onClick={() => setPickMode(null)}>Cancel</Button>
         </div>
       )}
     </div>
-  );
+  )
 }

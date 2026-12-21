@@ -442,6 +442,7 @@ class RiskDataService:
                 description=desc,
                 source="dataset",
                 reported_at="dataset",
+                detail=loc.detail or None,
                 distance_m=round(m.distance_m, 0),
             ))
         return out
@@ -470,6 +471,7 @@ class RiskDataService:
                     description=loc.name,
                     source="dataset",
                     reported_at="dataset",
+                    detail=loc.detail or None,
                     distance_m=round(d, 0),
                 ))
         found.sort(key=lambda h: h.distance_m or 0)

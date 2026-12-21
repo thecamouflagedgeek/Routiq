@@ -9,88 +9,34 @@ export function safetyLabel(level: RiskLevel): string {
   return RISK_META[level]?.label ?? level
 }
 
-export const RISK_META: Record<RiskLevel, { color: string; label: string; text: string }> = {
-  SAFE: { color: '#22c55e', label: 'SAFE', text: 'text-green-600' },
-  MODERATE: { color: '#facc15', label: 'MODERATE', text: 'text-yellow-500' },
-  HIGH: { color: '#f97316', label: 'HIGH', text: 'text-orange-500' },
-  CRITICAL: { color: '#ef4444', label: 'CRITICAL', text: 'text-red-500' },
-}
-
-// ---------------------------------------------------------------------------
-// Conversation languages (BCP-47) — mirrors backend SUPPORTED_LANGUAGES.
-// "auto" lets Sarvam STT detect the driver's language per utterance and
-// follow natural switches mid-session without restarting.
-// ---------------------------------------------------------------------------
-export const LANGUAGES: { code: string; label: string; native: string }[] = [
-  { code: 'auto', label: 'Auto-detect', native: 'Auto' },
-  { code: 'en-IN', label: 'English', native: 'English' },
-  { code: 'hi-IN', label: 'हिंदी', native: 'Hindi' },
-  { code: 'ta-IN', label: 'தமிழ்', native: 'Tamil' },
-  { code: 'te-IN', label: 'తెలుగు', native: 'Telugu' },
-  { code: 'kn-IN', label: 'ಕನ್ನಡ', native: 'Kannada' },
-  { code: 'ml-IN', label: 'മലയാളം', native: 'Malayalam' },
-  { code: 'mr-IN', label: 'मराठी', native: 'Marathi' },
-  { code: 'bn-IN', label: 'বাংলা', native: 'Bengali' },
-  { code: 'gu-IN', label: 'ગુજરાતી', native: 'Gujarati' },
-  { code: 'pa-IN', label: 'ਪੰਜਾਬੀ', native: 'Punjabi' },
-  { code: 'od-IN', label: 'ଓଡ଼ିଆ', native: 'Odia' },
-]
-
-export function languageLabel(code: string): string {
-  const hit = LANGUAGES.find((l) => l.code === code)
-  if (hit) return hit.label
-  return code
+export const RISK_META: Record<RiskLevel, { color: string; ink: string; label: string }> = {
+  SAFE: { color: '#22c55e', ink: 'var(--ink-safe)', label: 'Safe' },
+  MODERATE: { color: '#facc15', ink: 'var(--ink-moderate)', label: 'Moderate' },
+  HIGH: { color: '#f97316', ink: 'var(--ink-high)', label: 'High' },
+  CRITICAL: { color: '#ef4444', ink: 'var(--ink-critical)', label: 'Critical' },
 }
 
 // ---------------------------------------------------------------------------
 // Fatigue thresholds — configurable here (and mirrored to the backend on
-// session creation). Mirrors backend/app/config.py::FatigueThresholds.
+// session creation).
+// normal ≤3s · mild ≤6s · elevated ≤10s · severe >10s · max wait 12s
 // ---------------------------------------------------------------------------
 export const DEFAULT_THRESHOLDS = {
-  normal_max: 2,
-  mild_max: 4,
-  elevated_max: 7,
-  max_wait_seconds: 20,
-  min_response_duration: 1.2,
-  baseline_window: 6,
-  min_baseline_samples: 3,
-  min_baseline_seconds: 1.0,
-  baseline_max_score: 0.35,
-  slow_ratio: 1.5,
-  severe_ratio: 2.5,
-  risk_decay_seconds: 120,
-  risk_attention: 0.18,
-  risk_elevated: 0.32,
-  risk_high: 0.5,
-  // conversational pacing (seconds) — quiet by default, risk-adaptive.
-  healthy_min_prompt_interval: 60,
-  healthy_max_prompt_interval: 120,
-  attention_prompt_interval: 35,
-  elevated_prompt_interval: 20,
-  critical_prompt_interval: 30,
+  normal_max: 3,
+  mild_max: 6,
+  elevated_max: 10,
+  max_wait_seconds: 12,
+  min_response_duration: 0.8,
 }
-
-export type LatencyBandName = 'NORMAL' | 'MILD' | 'ELEVATED' | 'SEVERE'
 
 export function latencyBand(
   latency: number,
   t: typeof DEFAULT_THRESHOLDS,
-): { band: LatencyBandName; color: string; label: string } {
+): { band: 'NORMAL' | 'MILD' | 'ELEVATED' | 'SEVERE'; color: string; label: string } {
   if (latency <= t.normal_max) return { band: 'NORMAL', color: '#22c55e', label: 'Normal response' }
   if (latency <= t.mild_max) return { band: 'MILD', color: '#eab308', label: 'Mild concern' }
   if (latency <= t.elevated_max) return { band: 'ELEVATED', color: '#f97316', label: 'Elevated concern' }
   return { band: 'SEVERE', color: '#ef4444', label: 'Severe concern' }
-}
-
-// Driver-risk state metadata for the Sleep Drive UI.
-export const RISK_STATE_META: Record<
-  DriverRiskState,
-  { color: string; riskLabel: RiskLevel; description: string }
-> = {
-  NORMAL: { color: '#22c55e', riskLabel: 'SAFE', description: 'Responses close to personal baseline' },
-  ATTENTION: { color: '#eab308', riskLabel: 'MODERATE', description: 'One or more responses noticeably slower' },
-  ELEVATED: { color: '#f97316', riskLabel: 'HIGH', description: 'Repeated delays / reduced engagement' },
-  HIGH_CONCERN: { color: '#ef4444', riskLabel: 'CRITICAL', description: 'Repeated severe delays or prolonged non-response' },
 }
 
 // ---------------------------------------------------------------------------
@@ -175,19 +121,86 @@ export const PLACES: Place[] = [
 export const DEFAULT_START = PLACES[0]
 export const DEFAULT_END = PLACES[1]
 
+export const DEFAULT_HOME_PLACE: Place = {
+  label: 'Home',
+  sublabel: 'Malad West, Mumbai',
+  lat: 19.186,
+  lon: 72.8485,
+  city: 'Mumbai',
+  name: 'Malad West',
+}
+
+export const DEFAULT_WORK_PLACE: Place = {
+  label: 'Work',
+  sublabel: 'BKC, Bandra East, Mumbai',
+  lat: 19.0657,
+  lon: 72.8687,
+  city: 'Mumbai',
+  name: 'BKC Bandra East',
+}
+
 export const DEFAULT_MAP_CENTER: [number, number] = [19.1000, 72.8500]
 export const DEFAULT_ZOOM = 12
 
 // ---------------------------------------------------------------------------
-// Emergency
+// Hazard metadata
 // ---------------------------------------------------------------------------
+export const HAZARD_TYPES: { value: HazardType; label: string }[] = [
+  { value: 'pothole', label: 'Pothole' },
+  { value: 'poor_road', label: 'Poor road surface' },
+  { value: 'accident', label: 'Accident' },
+  { value: 'construction', label: 'Road works' },
+  { value: 'congestion', label: 'Heavy traffic' },
+  { value: 'road_blockage', label: 'Road blocked' },
+  { value: 'sharp_turn', label: 'Sharp turn' },
+  { value: 'dangerous_intersection', label: 'Dangerous junction' },
+  { value: 'low_visibility', label: 'Low visibility' },
+  { value: 'poor_lighting', label: 'Poor lighting' },
+  { value: 'flooding', label: 'Flooding' },
+  { value: 'other', label: 'Something else' },
+]
 
-// Hospital search radius the backend queries OpenStreetMap/Overpass with.
+/** color fills the sign, glyph is drawn on it, ink is for readable text. */
+export const SEVERITY_META: Record<HazardSeverity, { color: string; glyph: string; ink: string; label: string }> = {
+  low: { color: '#eab308', glyph: '#0f172a', ink: 'var(--ink-moderate)', label: 'Low' },
+  medium: { color: '#f97316', glyph: '#0f172a', ink: 'var(--ink-high)', label: 'Moderate' },
+  high: { color: '#ef4444', glyph: '#0f172a', ink: 'var(--ink-critical)', label: 'High' },
+  critical: { color: '#8a1538', glyph: '#ffffff', ink: 'var(--ink-severe)', label: 'Critical' },
+}
+
+// ---------------------------------------------------------------------------
+// Misc UI strings
+// ---------------------------------------------------------------------------
+export const DISCLAIMER =
+  'Scores are estimates based on past accident data and live conditions. They are not a guarantee.'
+
+export const LANGUAGES: { code: string; label: string; native: string }[] = [
+  { code: 'auto', label: 'Auto-detect', native: 'Auto' },
+  { code: 'en-IN', label: 'English', native: 'English' },
+  { code: 'hi-IN', label: 'हिंदी', native: 'Hindi' },
+  { code: 'ta-IN', label: 'தமிழ்', native: 'Tamil' },
+  { code: 'te-IN', label: 'తెలుగు', native: 'Telugu' },
+  { code: 'kn-IN', label: 'ಕನ್ನಡ', native: 'Kannada' },
+  { code: 'ml-IN', label: 'മലയാളം', native: 'Malayalam' },
+  { code: 'mr-IN', label: 'मराठी', native: 'Marathi' },
+  { code: 'bn-IN', label: 'বাংলা', native: 'Bengali' },
+  { code: 'gu-IN', label: 'ગુજરાતી', native: 'Gujarati' },
+  { code: 'pa-IN', label: 'ਪੰਜਾਬੀ', native: 'Punjabi' },
+  { code: 'od-IN', label: 'ଓଡ଼ିଆ', native: 'Odia' },
+]
+
+export const RISK_STATE_META: Record<
+  DriverRiskState,
+  { color: string; riskLabel: RiskLevel; description: string }
+> = {
+  NORMAL: { color: '#22c55e', riskLabel: 'SAFE', description: 'Responses close to personal baseline' },
+  ATTENTION: { color: '#eab308', riskLabel: 'MODERATE', description: 'One or more responses noticeably slower' },
+  ELEVATED: { color: '#f97316', riskLabel: 'HIGH', description: 'Repeated delays / reduced engagement' },
+  HIGH_CONCERN: { color: '#ef4444', riskLabel: 'CRITICAL', description: 'Repeated severe delays or prolonged non-response' },
+}
+
 export const EMERGENCY_SEARCH_RADIUS_KM = 15
 
-// Development-only GPS override: set VITE_DEV_LOCATION="lat,lon" to simulate a
-// GPS fix when the browser cannot provide one (e.g. non-HTTPS local testing).
-// Never used when a real GPS fix exists.
 const _devLocRaw = import.meta.env?.VITE_DEV_LOCATION as string | undefined
 const _devLocParts = (_devLocRaw ?? '').split(',').map((p) => Number(p.trim()))
 export const DEV_LOCATION: { lat: number; lon: number } | null =
@@ -198,38 +211,3 @@ export const DEV_LOCATION: { lat: number; lon: number } | null =
   Math.abs(_devLocParts[1]) <= 180
     ? { lat: _devLocParts[0], lon: _devLocParts[1] }
     : null
-
-// ---------------------------------------------------------------------------
-// Hazard metadata
-// ---------------------------------------------------------------------------
-export const HAZARD_TYPES: { value: HazardType; label: string }[] = [
-  { value: 'pothole', label: 'Pothole' },
-  { value: 'poor_lighting', label: 'Poor lighting' },
-  { value: 'accident', label: 'Accident' },
-  { value: 'road_blockage', label: 'Road blockage' },
-  { value: 'construction', label: 'Construction' },
-  { value: 'flooding', label: 'Flooding' },
-  { value: 'dangerous_intersection', label: 'Dangerous intersection' },
-]
-
-export const SEVERITY_META: Record<HazardSeverity, { color: string; label: string; bg: string }> = {
-  low: { color: '#eab308', label: 'Low', bg: 'bg-yellow-100 text-yellow-700' },
-  medium: { color: '#f97316', label: 'Medium', bg: 'bg-orange-100 text-orange-700' },
-  high: { color: '#ef4444', label: 'High', bg: 'bg-red-100 text-red-700' },
-}
-
-export const HAZARD_ICON_COLOR: Record<HazardType, string> = {
-  pothole: '#f97316',
-  poor_lighting: '#a16207',
-  accident: '#ef4444',
-  road_blockage: '#dc2626',
-  construction: '#f59e0b',
-  flooding: '#3b82f6',
-  dangerous_intersection: '#7c3aed',
-}
-
-// ---------------------------------------------------------------------------
-// Misc UI strings
-// ---------------------------------------------------------------------------
-export const DISCLAIMER =
-  'AI-estimated road risk. This is a hackathon prototype — scores are estimates, not guarantees.'

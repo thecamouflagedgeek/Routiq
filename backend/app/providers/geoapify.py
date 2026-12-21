@@ -12,6 +12,7 @@ import httpx
 
 from app.config import settings
 from app.providers.base import Point
+from app.providers.maneuvers import geoapify_maneuver, join_legs
 from app.services.http import Log
 
 
@@ -200,66 +201,57 @@ class GeoapifyProvider:
     async def route_with_steps(
         self, start: Point, end: Point
     ) -> tuple[list[list[float]], float, float, list[dict]] | None:
-        """Full route with geometry and turn-by-turn steps.
-        
-        Returns (geometry, distance_km, duration_min, steps) or None."""
-        lat1, lon1 = start
-        lat2, lon2 = end
-        
-        url = (
-            f"{self._base}/v1/routing"
-            f"?waypoints={lat1},{lon1}|{lat2},{lon2}"
-            f"&mode=drive"
-            # Congestion-aware speed modeling: free-flow ETAs are unrealistically
-            # short (e.g. 16.5 min Bandra->Kandivali vs ~45-70 min real time).
-            f"&traffic=approximated"
-            f"&details=instruction_details"
-            f"&apiKey={self._key}"
-        )
-        
+        """Returns (geometry, distance_km, duration_min, steps) or None."""
+        return await self.navigate([start, end])
+
+    async def navigate(
+        self, points: list[Point], route_type: str = "balanced"
+    ) -> tuple[list[list[float]], float, float, list[dict]] | None:
+        """Route through all points, with turn-by-turn steps.
+
+        traffic=approximated: free-flow ETAs are unrealistically short
+        (e.g. 16.5 min Bandra->Kandivali vs ~45-70 min real time)."""
+        params = {
+            "waypoints": "|".join(f"{lat},{lon}" for lat, lon in points),
+            "mode": "drive",
+            "type": route_type,
+            "traffic": "approximated",
+            "details": "instruction_details",
+            "apiKey": self._key,
+        }
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.get(url)
+                resp = await client.get(f"{self._base}/v1/routing", params=params)
                 resp.raise_for_status()
                 data = resp.json()
-            
             features = data.get("features") or []
             if not features:
                 return None
-            
-            feature = features[0]
-            props = feature.get("properties") or {}
-            geom = feature.get("geometry") or {}
-            
-            # Extract geometry
-            coords = geom.get("coordinates") or []
-            if not coords:
+            props = features[0].get("properties") or {}
+            lines = (features[0].get("geometry") or {}).get("coordinates") or []
+            if not lines:
                 return None
-            
-            # Geoapify returns [[[lon, lat], ...]] (nested)
-            if coords and isinstance(coords[0], list) and isinstance(coords[0][0], list):
-                coords = coords[0]  # unwrap
-            
-            geometry = [[lat, lon] for lon, lat in coords]
-            
-            distance_km = props.get("distance", 0) / 1000.0
-            duration_min = props.get("time", 0) / 60.0
-            
-            # Extract steps from legs
-            steps: list[dict] = []
-            legs = props.get("legs") or []
-            for leg in legs:
+            if not isinstance(lines[0][0], list):
+                lines = [lines]  # single LineString
+
+            legs = []
+            for line, leg in zip(lines, props.get("legs") or []):
+                steps = []
                 for step in leg.get("steps") or []:
-                    instruction = step.get("instruction", {}).get("text", "Continue")
-                    distance_m = int(step.get("distance", 0))
+                    info = step.get("instruction") or {}
                     steps.append({
-                        "instruction": instruction,
-                        "distance_m": distance_m,
-                        "name": "",
+                        "instruction": info.get("text") or "Continue",
+                        "maneuver": geoapify_maneuver(info.get("type") or ""),
+                        "name": (info.get("streets") or [""])[0],
+                        "index": int(step.get("from_index", 0)),
+                        "distance_m": int(step.get("distance", 0)),
+                        "duration_s": float(step.get("time", 0)),
                     })
-            
-            return geometry, distance_km, duration_min, steps
-            
+                legs.append(([[lat, lon] for lon, lat in line], steps))
+            if not legs:
+                return None
+            geometry, steps = join_legs(legs)
+            return geometry, props.get("distance", 0) / 1000.0, props.get("time", 0) / 60.0, steps
         except Exception as exc:
-            Log.warn("geoapify", f"routing failed: {type(exc).__name__}: {exc}")
+            Log.warn("geoapify", f"routing failed: {type(exc).__name__}")
             return None

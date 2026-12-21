@@ -18,7 +18,6 @@ scoring path. 100 = safest, 0 = highest risk.
 """
 from __future__ import annotations
 
-import hashlib
 
 from app.config import (
     RECOMMENDATIONS,
@@ -38,7 +37,7 @@ from app.services.risk_data import (
     RiskMatch,
 )
 
-SEVERITY_PENALTY = {"low": 10, "medium": 18, "high": 34}
+SEVERITY_PENALTY = {"low": 10, "medium": 18, "high": 34, "critical": 46}
 TYPE_PENALTY = {
     "pothole": 1.2,
     "poor_lighting": 0.8,
@@ -47,25 +46,20 @@ TYPE_PENALTY = {
     "construction": 0.9,
     "flooding": 1.8,
     "dangerous_intersection": 1.2,
+    "congestion": 0.6,
+    "sharp_turn": 1.0,
+    "poor_road": 1.1,
+    "low_visibility": 1.0,
+    "other": 1.0,
 }
+
+DARK_TYPES = {"poor_lighting", "low_visibility"}
+SURFACE_TYPES = {"pothole", "poor_road"}
 
 # Neutral baseline for factors the real datasets carry no information about.
 # "No data" is treated as neither safe nor unsafe, so the score is dominated
 # by real evidence rather than fabricated reasons.
 NEUTRAL_BASELINE = 75.0
-
-STREET_NAMES = [
-    "Lincoln Ave", "Market St", "Riverside Dr", "Oakwood Blvd", "Cedar Ln",
-    "Parkway Dr", "Sunset Rd", "Harbor St", "Maple Ave", "Elm St",
-    "Grand Ave", "Lakeview Rd", "Union St", "Central Blvd", "Hillcrest Dr",
-    "Broadway", "Main St", "Coast Hwy", "Meadow Ln", "Skyline Rd",
-]
-
-
-def _hash01(*parts: object) -> float:
-    raw = "|".join(str(p) for p in parts).encode()
-    return int(hashlib.md5(raw).hexdigest()[:8], 16) / 0xFFFFFFFF
-
 
 def _midpoint(geometry: list[list[float]]) -> Point:
     n = len(geometry)
@@ -115,10 +109,17 @@ class SafetyEngine:
         else:
             traffic_values = [await self.traffic.traffic_condition(m) for m in midpoints]
         out: list[Segment] = []
+        from_km = 0.0
         for idx, seg in enumerate(segments_geo):
-            out.append(await self.score_segment(
+            scored = await self.score_segment(
                 idx, seg, w, traffic=traffic_values[idx],
-                weather=weather, traffic_live=traffic_live))
+                weather=weather, traffic_live=traffic_live)
+            to_km = from_km + self._length_km(seg)
+            if scored.name == f"Stretch {idx + 1}":
+                # Unnamed road: say where it is on the route instead.
+                scored.name = f"Km {from_km:.1f} to {to_km:.1f}"
+            from_km = to_km
+            out.append(scored)
         return out
 
     # ------------------------------------------------------------- one segment
@@ -145,7 +146,7 @@ class SafetyEngine:
         # The datasets contain no lighting data -> honest neutral baseline.
         # User-reported poor lighting and real weather (night/rain) still apply.
         lighting = NEUTRAL_BASELINE
-        if any(h.type == "poor_lighting" for h in user_hazards):
+        if any(h.type in DARK_TYPES for h in user_hazards):
             lighting -= 28
         lighting -= wx["lighting"]
         lighting = _clamp(lighting)
@@ -158,7 +159,7 @@ class SafetyEngine:
         # The datasets contain no surface data -> honest neutral baseline.
         # User-reported potholes and real weather still apply.
         quality = NEUTRAL_BASELINE
-        potholes = [h for h in user_hazards if h.type == "pothole"]
+        potholes = [h for h in user_hazards if h.type in SURFACE_TYPES]
         if potholes:
             quality -= min(40.0, len(potholes) * 14 + _hazard_penalty(potholes) * 0.3)
         quality -= wx["road_quality"]
@@ -181,7 +182,7 @@ class SafetyEngine:
         risk = risk_level_for(score)
 
         explanation = self._explain(factors, hazards, w, matches, traffic_live)
-        name = self._name(idx, mid, matches)
+        name = self._name(idx, matches)
         risk_locations = [self._match_model(m) for m in matches]
 
         return Segment(
@@ -234,13 +235,13 @@ class SafetyEngine:
         user_accident = any(h.type == "accident" for h in hazards if h.source == "user")
         details = {
             "hazards": lambda: self._hazard_detail(hazards),
-            "lighting": lambda: ("Poor lighting reported by a user nearby" if any(
-                h.type == "poor_lighting" and h.source == "user" for h in hazards)
+            "lighting": lambda: ("Poor lighting or visibility reported by a user nearby" if any(
+                h.type in DARK_TYPES and h.source == "user" for h in hazards)
                 else "No lighting data in source datasets — treated as neutral"),
             "accidents": lambda: (
                 ("User-reported accident nearby; " if user_accident else "") + dataset_summary),
-            "road_quality": lambda: ("Potholes reported by users on this segment" if any(
-                h.type == "pothole" and h.source == "user" for h in hazards)
+            "road_quality": lambda: ("Surface problems reported by users on this segment" if any(
+                h.type in SURFACE_TYPES and h.source == "user" for h in hazards)
                 else "No road surface data in source datasets — treated as neutral"),
             "traffic": lambda: self._traffic_detail(factors["traffic"], traffic_live),
         }
@@ -286,14 +287,12 @@ class SafetyEngine:
         return polyline_length_km(geometry)
 
     @staticmethod
-    def _name(idx: int, mid: Point, matches: list[RiskMatch]) -> str:
-        letter = chr(65 + (idx % 26))
-        # When the segment passes a real corridor, use its real road name.
+    def _name(idx: int, matches: list[RiskMatch]) -> str:
+        # Only a real corridor gives a real road name; never invent one.
         for m in matches:
             if m.location.source == HIGH_RISK_CORRIDOR:
-                return f"Segment {letter} · {m.location.name}"
-        street = STREET_NAMES[int(_hash01("street", mid[0], mid[1]) * len(STREET_NAMES))]
-        return f"Segment {letter} · {street}"
+                return m.location.name
+        return f"Stretch {idx + 1}"
 
 
 def overall_score(segments: list[Segment]) -> tuple[float, str, str]:

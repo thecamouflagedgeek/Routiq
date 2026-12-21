@@ -1,8 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { cumulativeM } from '../lib/geo'
 import type { LatLng, RouteResponse, Segment } from '../types'
 
-// Speed in simulation steps per second (each step advances ~1 geometry point)
 const STEPS_PER_SECOND = 3
+// The demo is a time-lapse: a longer route takes longer, within these limits.
+const DEMO_MIN_S = 60
+const DEMO_MAX_S = 240
+const DEMO_MPS = 90
+
+function demoSpeed(totalM: number): number {
+  return totalM / Math.max(DEMO_MIN_S, Math.min(DEMO_MAX_S, totalM / DEMO_MPS))
+}
 
 export type SimPhase = 'idle' | 'running' | 'paused' | 'finished'
 
@@ -15,6 +23,7 @@ export interface SimState {
   phase: SimPhase
   position: LatLng | null          // current vehicle [lat, lon]
   positionIndex: number            // index into route.geometry
+  speed: number                    // metres per second of the time-lapse
   progress: number                 // 0–1
   currentSegment: Segment | null
   nextSegment: Segment | null
@@ -48,6 +57,7 @@ export function useSimulation(route: RouteResponse | null) {
     phase: 'idle',
     position: null,
     positionIndex: 0,
+    speed: 0,
     progress: 0,
     currentSegment: null,
     nextSegment: null,
@@ -57,7 +67,9 @@ export function useSimulation(route: RouteResponse | null) {
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const phaseRef = useRef<SimPhase>('idle')
-  const indexRef = useRef(0)
+  const alongRef = useRef(0)
+  const cumulative = useMemo(() => (route ? cumulativeM(route.geometry) : [0]), [route])
+  const totalM = cumulative[cumulative.length - 1]
 
   const clearTick = useCallback(() => {
     if (intervalRef.current) {
@@ -70,9 +82,17 @@ export function useSimulation(route: RouteResponse | null) {
     if (!route || phaseRef.current !== 'running') return
     const geo = route.geometry
     const totalPts = geo.length
-    indexRef.current = Math.min(indexRef.current + 1, totalPts - 1)
-    const idx = indexRef.current
-    const progress = idx / Math.max(1, totalPts - 1)
+    const speed = demoSpeed(totalM)
+    alongRef.current = Math.min(alongRef.current + speed / STEPS_PER_SECOND, totalM)
+    const along = alongRef.current
+    const next = Math.max(1, cumulative.findIndex(m => m >= along))
+    const t = (along - cumulative[next - 1]) / Math.max(0.01, cumulative[next] - cumulative[next - 1])
+    const position: LatLng = [
+      geo[next - 1][0] + t * (geo[next][0] - geo[next - 1][0]),
+      geo[next - 1][1] + t * (geo[next][1] - geo[next - 1][1]),
+    ]
+    const idx = along >= totalM ? totalPts - 1 : next - 1
+    const progress = along / Math.max(1, totalM)
 
     const { seg, idx: segIdx } = findSegmentForIndex(idx, route)
     const nextSeg = route.segments[segIdx + 1] ?? null
@@ -82,8 +102,9 @@ export function useSimulation(route: RouteResponse | null) {
 
     setState(prev => ({
       ...prev,
-      position: [geo[idx][0], geo[idx][1]],
+      position,
       positionIndex: idx,
+      speed,
       progress,
       currentSegment: seg,
       nextSegment: nextSeg,
@@ -91,22 +112,23 @@ export function useSimulation(route: RouteResponse | null) {
       demoPhase,
     }))
 
-    if (idx >= totalPts - 1) {
+    if (along >= totalM) {
       phaseRef.current = 'finished'
       clearTick()
       setState(prev => ({ ...prev, phase: 'finished' }))
     }
-  }, [route, clearTick])
+  }, [route, cumulative, totalM, clearTick])
 
   const start = useCallback(() => {
     if (!route) return
-    indexRef.current = 0
+    alongRef.current = 0
     phaseRef.current = 'running'
     const geo = route.geometry
     setState({
       phase: 'running',
       position: [geo[0][0], geo[0][1]],
       positionIndex: 0,
+      speed: demoSpeed(totalM),
       progress: 0,
       currentSegment: route.segments[0] ?? null,
       nextSegment: route.segments[1] ?? null,
@@ -115,7 +137,7 @@ export function useSimulation(route: RouteResponse | null) {
     })
     clearTick()
     intervalRef.current = setInterval(tick, 1000 / STEPS_PER_SECOND)
-  }, [route, clearTick, tick])
+  }, [route, totalM, clearTick, tick])
 
   const pause = useCallback(() => {
     phaseRef.current = 'paused'
@@ -134,11 +156,12 @@ export function useSimulation(route: RouteResponse | null) {
   const reset = useCallback(() => {
     clearTick()
     phaseRef.current = 'idle'
-    indexRef.current = 0
+    alongRef.current = 0
     setState({
       phase: 'idle',
       position: null,
       positionIndex: 0,
+      speed: 0,
       progress: 0,
       currentSegment: null,
       nextSegment: null,

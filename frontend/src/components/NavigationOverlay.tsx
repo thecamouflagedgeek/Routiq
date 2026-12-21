@@ -117,7 +117,7 @@ export function NavigationOverlay({
       </div>
 
       {/* bottom controls */}
-      <div className="pointer-events-auto absolute inset-x-0 bottom-0 flex items-center justify-between gap-3 bg-gradient-to-t from-black/25 to-transparent px-4 pb-[max(env(safe-area-inset-bottom),1rem)] pt-8">
+      <div className="pointer-events-auto absolute inset-x-0 bottom-0 flex items-center justify-between gap-3 bg-black/40 px-4 pb-[max(env(safe-area-inset-bottom),1rem)] pt-8">
         <button
           type="button"
           onClick={onExit}

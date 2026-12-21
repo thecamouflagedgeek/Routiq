@@ -26,9 +26,14 @@ HazardType = Literal[
     "construction",
     "flooding",
     "dangerous_intersection",
+    "congestion",
+    "sharp_turn",
+    "poor_road",
+    "low_visibility",
+    "other",
 ]
 
-HazardSeverity = Literal["low", "medium", "high"]
+HazardSeverity = Literal["low", "medium", "high", "critical"]
 
 HAZARD_LABELS: dict[str, str] = {
     "pothole": "Pothole",
@@ -38,9 +43,14 @@ HAZARD_LABELS: dict[str, str] = {
     "construction": "Construction",
     "flooding": "Flooding",
     "dangerous_intersection": "Dangerous intersection",
+    "congestion": "Heavy traffic",
+    "sharp_turn": "Sharp turn",
+    "poor_road": "Poor road surface",
+    "low_visibility": "Low visibility",
+    "other": "Other hazard",
 }
 
-SEVERITY_WEIGHT = {"low": 0.4, "medium": 0.7, "high": 1.0}
+SEVERITY_WEIGHT = {"low": 0.4, "medium": 0.7, "high": 1.0, "critical": 1.3}
 
 
 class HazardIn(BaseModel):
@@ -56,6 +66,7 @@ class Hazard(HazardIn):
     source: Literal["demo", "user", "dataset"] = "user"
     reported_at: str = Field(default_factory=utcnow)
     distance_m: Optional[float] = None  # set when attached to a segment
+    detail: Optional[str] = None  # evidence behind a dataset record
 
 
 # --------------------------------------------------------------------------
@@ -107,6 +118,17 @@ class RiskLocationMatch(BaseModel):
     detail: str  # real evidence: counts + reporting period
 
 
+class RouteStep(BaseModel):
+    """One manoeuvre from the routing provider, placed on the geometry."""
+
+    maneuver: str
+    instruction: str
+    name: str = ""
+    index: int  # position in RouteResponse.geometry where it happens
+    distance_m: int
+    duration_s: float
+
+
 class RouteResponse(BaseModel):
     source: Literal["live", "demo"]
     provider: str
@@ -120,6 +142,7 @@ class RouteResponse(BaseModel):
     overall_risk: str
     overall_color: str
     hazards: list[Hazard] = Field(default_factory=list)
+    steps: list[RouteStep] = Field(default_factory=list)  # empty: provider gave no turns
     weather: Optional[dict] = None  # current conditions at route midpoint
     computed_at: str = Field(default_factory=utcnow)
 

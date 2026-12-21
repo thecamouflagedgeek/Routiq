@@ -1,129 +1,223 @@
 import type { ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { X } from 'lucide-react'
 import { RISK_META } from '../config'
-import type { RiskLevel } from '../types'
-
-export function DataBadge({ source, className = '' }: { source: 'live' | 'demo'; className?: string }) {
-  const live = source === 'live'
-  return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-bold tracking-widest ${
-        live
-          ? 'border-green-200 bg-green-50 text-green-700 dark:border-green-900 dark:bg-green-950 dark:text-green-400'
-          : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-400'
-      } ${className}`}
-    >
-      <span className={`h-1.5 w-1.5 rounded-full pulse-dot ${live ? 'bg-green-500' : 'bg-amber-500'}`} />
-      {live ? 'LIVE DATA' : 'DEMO DATA'}
-    </span>
-  )
-}
+import { useDialog } from '../hooks/useDialog'
+import type { RiskLevel, Segment } from '../types'
 
 export function RiskBadge({ level, className = '' }: { level: RiskLevel; className?: string }) {
   const meta = RISK_META[level]
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-widest ${className}`}
-      style={{ backgroundColor: `${meta.color}1a`, color: meta.color }}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${className}`}
+      style={{ backgroundColor: `${meta.color}24`, color: meta.ink }}
     >
-      <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: meta.color }} />
-      {meta.label}
+      <span className="h-2 w-2 rounded-full" style={{ backgroundColor: meta.color }} />
+      {level === 'SAFE' ? 'Safe' : `${meta.label} risk`}
     </span>
   )
 }
 
 export function SectionLabel({ children }: { children: ReactNode }) {
+  return <h3 className="text-sm font-semibold" style={{ color: 'var(--text-2)' }}>{children}</h3>
+}
+
+/** The route as a strip, each stretch sized by length and coloured by risk. */
+export function RiskRibbon({
+  segments,
+  progress,
+  onSelect,
+}: {
+  segments: Segment[]
+  progress?: number
+  onSelect?: (segment: Segment) => void
+}) {
   return (
-    <div
-      className="text-[10px] font-semibold uppercase tracking-[0.16em]"
-      style={{ color: 'var(--text-4)' }}
-    >
-      {children}
+    <div className="relative">
+      <div className="flex gap-[3px]">
+        {segments.map((segment, i) => {
+          const bar = (
+            <span
+              className={`block h-2.5 w-full ${i === 0 ? 'rounded-l-full' : ''} ${i === segments.length - 1 ? 'rounded-r-full' : ''}`}
+              style={{ background: RISK_META[segment.risk_level].color }}
+            />
+          )
+          const style = { flexGrow: Math.max(segment.distance_km, 0.05), flexBasis: 0 }
+          return onSelect ? (
+            <button
+              key={segment.id}
+              type="button"
+              style={style}
+              onClick={() => onSelect(segment)}
+              aria-label={`${segment.name}, ${RISK_META[segment.risk_level].label} risk, ${segment.safety_score} out of 100`}
+              className="min-w-0 cursor-pointer py-3 hover:opacity-75"
+            >
+              {bar}
+            </button>
+          ) : <span key={segment.id} style={style} className="min-w-0 py-1.5">{bar}</span>
+        })}
+      </div>
+      {progress != null && (
+        <span
+          aria-hidden
+          className="absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-white bg-[var(--blue)] transition-[left] duration-300 ease-linear"
+          style={{ left: `${Math.min(100, Math.max(0, progress * 100))}%`, boxShadow: 'var(--shadow-md)' }}
+        />
+      )}
     </div>
   )
 }
 
-export function ScoreGauge({
-  score,
-  size = 92,
-  label,
-  className = '',
-}: {
-  score: number
-  size?: number
-  label?: string
-  className?: string
-}) {
-  const meta = RISK_META[score >= 80 ? 'SAFE' : score >= 60 ? 'MODERATE' : score >= 45 ? 'HIGH' : 'CRITICAL']
+export function ScoreGauge({ score, size = 112, caption }: { score: number | null; size?: number; caption: string }) {
+  const level: RiskLevel = score == null || score >= 80 ? 'SAFE' : score >= 60 ? 'MODERATE' : score >= 45 ? 'HIGH' : 'CRITICAL'
   const r = (size - 12) / 2
   const circ = 2 * Math.PI * r
-  const filled = (score / 100) * circ
   return (
-    <div className={`relative inline-flex items-center justify-center ${className}`} style={{ width: size, height: size }}>
+    <div className="relative shrink-0" style={{ width: size, height: size }} role="img" aria-label={`${caption}: ${score ?? 'not measured yet'}`}>
       <svg width={size} height={size} className="-rotate-90">
         <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--bg-3)" strokeWidth={9} />
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={r}
-          fill="none"
-          stroke={meta.color}
-          strokeWidth={9}
-          strokeLinecap="round"
-          strokeDasharray={`${filled} ${circ}`}
-          style={{ transition: 'stroke-dasharray 0.8s cubic-bezier(0.2,0.8,0.3,1)' }}
-        />
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-2">
-        <span className="text-xl font-black leading-none" style={{ color: 'var(--text)' }}>{score}</span>
-        {label && (
-          <span className="mt-0.5 text-[8px] font-bold uppercase tracking-wider leading-tight max-w-[70px] truncate" style={{ color: 'var(--text-4)' }}>
-            {label}
-          </span>
+        {score != null && score > 0 && (
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={r}
+            fill="none"
+            stroke={RISK_META[level].color}
+            strokeWidth={9}
+            strokeLinecap="round"
+            strokeDasharray={`${(score / 100) * circ} ${circ}`}
+            style={{ transition: 'stroke-dasharray 0.8s cubic-bezier(0.2,0.8,0.3,1)' }}
+          />
         )}
-      </div>
+      </svg>
+      <span className="absolute inset-0 flex items-center justify-center font-display text-3xl font-semibold tabular-nums">
+        {score ?? '–'}
+      </span>
     </div>
   )
 }
 
-export function Spinner({ className = 'h-4 w-4' }: { className?: string }) {
+export function Switch({ checked, onChange, label, hint }: { checked: boolean; onChange: (on: boolean) => void; label: string; hint?: string }) {
   return (
-    <svg className={`animate-spin ${className}`} viewBox="0 0 24 24" fill="none">
-      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-      <path className="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
-    </svg>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className="flex min-h-[52px] w-full cursor-pointer items-center justify-between gap-4 py-2 text-left"
+    >
+      <span>
+        <span className="block text-sm font-semibold">{label}</span>
+        {hint && <span className="block text-xs leading-relaxed" style={{ color: 'var(--text-3)' }}>{hint}</span>}
+      </span>
+      <span
+        className="relative h-7 w-12 shrink-0 rounded-full transition-colors"
+        style={{ background: checked ? 'var(--blue)' : 'var(--text-4)' }}
+      >
+        <span className={`absolute left-1 top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${checked ? 'translate-x-5' : ''}`} />
+      </span>
+    </button>
   )
 }
 
-export function PillButton({
-  children,
-  onClick,
-  variant = 'black',
-  className = '',
-  disabled,
-  title,
-}: {
-  children: ReactNode
-  onClick?: () => void
-  variant?: 'black' | 'grey' | 'outline' | 'red'
-  className?: string
-  disabled?: boolean
-  title?: string
-}) {
-  const styleMap: Record<string, React.CSSProperties> = {
-    black: { background: 'var(--text)', color: 'var(--bg)' },
-    grey: { background: 'var(--bg-3)', color: 'var(--text)' },
-    outline: { border: '1px solid var(--border)', color: 'var(--text)', background: 'var(--surface)' },
-    red: { background: '#dc2626', color: '#fff' },
-  }
+export function IconButton({ label, onClick, children, className = '' }: { label: string; onClick: () => void; children: ReactNode; className?: string }) {
   return (
     <button
-      title={title}
-      disabled={disabled}
+      type="button"
+      aria-label={label}
+      title={label}
       onClick={onClick}
-      className={`inline-flex cursor-pointer items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold transition-all disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
-      style={styleMap[variant]}
+      className={`flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full hover:bg-[var(--bg-2)] active:scale-95 ${className}`}
+      style={{ color: 'var(--text-2)' }}
     >
       {children}
     </button>
+  )
+}
+
+const BUTTON_STYLES = {
+  primary: { background: 'var(--blue)', color: 'var(--on-accent)' },
+  quiet: { background: 'var(--quiet)', color: 'var(--on-quiet)' },
+  outline: { border: '1px solid var(--border)', color: 'var(--text)', background: 'var(--surface)' },
+  danger: { background: 'var(--danger)', color: '#fff' },
+} as const
+
+export function Button({
+  children,
+  onClick,
+  variant = 'primary',
+  className = '',
+  disabled,
+}: {
+  children: ReactNode
+  onClick?: () => void
+  variant?: keyof typeof BUTTON_STYLES
+  className?: string
+  disabled?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className={`inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-2xl px-5 text-sm font-semibold hover:brightness-95 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+      style={BUTTON_STYLES[variant]}
+    >
+      {children}
+    </button>
+  )
+}
+
+/** Centred dialog that docks to the bottom edge on phones. */
+export function Modal({ title, subtitle, onClose, children }: { title: string; subtitle?: string; onClose: () => void; children: ReactNode }) {
+  const ref = useDialog<HTMLDivElement>(onClose)
+  // In a portal, so no ancestor's stacking order can cover it.
+  return createPortal(
+    <div className="fixed inset-0 z-[1400] flex items-end justify-center bg-slate-950/45 sm:items-center sm:p-4" onClick={onClose}>
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+        onClick={event => event.stopPropagation()}
+        className="sheet-up flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] sm:rounded-[28px]"
+        style={{ background: 'var(--surface)', color: 'var(--text)', boxShadow: 'var(--shadow-xl)' }}
+      >
+        <header className="flex items-start justify-between gap-3 pb-2 pl-5 pr-3 pt-4">
+          <div className="pt-1.5">
+            <h2 className="text-xl font-semibold leading-tight">{title}</h2>
+            {subtitle && <p className="mt-1 line-clamp-3 text-sm" style={{ color: 'var(--text-3)' }}>{subtitle}</p>}
+          </div>
+          <IconButton label="Close" onClick={onClose}><X size={20} /></IconButton>
+        </header>
+        <div className="slim-scroll min-h-0 flex-1 overflow-y-auto px-5 pb-[max(20px,env(safe-area-inset-bottom))]">{children}</div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+/** Map-side detail panel: bottom sheet on phones, right-hand card from md up. */
+export function SidePanel({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const ref = useDialog<HTMLElement>(onClose)
+  return (
+    <>
+      <div className="fixed inset-0 z-[1299] bg-slate-950/35 md:hidden" onClick={onClose} />
+      <aside
+        ref={ref}
+        role="dialog"
+        aria-label={title}
+        tabIndex={-1}
+        className="sheet-up fixed inset-x-0 bottom-0 z-[1300] flex max-h-[82dvh] flex-col overflow-hidden rounded-t-[28px] md:absolute md:inset-x-auto md:bottom-28 md:right-4 md:top-4 md:max-h-none md:w-[360px] md:rounded-[24px] lg:right-8 lg:top-8"
+        style={{ background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', boxShadow: 'var(--shadow-xl)' }}
+      >
+        <header className="flex shrink-0 items-center justify-between gap-3 py-2 pl-5 pr-2">
+          <h2 className="truncate text-lg font-semibold">{title}</h2>
+          <IconButton label="Close" onClick={onClose}><X size={20} /></IconButton>
+        </header>
+        {children}
+      </aside>
+    </>
   )
 }

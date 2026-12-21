@@ -10,6 +10,7 @@ When GEOAPIFY_API_KEY is configured, Geoapify is used instead (faster, no rate l
 """
 from __future__ import annotations
 
+import re
 from app.config import settings
 from app.models import Hospital
 from app.providers.base import Point
@@ -24,6 +25,32 @@ class HospitalProviderUnavailable(RuntimeError):
 
 class NoHospitalsFound(RuntimeError):
     """Raised when a live emergency search completes with no hospitals."""
+
+
+_SPECIALTY = re.compile(
+    r"\b(eye|netralaya|optical|ophthalm\w*|dental|dentist\w*|skin|derma\w*|hair|cosmetic|"
+    r"fertility|ivf|maternity|nursing home|veterinary|animal|pet|ayurved\w*|homoeopath\w*|"
+    r"homeopath\w*|physiotherapy|psychiatr\w*|rehab\w*|de-?addiction)\b",
+    re.IGNORECASE,
+)
+
+
+def is_specialty(name: str) -> bool:
+    """True when the name says the facility is not a general/trauma hospital."""
+    return bool(_SPECIALTY.search(name or ""))
+
+
+_HOSPITAL = re.compile(r"hospital|medical (college|cent)|trauma|health cent|nursing home|infirmary|aiims|रुग्णालय|अस्पताल|हॉस्पिटल", re.I)
+_NOT_EMERGENCY = re.compile(r"\b(lab(orator(y|ies))?|patholog\w*|diagnostics?|clinic|dispensary|blood bank|pharmacy|imaging|scans?)\b", re.I)
+
+
+def emergency_rank(name: str) -> int:
+    """0 for places that look like a general hospital, 1 for everything else.
+
+    Map data files labs, clinics and single doctors under "hospital" too, and
+    sending a crash victim to one of those costs time."""
+    general = bool(_HOSPITAL.search(name)) and not _NOT_EMERGENCY.search(name) and not is_specialty(name)
+    return 0 if general else 1
 
 
 class HospitalProvider:
@@ -101,7 +128,7 @@ class HospitalProvider:
                 lon=h["lon"],
                 distance_km=round(distance, 2),
                 eta_min=round(eta_min, 1) if eta_min is not None else None,
-                phone=h.get("phone", ""),
+                phone=str(h.get("phone") or ""),
                 source="live",
                 eta_source="live" if eta_min is not None else "unavailable",
             ))
@@ -110,6 +137,7 @@ class HospitalProvider:
         # distance so the user still sees what exists nearby.
         hospitals.sort(
             key=lambda h: (
+                emergency_rank(h.name),
                 h.eta_min is None,
                 h.eta_min if h.eta_min is not None else float("inf"),
                 h.distance_km,

@@ -21,6 +21,7 @@ response always declares whether data is LIVE or DEMO.
 from __future__ import annotations
 
 import os
+from typing import Optional
 import re
 import time
 from contextlib import asynccontextmanager
@@ -67,7 +68,7 @@ from app.providers.hospitals import (
 from app.providers.overpass import HospitalSearchError
 from app.providers.routing import (
     get_emergency_route,
-    get_route,
+    get_route, get_route_options,
     get_route_alternatives,
     haversine_km,
     polyline_length_km,
@@ -201,41 +202,47 @@ safety = SafetyEngine(risk_data=risk_data)
 fatigue = FatigueEngine()
 
 
-async def build_route_response(start: tuple[float, float], end: tuple[float, float]) -> Optional[RouteResponse]:
+async def build_route_response(
+    start: tuple[float, float], end: tuple[float, float], via: Optional[tuple[float, float]] = None
+) -> Optional[RouteResponse]:
     """Single route pipeline shared by /api/route and journey recalculation.
 
     Returns None when no valid route can be produced; callers must surface that
     instead of fabricating a fallback route.
     """
     try:
-        geometry, duration_min, source, provider, route_traffic = await get_route(start, end)
-        if len(geometry) < 2:
-            return None
-        segments_geo = segment_route(geometry)
-        weather = await get_weather(geometry[len(geometry) // 2])
-        segments = await safety.score_route_async(
-            geometry, segments_geo, weather=weather, route_traffic=route_traffic
-        )
-        score, risk, color = overall_score(segments)
-        hazards = hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40)
-        return RouteResponse(
-            source=source,
-            provider=provider,
-            start=start,
-            end=end,
-            distance_km=round(polyline_length_km(geometry), 2),
-            duration_min=round(duration_min, 1),
-            geometry=geometry,
-            segments=segments,
-            overall_score=score,
-            overall_risk=risk,
-            overall_color=color,
-            hazards=hazards,
-            weather=weather,
-        )
+        return await score_route(await get_route(start, end, via), start, end)
     except Exception as exc:  # noqa: BLE001 — a failed route must not crash chat
-        Log.warn("routing", f"route calculation failed: {type(exc).__name__}: {exc}")
+        Log.warn("routing", f"route calculation failed: {type(exc).__name__}")
         return None
+
+
+async def score_route(found: dict, start, end) -> Optional[RouteResponse]:
+    geometry = found["geometry"]
+    if len(geometry) < 2:
+        return None
+    segments_geo = segment_route(geometry)
+    weather = await get_weather(geometry[len(geometry) // 2])
+    segments = await safety.score_route_async(
+        geometry, segments_geo, weather=weather, route_traffic=found["traffic"]
+    )
+    score, risk, color = overall_score(segments)
+    return RouteResponse(
+        source=found["source"],
+        provider=found["provider"],
+        start=start,
+        end=end,
+        distance_km=round(polyline_length_km(geometry), 2),
+        duration_min=round(found["duration_min"], 1),
+        geometry=geometry,
+        steps=found["steps"],
+        segments=segments,
+        overall_score=score,
+        overall_risk=risk,
+        overall_color=color,
+        hazards=hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40),
+        weather=weather,
+    )
 
 # Startup banner — provider availability only, never keys.
 Log.info(
@@ -343,12 +350,28 @@ async def route(
     start_lon: float = Query(ge=-180, le=180),
     end_lat: float = Query(ge=-90, le=90),
     end_lon: float = Query(ge=-180, le=180),
+    via_lat: Optional[float] = Query(default=None, ge=-90, le=90),
+    via_lon: Optional[float] = Query(default=None, ge=-180, le=180),
 ) -> RouteResponse:
     start, end = (start_lat, start_lon), (end_lat, end_lon)
-    response = await build_route_response(start, end)
+    via = (via_lat, via_lon) if via_lat is not None and via_lon is not None else None
+    response = await build_route_response(start, end, via)
     if response is None:
         raise HTTPException(status_code=502, detail="Could not calculate a route")
     return response
+
+
+@app.get("/api/route/options", response_model=list[RouteResponse])
+async def route_options(
+    start_lat: float = Query(ge=-90, le=90),
+    start_lon: float = Query(ge=-180, le=180),
+    end_lat: float = Query(ge=-90, le=90),
+    end_lon: float = Query(ge=-180, le=180),
+) -> list[RouteResponse]:
+    """The route from /api/route plus any genuinely different live ones."""
+    start, end = (start_lat, start_lon), (end_lat, end_lon)
+    scored = [await score_route(option, start, end) for option in await get_route_options(start, end)]
+    return [route for route in scored if route]
 
 
 @app.get("/api/route/alternatives", response_model=list[RouteAlternative])
@@ -435,7 +458,7 @@ async def geocode_coordinates(query: str) -> Optional[tuple[float, float]]:
     try:
         results = await geocode_svc.geocode(query)
     except Exception as exc:  # noqa: BLE001 — geocoding is optional here
-        Log.warn("journey", f"geocode failed: {type(exc).__name__}: {exc}")
+        Log.warn("journey", f"geocode failed: {type(exc).__name__}")
         return None
     if not results:
         return None
@@ -604,8 +627,13 @@ def _journey_chat_response(
     )
 
 @app.get("/api/geocode", response_model=list[GeocodeResult])
-async def geocode_location(q: str = Query(..., min_length=1)) -> list[GeocodeResult]:
-    return await geocode_svc.geocode(q)
+async def geocode_location(
+    q: str = Query(..., min_length=1),
+    lat: float | None = Query(None, ge=-90, le=90),
+    lon: float | None = Query(None, ge=-180, le=180),
+) -> list[GeocodeResult]:
+    near = (lat, lon) if lat is not None and lon is not None else None
+    return await geocode_svc.geocode(q, near)
 
 
 @app.get("/api/reverse-geocode", response_model=GeocodeResult)

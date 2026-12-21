@@ -56,13 +56,14 @@ CATEGORIES = {
     "police": "service.police",
     "fuel": "service.vehicle.fuel",
     "charging": "service.vehicle.charging_station",
+    "food": "catering.restaurant,catering.fast_food,catering.cafe",
     "rest": "parking.surface,catering.cafe",
 }
 DESCRIPTIONS = {
     "road": "Road ahead, risk reasons, night advisability, hazards, fatigue and personalized advice",
     "conditions": "Weather, visibility or current route traffic",
     "alternatives": "Compare routes for a less demanding journey",
-    "nearby": "Find facilities including breaks, hospitals or emergency departments",
+    "nearby": "Find facilities including food, breaks, hospitals or emergency departments",
     "previous": "Compare earlier results or request directions to one of them",
 }
 
@@ -132,6 +133,7 @@ def fallback(text: str):
         (r"emergency (department|room)|ट्रॉमा", "emergency"),
         (r"hospital|अस्पताल", "hospital"), (r"police|पुलिस", "police"),
         (r"fuel|petrol|gas station|पेट्रोल", "fuel"), (r"charg|ईवी", "charging"),
+        (r"\beat\b|food|restaurant|hungry|lunch|dinner|cafe|café|coffee|खाना", "food"),
         (r"rest stop|break|आराम", "rest")]:
         if re.search(pattern, text, re.I):
             return "nearby", {"category": category}
@@ -428,6 +430,8 @@ async def _recommend_with_shared_chat(turn: Turn) -> dict:
 
 
 async def recommend(turn: Turn):
-    if _uses_shared_chat(turn):
+    # Stateless callers use the original ranked results and confirmation flow.
+    # A journey session keeps the selection context across voice surfaces.
+    if (turn.session_id or turn.journey_state) and _uses_shared_chat(turn):
         return await _recommend_with_shared_chat(turn)
     return await _recommend_existing(turn)

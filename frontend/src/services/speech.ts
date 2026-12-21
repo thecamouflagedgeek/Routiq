@@ -256,7 +256,7 @@ function pickVoice(): SpeechSynthesisVoice | null {
   return en[0] ?? cachedVoices[0] ?? null
 }
 
-export function speak(text: string, opts?: { rate?: number; pitch?: number; onEnd?: () => void }) {
+export function speak(text: string, opts?: { rate?: number; pitch?: number; volume?: number; lang?: string; onEnd?: () => void }) {
   if (!('speechSynthesis' in window)) {
     opts?.onEnd?.()
     return false
@@ -265,7 +265,11 @@ export function speak(text: string, opts?: { rate?: number; pitch?: number; onEn
   const utter = new SpeechSynthesisUtterance(clean)
   utter.rate = opts?.rate ?? 0.98
   utter.pitch = opts?.pitch ?? 1.0
-  const voice = pickVoice()
+  utter.volume = opts?.volume ?? 1
+  if (opts?.lang) utter.lang = opts.lang
+  const voice = opts?.lang && !opts.lang.startsWith('en')
+    ? cachedVoices.find((v) => v.lang.startsWith(opts.lang!.slice(0, 2))) ?? null
+    : pickVoice()
   if (voice) utter.voice = voice
   utter.onend = () => opts?.onEnd?.()
   utter.onerror = () => opts?.onEnd?.()
