@@ -139,7 +139,8 @@ function issueTitle(issue: StartIssue): string {
 
 function issueSubtitle(issue: StartIssue): string {
   if (issue.kind === "far") {
-    return `This route is ${formatDistance(issue.distance)} away from you. Routiq can guide you from where you are now.`;
+    const origin = issue.approximate ? "approximate location" : "current location";
+    return `This route is ${formatDistance(issue.distance)} away from your ${origin}. Routiq can guide you from where you are now.`;
   }
   if (issue.kind === "approx") {
     const age = Math.max(0, Math.round(issue.age_ms / 1000));

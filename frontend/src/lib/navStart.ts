@@ -46,11 +46,24 @@ export function evaluateDriveStart({
   const check = fix ? assessFix(fix, now) : null
   if (!fix || !check || !check.usable) {
     const stale = check?.reason === 'stale'
-    const status: GeoStatus = acquired.status === 'available' ? 'timeout' : acquired.status
+    const invalid = check?.reason === 'invalid-coordinates'
+      || check?.reason === 'invalid-timestamp'
+      || check?.reason === 'future-timestamp'
+    const lowAccuracy = check?.reason === 'low-accuracy'
+    const status: GeoStatus = invalid || lowAccuracy
+      ? 'unavailable'
+      : acquired.status === 'available'
+        ? 'timeout'
+        : acquired.status
+    const fallback = invalid
+      ? 'This device sent an invalid location. Try again.'
+      : lowAccuracy
+        ? 'GPS accuracy is too low. Move to an open area and try again.'
+        : geoFailureMessage(status, { pending: acquired.pending, stale })
     return {
       action: 'no-fix',
       status,
-      message: acquired.error ?? geoFailureMessage(status, { pending: acquired.pending, stale }),
+      message: acquired.error ?? fallback,
       pending: acquired.pending,
       stale,
       permission: acquired.permission,

@@ -583,7 +583,9 @@ export class GeoAcquirer {
       return this.logResult(this.resultFromState({ status: 'unsupported', position: null }))
     }
     if (!this.started) this.start()
-    if (this.snapshot.permission === 'unknown') {
+    if (this.snapshot.permission === 'unknown' || this.snapshot.permission === 'denied') {
+      // Re-check on retry: the driver may have allowed location in browser
+      // settings without reloading the page.
       const permission = await this.refreshPermission()
       if (permission !== 'unknown') this.emit({ permission })
       locationDiag('permission_state', { state: permission, phase: 'acquire' })
