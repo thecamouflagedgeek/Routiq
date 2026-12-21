@@ -41,6 +41,7 @@ interface Props {
   loading: boolean
   routeError: string | null
   gpsStatus: string
+  gpsError?: string | null
   gpsPosition: [number, number] | null
   getCurrentLocation: () => Promise<Place | null>
   onStartChange: (place: Place | null) => void
@@ -62,6 +63,7 @@ export function RoutePlanner({
   loading,
   routeError,
   gpsStatus,
+  gpsError,
   gpsPosition,
   getCurrentLocation,
   onStartChange,
@@ -262,7 +264,7 @@ export function RoutePlanner({
                   <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full" style={{ background: 'var(--accent-soft)', color: 'var(--accent-ink)' }}><MapPin size={18} /></span>
                   <span className="text-sm font-semibold">Choose on the map</span>
                 </button>
-                {gpsFailed && <p role="alert" className="px-4 pb-3 text-sm" style={{ color: 'var(--ink-critical)' }}>Could not get your location. Allow location access in your browser, or search instead.</p>}
+                {gpsFailed && <p role="alert" className="px-4 pb-3 text-sm" style={{ color: 'var(--ink-critical)' }}>{gpsError || 'Could not get your location. Allow location access in your browser, or search instead.'}</p>}
 
                 {savedPlaces.length > 0 && <SuggestionGroup title="Saved places">
                   {savedPlaces.map((place, index) => <PlaceRow key={`saved-${place.lat}-${place.lon}-${index}`} place={place} primary={place.label} icon={savedIcon(place)} meta="Saved" onClick={() => choosePlace(place)} />)}
@@ -305,9 +307,13 @@ function CurrentLocationSuggestion({ loading, status, onClick }: { loading: bool
     ? 'GPS is ready'
     : status === 'denied'
       ? 'Location access is blocked in this browser'
-      : status === 'unsupported'
-        ? 'GPS unavailable on this device'
-        : 'Uses your phone’s GPS'
+      : status === 'timeout'
+        ? 'GPS timed out. Tap to try again'
+        : status === 'unavailable'
+          ? 'GPS is unavailable right now'
+          : status === 'unsupported'
+            ? 'GPS unavailable on this device'
+            : 'Uses your phone’s GPS'
   return <button type="button" onClick={onClick} disabled={loading} className="route-planner-row flex w-full cursor-pointer items-center gap-3 min-h-[56px] rounded-xl px-1 text-left hover:bg-[var(--bg-2)] disabled:opacity-70">
     <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full" style={{ background: 'var(--accent-soft)', color: 'var(--accent-ink)' }}>{loading ? <LoaderCircle size={18} className="animate-spin" /> : <Crosshair size={18} />}</span>
     <span className="min-w-0 flex-1">

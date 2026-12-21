@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+from typing import Literal
 
 import httpx
 
@@ -311,9 +312,22 @@ def polyline_length_km(pts: list[list[float]]) -> float:
                for i in range(len(pts) - 1))
 
 
+TrafficSource = Literal["live", "approximated", "none"]
+
+
+def traffic_source_for(provider: str, traffic: float | None = None) -> TrafficSource:
+    """Classify the route time data: live traffic, approximated traffic or none."""
+    if traffic is not None:
+        return "live"
+    if (provider or "").lower() == "geoapify":
+        return "approximated"
+    return "none"
+
+
 def _route(provider: str, geometry, distance_km, duration_min, steps, *, source="live", traffic=None) -> dict:
     return {"geometry": geometry, "distance_km": distance_km, "duration_min": duration_min,
-            "steps": steps, "source": source, "provider": provider, "traffic": traffic}
+            "steps": steps, "source": source, "provider": provider, "traffic": traffic,
+            "traffic_source": traffic_source_for(provider, traffic)}
 
 
 async def get_route(start: Point, end: Point, via: Point | None = None) -> dict:
@@ -515,19 +529,21 @@ async def get_route_alternatives(start: Point, end: Point, max_alts: int = 3, *,
         tom = TomTomRoutingProvider()
         result = await tom.route(start, end)
         if result and len(result[0]) >= 2:
-            geo, duration, _ = result
+            geo, duration, traffic = result
             out.append({
                 "geometry": geo,
                 "distance_km": round(polyline_length_km(geo), 2),
                 "duration_min": round(duration, 1),
                 "source": "live",
                 "provider": "tomtom",
+                "traffic_source": traffic_source_for("tomtom", traffic),
             })
     if not out or live_only:
         osrm = OsrmRoutingProvider()
         alt = await osrm.route_with_alternatives(start, end, max_alts)
         if alt:
             for candidate in alt:
+                candidate.setdefault("traffic_source", traffic_source_for(candidate.get("provider", "osrm")))
                 if not any(candidate["geometry"] == r["geometry"] for r in out):
                     out.append(candidate)
     if live_only:
@@ -545,6 +561,7 @@ async def get_route_alternatives(start: Point, end: Point, max_alts: int = 3, *,
             "duration_min": round(km / speed_kmh * 60.0, 1),
             "source": "demo",
             "provider": "demo",
+            "traffic_source": "none",
         })
 
     out.sort(key=lambda r: r["duration_min"])

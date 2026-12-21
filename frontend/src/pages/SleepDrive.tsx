@@ -5,6 +5,7 @@ import { Button, IconButton, RiskBadge, ScoreGauge, Switch } from "../components
 import { LANGUAGES } from "../config";
 import { useFatigue } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
+import { assessFix } from "../lib/geolocation";
 import type { RiskLevel, RoadContext } from "../types";
 
 const DRIVER_RISK: Record<string, RiskLevel> = {
@@ -57,11 +58,14 @@ export function SleepDrive({
       return;
     }
     const merged: RoadContext = { ...(base ?? {}) };
-    if (geo.position) {
+    const check = geo.position ? assessFix(geo.position) : null;
+    if (geo.position && check?.usable) {
       merged.lat = geo.position.lat;
       merged.lon = geo.position.lon;
-    }
-    if (hasStatus) {
+      merged.location_accuracy_m = geo.position.accuracy_m ?? geo.position.accuracy ?? undefined;
+      merged.location_timestamp = geo.position.timestamp;
+      merged.gps_status = check.approximate ? "stale" : "available";
+    } else if (hasStatus) {
       merged.gps_status = geo.status;
     }
     setRoadContext(merged);

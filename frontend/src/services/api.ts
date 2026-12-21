@@ -17,6 +17,7 @@ import type {
   TranscribeResponse,
   TTSResponse,
 } from '../types'
+import { buildRouteQuery } from '../lib/routeQuery.ts'
 
 const API_BASE_URL = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
 
@@ -71,15 +72,13 @@ export const api = {
     return request<GeocodeResult>(`/reverse-geocode?lat=${lat}&lon=${lon}`)
   },
 
-  getRoute(start: [number, number], end: [number, number], via?: [number, number]): Promise<RouteResponse> {
-    const q = `start_lat=${start[0]}&start_lon=${start[1]}&end_lat=${end[0]}&end_lon=${end[1]}`
-    return request<RouteResponse>(`/route?${q}${via ? `&via_lat=${via[0]}&via_lon=${via[1]}` : ''}`)
+  async getRoute(start: [number, number], end: [number, number], via?: [number, number]): Promise<RouteResponse> {
+    return request<RouteResponse>(`/route?${buildRouteQuery(start, end, via)}`)
   },
 
   /** The same route as getRoute first, then any different ones. */
-  getRouteOptions(start: [number, number], end: [number, number]): Promise<RouteResponse[]> {
-    const q = `start_lat=${start[0]}&start_lon=${start[1]}&end_lat=${end[0]}&end_lon=${end[1]}`
-    return request<RouteResponse[]>(`/route/options?${q}`, undefined, 25000)
+  async getRouteOptions(start: [number, number], end: [number, number]): Promise<RouteResponse[]> {
+    return request<RouteResponse[]>(`/route/options?${buildRouteQuery(start, end)}`, undefined, 25000)
   },
 
   getHazards(lat: number, lon: number, radiusM = 5000, limit = 60): Promise<Hazard[]> {
@@ -112,14 +111,13 @@ export const api = {
     )
   },
 
-  getEmergencyRoute(
+  async getEmergencyRoute(
     start: [number, number],
     end: [number, number],
     hospitalId?: string,
   ): Promise<EmergencyRoute> {
-    const q = `start_lat=${start[0]}&start_lon=${start[1]}&end_lat=${end[0]}&end_lon=${end[1]}`
     const h = hospitalId ? `&hospital_id=${encodeURIComponent(hospitalId)}` : ''
-    return request<EmergencyRoute>(`/emergency/route?${q}${h}`)
+    return request<EmergencyRoute>(`/emergency/route?${buildRouteQuery(start, end)}${h}`)
   },
 
   /**
