@@ -29,7 +29,9 @@ import { Button, Modal } from "../components/ui";
 import { DEFAULT_END, DEFAULT_START, RISK_META } from "../config";
 import { useEdges } from "../hooks/useEdges";
 import { useFatigue } from "../hooks/useFatigue";
-import { useGeolocation, type GeoPosition } from "../hooks/useGeolocation";
+import { useGeolocation } from "../hooks/useGeolocation";
+import { assessFix, type GeoPosition, type GeoStatus } from "../lib/geolocation";
+import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
 import { useJourneyRecorder } from "../hooks/useJourneyRecorder";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useNavigation, type NavMode } from "../hooks/useNavigation";
@@ -41,10 +43,11 @@ import { useWakeWord } from "../hooks/useWakeWord";
 import { loadAvatar, saveAvatar } from "../lib/avatars";
 import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../lib/geo";
 import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
-import { buildRouteLine, projectOnRoute, type NavFix } from "../lib/navigation";
+import type { NavFix } from "../lib/navigation";
 import { afterWakePhrase } from "../lib/wakePhrase";
 import { roadAt, warningLabel } from "../lib/warnings";
 import { api, friendlyError } from "../services/api";
+import { locationDiag } from "../services/location/diagnostics";
 import { memories as currentMemories, saveJourney, savePlace, useMemories } from "../services/memoryStore";
 import { recordPlaceVisit } from "../services/places";
 import { preferences, usePreferences } from "../services/preferences";
@@ -87,14 +90,17 @@ const HAZARD_PROXIMITY_M = 500;
 const ALERT_MS = 7000;
 /** Resting height of the planning sheet on phones, as a share of the screen. */
 const SHEET_HALF = 0.56;
-/** Further than this from the route, the driver is asked before navigation starts. */
-const START_NEAR_M = 150;
 /** Wait between attempts to find a new route after leaving the old one. */
 const REROUTE_EVERY_MS = 15000;
 /** Real driving is viewed close up; the sped-up demo needs more road in view. */
 const NAV_ZOOM = { live: 16.8, demo: 15.4 } as const;
 
-type StartIssue = { kind: "no-gps"; text: string } | { kind: "far"; distance: number; lat: number; lon: number };
+type StartIssue =
+  | { kind: "no-gps"; text: string; status: GeoStatus; pending: boolean; stale: boolean; error?: string | null }
+  | { kind: "approx"; fix: GeoPosition; accuracy_m: number | null; age_ms: number; error?: string | null }
+  | { kind: "far"; distance: number; fix: GeoPosition; approximate: boolean; error?: string | null };
+
+type RouteOrigin = "default" | "selected" | "saved" | "current" | "manual" | "journey";
 
 /** Load the hazards in a circle that covers the whole route. */
 function fetchRouteHazards(route: RouteResponse): Promise<Hazard[]> {
@@ -122,6 +128,24 @@ async function placeAt(lat: number, lon: number, fallbackName: string): Promise<
 
 function pointPlace(point: [number, number] | RouteResponse["start"], label: string): Place {
   return { label, name: label, sublabel: "", lat: point[0], lon: point[1], city: "" };
+}
+
+function issueTitle(issue: StartIssue): string {
+  if (issue.kind === "far") return "You are not at the start";
+  if (issue.kind === "approx") return "Your location is approximate";
+  return issue.pending ? "Allow location access" : "Your location is off";
+}
+
+function issueSubtitle(issue: StartIssue): string {
+  if (issue.kind === "far") {
+    return `This route is ${formatDistance(issue.distance)} away from you. Routiq can guide you from where you are now.`;
+  }
+  if (issue.kind === "approx") {
+    const age = Math.max(0, Math.round(issue.age_ms / 1000));
+    const accuracy = issue.accuracy_m != null ? `, about ±${Math.round(issue.accuracy_m)} m` : "";
+    return `Your last location may be approximate (${age} s old${accuracy}). Use it, try GPS again, or enter a starting point.`;
+  }
+  return issue.text;
 }
 
 export function Dashboard({
@@ -194,6 +218,7 @@ export function Dashboard({
   const [notice, setNotice] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [startIssue, setStartIssue] = useState<StartIssue | null>(null);
+  const [liveFix, setLiveFix] = useState<GeoPosition | null>(null);
 
   // ── saved places and memories ──
   const prefs = usePreferences();
@@ -210,7 +235,7 @@ export function Dashboard({
   const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const requestRef = useRef(0);
   const geo = useGeolocation();
-  const { error: geoError, position: geoPosition, status: geoStatus, getPosition } = geo;
+  const { error: geoError, position: geoPosition, getPosition, acquire } = geo;
 
   // last segment's risk level, to detect route colour changes mid-drive
   const prevRiskRef = useRef<RiskLevel | null>(null);
@@ -270,14 +295,28 @@ export function Dashboard({
 
   // ── navigation ──────────────────────────────────────────────────────────
   // The demo feeds the same code as the phone's GPS, so both behave alike.
+  const watcherFix = useMemo<NavFix | null>(() => {
+    if (!geoPosition) return null;
+    if (!assessFix(geoPosition).valid) return null;
+    return { ...geoPosition, timestamp: geoPosition.timestamp ?? Date.now() };
+  }, [geoPosition]);
+
+  const liveNavFix = useMemo<NavFix | null>(() => {
+    // The fix that started the drive is used until the watcher reports newer data.
+    if (liveFix && (liveFix.timestamp ?? 0) > (watcherFix?.timestamp ?? 0) && assessFix(liveFix).valid) {
+      return { ...liveFix, timestamp: liveFix.timestamp ?? Date.now() };
+    }
+    return watcherFix;
+  }, [watcherFix, liveFix]);
+
   const fix = useMemo<NavFix | null>(() => {
     if (navMode === "demo") {
       return sim.position
         ? { lat: sim.position[0], lon: sim.position[1], speed: sim.speed, timestamp: Date.now() }
         : null;
     }
-    return geoPosition ? { ...geoPosition, timestamp: geoPosition.timestamp ?? Date.now() } : null;
-  }, [navMode, sim.position, sim.speed, geoPosition]);
+    return liveNavFix;
+  }, [navMode, sim.position, sim.speed, liveNavFix]);
   const trip = useNavigation({ route, cumulative, mode: navMode, fix });
   const { progress: navProgress, clearOffRoute } = trip;
 
@@ -416,35 +455,24 @@ export function Dashboard({
     setChoosingAvatar(false);
     simReset();
     stopFatigue();
+    setLiveFix(null);
     setFinished(null);
     setItem(null);
     alertedHazardIdsRef.current.clear();
   }, [simReset, stopFatigue]);
 
   const assistLocationRequest = useRef<Promise<GeoPosition | null> | null>(null);
-  const lastAssistLocationRequest = useRef(0);
 
   const refreshAssistLocation = useCallback((): Promise<GeoPosition | null> => {
-    if (geoStatus === "denied" || geoStatus === "unsupported") {
-      return Promise.resolve(null);
-    }
     if (assistLocationRequest.current) return assistLocationRequest.current;
-    if (Date.now() - lastAssistLocationRequest.current < 30000) {
-      return Promise.resolve(geoPosition);
-    }
-    lastAssistLocationRequest.current = Date.now();
-    const request = getPosition();
+    const request = acquire().then((result) => result.position);
     assistLocationRequest.current = request;
-    void request.then(
-      () => {
-        if (assistLocationRequest.current === request) assistLocationRequest.current = null;
-      },
-      () => {
-        if (assistLocationRequest.current === request) assistLocationRequest.current = null;
-      },
-    );
+    const clear = () => {
+      if (assistLocationRequest.current === request) assistLocationRequest.current = null;
+    };
+    void request.then(clear, clear);
     return request;
-  }, [getPosition, geoPosition, geoStatus]);
+  }, [acquire]);
 
   useEffect(() => {
     if (!assisting || geoError) return;
@@ -497,7 +525,7 @@ export function Dashboard({
 
   const { suggestion, dismiss: dismissSuggestion } = usePlaceSuggestions({
     enabled: prefs.placeSuggestions && !geoError,
-    position: geoPosition,
+    position: geoPosition && assessFix(geoPosition).usable ? geoPosition : null,
     driving: navMode === "live" && drivePhase !== "finished",
     getPosition,
   });
@@ -526,9 +554,12 @@ export function Dashboard({
       return;
     }
     const progress = driveShare;
-    const anchor = navProgress
-      ? { lat: navProgress.position[0], lon: navProgress.position[1] }
-      : geo.position ?? { lat: route.start[0], lon: route.start[1] };
+    const current = geo.position && assessFix(geo.position).usable ? geo.position : null;
+    const currentCheck = current ? assessFix(current) : null;
+    // Never send a route start as if it were the driver's present position.
+    const gpsStatus = current
+      ? currentCheck?.approximate ? "stale" : "available"
+      : geo.status === "available" ? "stale" : geo.status !== "unknown" ? geo.status : "unknown";
     const step = Math.max(1, Math.ceil(route.geometry.length / 120));
     const geometry = route.geometry.filter(
       (_, i) => i % step === 0 || i === route.geometry.length - 1,
@@ -538,9 +569,13 @@ export function Dashboard({
       overall_score: route.overall_score,
       distance_km: route.distance_km,
       duration_min: route.duration_min,
-      lat: anchor.lat,
-      lon: anchor.lon,
-      gps_status: geo.status !== "unknown" ? geo.status : undefined,
+      ...(current ? {
+        lat: current.lat,
+        lon: current.lon,
+        location_accuracy_m: current.accuracy_m ?? current.accuracy ?? undefined,
+        location_timestamp: current.timestamp,
+      } : {}),
+      gps_status: gpsStatus,
       route_start: [route.start[0], route.start[1]],
       route_end: [route.end[0], route.end[1]],
       route_geometry: geometry,
@@ -601,29 +636,41 @@ export function Dashboard({
     setShowBreakdown(false);
   }, [route, options, showRoute]);
 
-  /** Resolves true once this route is on screen; a newer request wins over it. */
+  /** Resolves once this route is on screen; a newer request wins over it. */
   const loadRoute = useCallback(
-    async (from: Place, to: Place): Promise<boolean> => {
+    async (from: Place, to: Place, origin: RouteOrigin = "selected"): Promise<{ ok: boolean; error: string | null }> => {
       const request = ++requestRef.current;
       setLoading(true);
       setRouteError(null);
       setSelected(null);
       setShowBreakdown(false);
       simReset();
+      locationDiag("route_request_started", { origin });
       try {
         const next = await api.getRoute([from.lat, from.lon], [to.lat, to.lon]);
-        if (request !== requestRef.current) return false;
+        if (request !== requestRef.current) return { ok: false, error: null };
         setStart(from);
         setEnd(to);
         showRoute(next);
+        locationDiag("route_request_ok", {
+          origin,
+          source: next.source,
+          provider: next.provider,
+          distance_km: next.distance_km,
+        });
         if (next.source === "live") findOptions(next, from, to);
-        return true;
+        return { ok: true, error: null };
       } catch (err) {
-        if (request !== requestRef.current) return false;
+        if (request !== requestRef.current) return { ok: false, error: null };
         console.error("route failed", err);
+        const message = friendlyError(err, "Could not find a route between these places. Please try again.");
+        locationDiag("route_request_failed", {
+          origin,
+          error: err instanceof Error ? err.name : "unknown",
+        });
         setLoading(false);
-        setRouteError(friendlyError(err, "Could not find a route between these places. Please try again."));
-        return false;
+        setRouteError(message);
+        return { ok: false, error: message };
       }
     },
     [simReset, showRoute, findOptions],
@@ -635,7 +682,7 @@ export function Dashboard({
       if (!start) return;
       setEnd(place);
       setRoute(null);
-      if (await loadRoute(start, place)) {
+      if ((await loadRoute(start, place, "saved")).ok) {
         recordPlaceVisit(start);
         recordPlaceVisit(place);
       }
@@ -655,7 +702,7 @@ export function Dashboard({
       setEnd(pointPlace(stored.route.end, stop?.title ?? stored.state.original_destination ?? "Destination"));
       showRoute(stored.route);
     } else {
-      void loadRoute(DEFAULT_START, DEFAULT_END);
+      void loadRoute(DEFAULT_START, DEFAULT_END, "default");
     }
   }, [loadRoute, showRoute]);
 
@@ -763,7 +810,8 @@ export function Dashboard({
 
   /** For "save this place", spoken while driving: no form, details can wait. */
   const saveHere = useCallback(async (signal: AbortSignal): Promise<string> => {
-    const at = navProgress?.position ?? (geoPosition && !geoError ? [geoPosition.lat, geoPosition.lon] : null);
+    const here = geoPosition && assessFix(geoPosition).usable ? geoPosition : null;
+    const at = navProgress?.position ?? (here ? [here.lat, here.lon] : null);
     if (!at) return "I do not know where you are. Turn on location and try again.";
     const known = findAt(currentMemories().places, at[0], at[1]);
     if (known) return `${known.name} is already in your places.`;
@@ -779,7 +827,7 @@ export function Dashboard({
       return "I could not save it. This device may be out of storage.";
     }
     return `Saved ${name} to your places. Add photos or a note when you are parked.`;
-  }, [navProgress, geoPosition, geoError]);
+  }, [navProgress, geoPosition]);
 
   useEffect(() => {
     if (!toast) return;
@@ -826,7 +874,7 @@ export function Dashboard({
     change.catch(() => {});
   }, []);
 
-  const beginDrive = useCallback((mode: NavMode) => {
+  const beginDrive = useCallback((mode: NavMode, startFix?: GeoPosition | null) => {
     setSelected(null);
     setShowBreakdown(false);
     setStartIssue(null);
@@ -839,6 +887,8 @@ export function Dashboard({
     setCamera("follow");
     setOrientation("heading");
     alertedHazardIdsRef.current.clear();
+    // Pass the validated fix into navigation so the first frame is not empty.
+    setLiveFix(mode === "live" ? startFix ?? null : null);
     setNavMode(mode);
     if (mode === "demo") simStart();
   }, [simStart]);
@@ -849,35 +899,106 @@ export function Dashboard({
     beginDrive("demo");
   }, [route, ensureAudio, beginDrive]);
 
-  /** Real navigation starts only from a real position. */
+  /** Real navigation starts only from a validated position. */
   const startDrive = useCallback(async () => {
     if (!route || starting) return;
     ensureAudio();
     setStartIssue(null);
     setStarting(true);
-    const here = await getPosition();
+    const acquired = await acquire();
     setStarting(false);
-    if (!here) {
-      setStartIssue({ kind: "no-gps", text: "Routiq needs your location to guide you. Allow location access for this site, then try again." });
+    const decision = evaluateDriveStart({ acquired, route, cumulative });
+    if (decision.action === "no-fix") {
+      locationDiag("start_blocked", {
+        status: decision.status,
+        pending: decision.pending,
+        stale: decision.stale,
+        permission: decision.permission,
+      });
+      setStartIssue({
+        kind: "no-gps",
+        text: decision.message,
+        status: decision.status,
+        pending: decision.pending,
+        stale: decision.stale,
+      });
       return;
     }
-    const { off_m } = projectOnRoute(buildRouteLine(route, cumulative), here.lat, here.lon);
-    if (off_m > Math.max(START_NEAR_M, here.accuracy ?? 0)) {
-      setStartIssue({ kind: "far", distance: off_m, lat: here.lat, lon: here.lon });
+    if (decision.action === "far") {
+      setStartIssue({
+        kind: "far",
+        distance: decision.distanceM,
+        fix: decision.fix,
+        approximate: decision.approximate,
+      });
       return;
     }
-    beginDrive("live");
-  }, [route, starting, cumulative, ensureAudio, getPosition, beginDrive]);
+    if (decision.action === "confirm-approximate") {
+      setStartIssue({
+        kind: "approx",
+        fix: decision.fix,
+        accuracy_m: decision.accuracyM,
+        age_ms: decision.ageMs,
+      });
+      return;
+    }
+    locationDiag("start_confirmed", { origin: "current", accuracy_m: acquired.accuracyM });
+    beginDrive("live", decision.fix);
+  }, [route, starting, ensureAudio, acquire, cumulative, beginDrive]);
 
-  const startFromHere = useCallback(async () => {
-    if (startIssue?.kind !== "far" || !end) return;
+  /** Build a route from a known current fix, then start live guidance. */
+  const startFromFix = useCallback(
+    async (fix: GeoPosition, issue: StartIssue) => {
+      if (!end || starting) return;
+      locationDiag("route_from_fix_started", {
+        issue: issue.kind,
+        accuracy_m: fix.accuracy_m ?? fix.accuracy ?? null,
+      });
+      setStarting(true);
+      setStartIssue(null);
+      const from = await placeAt(fix.lat, fix.lon, "Current location");
+      const result = await loadRoute({ ...from, name: "Current location" }, end, "current");
+      setStarting(false);
+      if (!result.ok) {
+        setStartIssue({
+          ...issue,
+          error: result.error ?? "Could not find a route from your location. Please try again.",
+        });
+        return;
+      }
+      beginDrive("live", fix);
+    },
+    [end, starting, loadRoute, beginDrive],
+  );
+
+  const journeyStart = useMemo<SavedJourneyStart | null>(
+    () => savedJourneyStart({ routeStart: activeJourney?.route?.start, state: activeJourney?.state }, end),
+    [activeJourney, end],
+  );
+
+  const startFromSavedJourney = useCallback(async () => {
+    if (!journeyStart || !end || starting) return;
     setStarting(true);
-    const from = await placeAt(startIssue.lat, startIssue.lon, "Current location");
-    const ready = await loadRoute({ ...from, name: "Current location" }, end);
-    setStarting(false);
     setStartIssue(null);
-    if (ready) beginDrive("live");
-  }, [startIssue, end, loadRoute, beginDrive]);
+    const from = pointPlace([journeyStart.lat, journeyStart.lon], journeyStart.label);
+    const result = await loadRoute(from, end, "journey");
+    setStarting(false);
+    if (!result.ok) {
+      setStartIssue((current) => current
+        ? { ...current, error: result.error ?? "Could not find a route from the saved journey start." }
+        : current);
+      return;
+    }
+    locationDiag("route_from_journey_start", {});
+  }, [journeyStart, end, starting, loadRoute]);
+
+  const chooseStartingPoint = useCallback(() => {
+    setStartIssue(null);
+    setDraft({ start: null, end });
+    setPlannerField("start");
+    setSnap("half");
+    setPlannerOpen(true);
+  }, [end]);
 
   /** New route from where the vehicle is now. Navigation carries on until it arrives. */
   const rerouteTo = useCallback(
@@ -1004,7 +1125,8 @@ export function Dashboard({
   const distanceTo = (lat: number, lon: number): { m: number; ahead: boolean } | null => {
     const known = navProgress && routeHazards.find((h) => h.lat === lat && h.lon === lon);
     if (known && navProgress && known.along_m > drivenM) return { m: known.along_m - drivenM, ahead: true };
-    const at = navProgress?.position ?? (geoPosition && !geoError ? [geoPosition.lat, geoPosition.lon] : null);
+    const here = geoPosition && assessFix(geoPosition).usable ? geoPosition : null;
+    const at = navProgress?.position ?? (here ? [here.lat, here.lon] : null);
     return at ? { m: distanceM([at[0], at[1]], [lat, lon]), ahead: false } : null;
   };
 
@@ -1041,7 +1163,8 @@ export function Dashboard({
       loading={loading}
       routeError={routeError}
       gpsStatus={geo.status}
-      gpsPosition={geoPosition ? [geoPosition.lat, geoPosition.lon] : null}
+      gpsError={geo.error}
+      gpsPosition={geoPosition && assessFix(geoPosition).usable ? [geoPosition.lat, geoPosition.lon] : null}
       getCurrentLocation={async () => {
         const fix = await getPosition();
         return fix ? placeAt(fix.lat, fix.lon, "Current location") : null;
@@ -1054,7 +1177,7 @@ export function Dashboard({
         closePlanner();
       }}
       onSavePlace={(place) => openPlaceEditor({ name: place.name || place.label, address: place.formattedAddress || place.sublabel, lat: place.lat, lon: place.lon })}
-      onFindRoutes={async () => (draft.start && draft.end ? loadRoute(draft.start, draft.end) : false)}
+      onFindRoutes={async () => (draft.start && draft.end ? (await loadRoute(draft.start, draft.end, "manual")).ok : false)}
     />
   );
 
@@ -1082,7 +1205,7 @@ export function Dashboard({
         } : null
       }
       onRetry={() => {
-        if (start && end) void loadRoute(start, end);
+        if (start && end) void loadRoute(start, end, "selected");
       }}
       onOpenPlanner={openPlanner}
       onStartDrive={() => void startDrive()}
@@ -1124,7 +1247,7 @@ export function Dashboard({
         }}
         journey={{
           route,
-          position: geoError ? null : geoPosition,
+          position: geoPosition && assessFix(geoPosition).usable ? geoPosition : null,
           geoStatus: geo.status,
           journeyState: activeJourney?.state ?? null,
           refreshLocation: refreshAssistLocation,
@@ -1189,7 +1312,7 @@ export function Dashboard({
               setFromBreakdown(false);
               setSelected(segment);
             }}
-            userLocation={geoError ? null : geoPosition}
+            userLocation={geoPosition && assessFix(geoPosition).usable ? geoPosition : null}
             pickMode={pickMode !== null}
             onPickLocation={onPickLocation}
             onReady={setMap}
@@ -1398,20 +1521,42 @@ export function Dashboard({
 
       {startIssue && (
         <Modal
-          title={startIssue.kind === "far" ? "You are not at the start" : "Your location is off"}
-          subtitle={
-            startIssue.kind === "far"
-              ? `This route is ${formatDistance(startIssue.distance)} away from you. Routiq can guide you from where you are now.`
-              : startIssue.text
-          }
+          title={issueTitle(startIssue)}
+          subtitle={issueSubtitle(startIssue)}
           onClose={() => setStartIssue(null)}
         >
           <div className="space-y-2 pt-4">
-            {startIssue.kind === "far" ? (
-              <Button className="w-full" disabled={starting} onClick={() => void startFromHere()}>{starting ? "Finding a route…" : "Navigate from my location"}</Button>
-            ) : (
-              <Button className="w-full" disabled={starting} onClick={() => void startDrive()}>Try again</Button>
+            {startIssue.error && (
+              <p role="alert" className="text-sm font-medium" style={{ color: "var(--ink-critical)" }}>
+                {startIssue.error}
+              </p>
             )}
+            {startIssue.kind === "far" && (
+              <Button className="w-full" disabled={starting} onClick={() => void startFromFix(startIssue.fix, startIssue)}>
+                {starting ? "Finding a route…" : "Navigate from my location"}
+              </Button>
+            )}
+            {startIssue.kind === "approx" && (
+              <Button className="w-full" disabled={starting} onClick={() => void startFromFix(startIssue.fix, startIssue)}>
+                {starting ? "Finding a route…" : "Use approximate location"}
+              </Button>
+            )}
+            {startIssue.kind !== "far" && (
+              <Button
+                variant={startIssue.kind === "approx" ? "outline" : undefined}
+                className="w-full"
+                disabled={starting}
+                onClick={() => void startDrive()}
+              >
+                {starting ? "Finding you…" : startIssue.kind === "approx" ? "Try GPS again" : "Try again"}
+              </Button>
+            )}
+            {startIssue.kind === "no-gps" && journeyStart && (
+              <Button variant="outline" className="w-full" disabled={starting} onClick={() => void startFromSavedJourney()}>
+                Use {journeyStart.label.toLowerCase()}
+              </Button>
+            )}
+            <Button variant="outline" className="w-full" onClick={chooseStartingPoint}>Enter a starting point</Button>
             <Button variant="quiet" className="w-full" onClick={startDemo}>Watch a demo drive</Button>
           </div>
         </Modal>
