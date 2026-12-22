@@ -11,7 +11,7 @@
     "test:conversation": "node --test tests/phrases.test.mjs tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs",
     "test:navigation": "node --test tests/navigation.test.mjs",
     "test:location": "node --test tests/geolocation.test.mjs tests/navigation_start.test.mjs",
-    "test:routing": "node --test tests/traffic_options.test.mjs tests/assistant_location.test.mjs",
+    "test:routing": "node --test tests/traffic_options.test.mjs tests/live_traffic.test.mjs tests/assistant_location.test.mjs",
     "test:memories": "node --test tests/memories.test.mjs",
     "test:voice": "node --test tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs"
   },

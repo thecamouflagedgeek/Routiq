@@ -14,6 +14,7 @@ interface Recognition {
   lang: string
   continuous: boolean
   interimResults: boolean
+  maxAlternatives: number
   processLocally?: boolean
   onstart: (() => void) | null
   onend: (() => void) | null
@@ -32,22 +33,23 @@ function recognitionClass(): RecognitionClass | null {
 
 export const wakeWordSupported = () => recognitionClass() !== null
 
-const LANG = 'en-IN'
 /** After the phrase, wait this long for the rest of the sentence. */
 const REST_MS = 1300
 const MAX_FAILURES = 5
 
 /** Returns a function that stops listening and releases the microphone. */
-export function listenForWakePhrase(onWake: (command: string) => void, onState: (state: WakeState) => void): () => void {
+export function listenForWakePhrase(onWake: (command: string) => void, onState: (state: WakeState) => void, language = 'en-IN'): () => void {
   const Recognizer = recognitionClass()
   if (!Recognizer) {
     onState('failed')
     return () => {}
   }
   const rec = new Recognizer()
-  rec.lang = LANG
+  rec.lang = language
   rec.continuous = true
   rec.interimResults = true
+  // The name is often in a second guess when the first one is another word.
+  rec.maxAlternatives = 5
   let stopped = false
   let restart = 0
   let wake = 0
@@ -90,7 +92,8 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
   rec.onresult = event => {
     failures = 0
     const result = event.results[event.results.length - 1]
-    const rest = afterWakePhrase(result[0].transcript)
+    let rest: string | null = null
+    for (let i = 0; i < result.length && rest === null; i++) rest = afterWakePhrase(result[i].transcript)
     if (rest === null) return
     if (command === null) onState('heard')
     if (command !== rest) {
@@ -114,7 +117,7 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
 
   void (async () => {
     try {
-      if (await Recognizer.available?.({ langs: [LANG], processLocally: true }) === 'available') rec.processLocally = true
+      if (await Recognizer.available?.({ langs: [language], processLocally: true }) === 'available') rec.processLocally = true
     } catch {
       /* this browser cannot tell: use its normal recognition */
     }

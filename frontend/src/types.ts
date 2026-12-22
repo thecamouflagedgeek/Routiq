@@ -96,6 +96,28 @@ export interface RouteStepDetail {
  *  none = ordinary routing with no traffic data. */
 export type RouteTrafficSource = 'live' | 'approximated' | 'none'
 
+export type TrafficLevel = 'light' | 'moderate' | 'heavy'
+/** Current traffic for each route asked about; null when there is no reading for that road. */
+export interface TrafficResponse {
+  source: 'tomtom' | 'google'
+  checked_at: string
+  routes: (RouteTraffic | null)[]
+}
+export interface RouteTraffic {
+  duration_min: number
+  usual_min?: [number, number] | null
+  pieces: { level: TrafficLevel; distance_km: number; geometry: LatLng[] }[]
+}
+/** Routes chosen by live traffic, quickest first, each with its traffic. */
+export interface TrafficRoutesResponse {
+  source: 'tomtom' | 'google'
+  checked_at: string
+  routes: RouteResponse[]
+  traffic: RouteTraffic[]
+  /** Traffic on the routes that were sent along. */
+  shown: (RouteTraffic | null)[]
+}
+
 export interface RouteResponse {
   source: 'live' | 'demo'
   provider: string

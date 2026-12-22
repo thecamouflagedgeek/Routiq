@@ -4,7 +4,9 @@ import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../src/lib/assi
 import { readGps } from '../src/lib/exif.ts'
 import { findAt, matches, parseTags, thinTrack } from '../src/lib/memories.ts'
 import { nearbyPlace, nextStay } from '../src/lib/visits.ts'
-import { afterWakePhrase } from '../src/lib/wakePhrase.ts'
+import { afterWakePhrase, withoutName } from '../src/lib/wakePhrase.ts'
+import { languageAnswer, languageRequest } from '../src/lib/talkLanguage.ts'
+import { closest } from '../src/lib/soundsLike.ts'
 import { groupWarnings, warningDetail, warningKind, warningLabel } from '../src/lib/warnings.ts'
 
 const MIN = 60000
@@ -46,6 +48,36 @@ test('the wake phrase is found in the spellings engines use, with the request af
   for (const s of ['my routine is good', 'the routing is wrong', 'hey there', 'hey what a route', 'they routinely', '']) assert.equal(afterWakePhrase(s), null, s)
 })
 
+test('the name is found by its sound, whatever the engine writes', () => {
+  for (const s of ['hey retx', 'Hey Retox', 'hey retex.', 'Hey root ick', 'hey route iq', 'hey ro tik', 'heyretox', 'Routiq', 'Retox', 'rootik', 'रूटीक', 'हे रेटॉक्स', 'okay rotic', 'हे Hrithik', 'Hey Ruth Teek', 'Hey Rutteegh', 'Hey rude teak', 'Hey Rupeek', 'Rudike', 'Rudig']) assert.equal(afterWakePhrase(s), '', s)
+  assert.equal(afterWakePhrase('retox find petrol nearby'), 'find petrol nearby')
+  assert.equal(afterWakePhrase('Hey root ick, hazards ahead'), 'hazards ahead')
+  for (const s of ['okay right', 'ok ready go', 'okay ready okay', 'hey look', 'ok let go', 'hey Rita', 'hey Ritika', 'Ritik is here', 'hey route', 'okay route to Powai', 'hey Rohit', 'okay reduce the volume', 'hey Radhika', 'I like retox', 'right okay', 'hello doctor', 'okay read it', 'okay red car', 'retake that', 'okay the ticket', 'hey Rakesh', 'okay turn it off', 'okay hazards ahead'])
+    assert.equal(afterWakePhrase(s), null, s)
+  assert.equal(withoutName('thank you Retox.'), 'thank you')
+  assert.equal(withoutName('find petrol'), 'find petrol')
+})
+test('misheard commands are read as the closest one', () => {
+  const kind = s => localCommand(s)?.kind ?? null
+  assert.equal(kind('any hazzards ahead'), 'hazards')
+  assert.equal(kind('potholse on my rout'), 'hazards')
+  assert.equal(kind('I am feeling tried'), 'tired')
+  assert.equal(kind('find a hotel'), null)
+  assert.equal(closest('phoenix mal', ['phoenix mall', 'powai']), 'phoenix mall')
+  assert.equal(closest('hotel', ['hazards', 'route']), null)
+})
+test('the language is asked for, answered and changed', () => {
+  for (const s of ['English', 'english please', 'Inglish', 'अंग्रेज़ी में', 'angrezi']) assert.equal(languageAnswer(s), 'en-IN', s)
+  for (const s of ['Hindi', 'hindhi', 'हिंदी में बात करो', 'हिन्दी']) assert.equal(languageAnswer(s), 'hi-IN', s)
+  for (const s of ['English or Hindi', 'find petrol', '']) assert.equal(languageAnswer(s), null, s)
+  assert.equal(languageRequest('switch to Hindi'), 'hi-IN')
+  assert.equal(languageRequest('अंग्रेजी में बोलो'), 'en-IN')
+  assert.equal(languageRequest('change the language'), 'ask')
+  assert.equal(languageRequest('स्विच टू इंग्लिश।'), 'en-IN')
+  assert.equal(localCommand('एनी हैज\u093cार्ड्स अहेड?')?.kind, 'hazards')
+  for (const s of ['find an English medium school', 'switch to the other route', 'change my destination']) assert.equal(languageRequest(s), null, s)
+})
+
 test('requests are told apart', () => {
   const kind = s => localCommand(s)?.kind ?? null
   for (const s of ['How much time is left?', 'How much time is remaining', 'when will we reach', 'what is my ETA', 'how long until I arrive']) assert.equal(kind(s), 'time', s)
@@ -66,6 +98,8 @@ test('answers hold only what is known', () => {
 })
 test('its own voice is not taken as an answer', () => {
   assert.equal(isEcho('listening what’s up', 'I’m listening. What’s up?'), true)
+  assert.equal(isEcho("I am listening, what's up?", 'I’m listening. What’s up?'), true)
+  assert.equal(isEcho('I am hungry', 'I’m listening. What’s up?'), false)
   assert.equal(isEcho('find petrol', 'I’m listening. What’s up?'), false)
   assert.equal(isEcho('yes', 'Change your route to Home? Say yes or no.'), false)
 })

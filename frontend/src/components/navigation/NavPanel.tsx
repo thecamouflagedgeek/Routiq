@@ -6,6 +6,8 @@ import type { NavProgress } from '../../lib/navigation'
 import { warningLabel } from '../../lib/warnings'
 import { setPreference, usePreferences } from '../../services/preferences'
 import type { RouteResponse } from '../../types'
+import { clockTime, type MapMode, type TrafficReading } from '../../lib/traffic'
+import { MapModeSwitch, TrafficRibbon } from '../TrafficView'
 import { RiskRibbon, Switch } from '../ui'
 import type { HazardAhead } from './NavBanner'
 
@@ -22,6 +24,9 @@ function useArrival(remainingS: number): string {
 export function NavPanel({
   route,
   progress,
+  mode,
+  onMode,
+  reading,
   demo,
   voice,
   nextHazard,
@@ -33,6 +38,10 @@ export function NavPanel({
 }: {
   route: RouteResponse
   progress: NavProgress | null
+  mode: MapMode
+  onMode: (mode: MapMode) => void
+  /** Live traffic for this route, when it was looked up. */
+  reading: TrafficReading | null
   /** Set only for the demo drive, which can be paused. */
   demo: { paused: boolean; onToggle: () => void } | null
   /** Sleep Drive's spoken check-ins, which only run when the driver wants them. */
@@ -77,7 +86,7 @@ export function NavPanel({
           <X size={26} />
         </button>
         <div className="min-w-0 text-center">
-          <p className="font-display text-[34px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink-safe)' }}>{formatMinutes(Math.max(1, Math.ceil(remainingS / 60)))}</p>
+          <p className="font-display text-[34px] font-semibold leading-none tabular-nums">{formatMinutes(Math.max(1, Math.ceil(remainingS / 60)))}</p>
           <p className="mt-1.5 truncate text-[15px] tabular-nums" style={{ color: 'var(--text-3)' }}>
             {remainingKm < 1 ? formatDistance(remainingKm * 1000) : `${remainingKm.toFixed(1)} km`} · {arrival}
           </p>
@@ -87,7 +96,9 @@ export function NavPanel({
         </button>
       </div>
 
-      <div className="mt-2.5"><RiskRibbon segments={route.segments} progress={share} /></div>
+      <div className={mode === 'traffic' ? 'mt-1' : 'mt-2.5'}>
+        {mode === 'traffic' ? <TrafficRibbon reading={reading} progress={share} /> : <RiskRibbon segments={route.segments} progress={share} />}
+      </div>
 
       {demo && (
         <div className="mt-1.5 flex items-center justify-between gap-3 text-[13px]" style={{ color: 'var(--text-3)' }}>
@@ -100,7 +111,9 @@ export function NavPanel({
 
       {open && (
         <div className="mt-2 space-y-3 border-t pt-3" style={{ borderColor: 'var(--border)' }}>
+          <MapModeSwitch mode={mode} onChange={onMode} />
           <dl className="space-y-2 text-sm">
+            {(mode === 'traffic' || reading) && <Row label="Traffic">{reading ? `Live time from ${clockTime(reading.checkedAt)}` : 'No live reading'}</Row>}
             {stop && <Row label="Next stop">{stop}</Row>}
             {segment && (
               <Row label="Safety of this road">

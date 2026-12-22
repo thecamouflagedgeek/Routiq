@@ -25,8 +25,8 @@ import { Wordmark } from "../components/Navbar";
 import { PlanningContent } from "../components/PlanningContent";
 import { RouteBreakdown, SegmentPanel } from "../components/SegmentPanel";
 import { RoutiqAssist } from "../components/RoutiqAssist";
-import { Button, Modal } from "../components/ui";
-import { DEFAULT_END, DEFAULT_START, RISK_META } from "../config";
+import { Button, Modal, SafetyLegend } from "../components/ui";
+import { DEFAULT_END, DEFAULT_START } from "../config";
 import { useEdges } from "../hooks/useEdges";
 import { useFatigue } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
@@ -34,7 +34,10 @@ import { assessFix, type GeoPosition, type GeoStatus } from "../lib/geolocation"
 import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
 import { fetchRouteOptions, shouldRequestOptions } from "../lib/routeOptions";
 import { useJourneyRecorder } from "../hooks/useJourneyRecorder";
+import { useLiveTraffic, type LiveTraffic } from "../hooks/useLiveTraffic";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { readingFor, type MapMode } from "../lib/traffic";
+import { TrafficLegend } from "../components/TrafficView";
 import { useNavigation, type NavMode } from "../hooks/useNavigation";
 import { useNavVoice } from "../hooks/useNavVoice";
 import { usePlaceSuggestions } from "../hooks/usePlaceSuggestions";
@@ -65,6 +68,13 @@ import { RoutePlanner, type RouteField } from "./RoutePlanner";
 
 type PickMode = RouteField | "hazard" | "save" | null;
 
+interface RouteSet {
+  route: RouteResponse;
+  options: RouteResponse[];
+  at: number;
+}
+const NO_OPTIONS: RouteResponse[] = [];
+const TRAFFIC_FRESH_MS = 5 * 60_000;
 const JOURNEY_KEY = "roadsafe.activeJourney";
 
 interface StoredJourney {
@@ -320,7 +330,18 @@ export function Dashboard({
     return liveNavFix;
   }, [navMode, sim.position, sim.speed, liveNavFix]);
   const trip = useNavigation({ route, cumulative, mode: navMode, fix });
-  const { progress: navProgress, clearOffRoute } = trip;
+  const { clearOffRoute } = trip;
+
+  // ── what the route colours show ──
+  const [mapMode, setMapMode] = useState<MapMode>("safety");
+  const { readings, add: addTraffic } = useLiveTraffic(route, navMode !== null && mapMode === "traffic");
+  const trafficReading = readingFor(readings, route);
+  // The time left follows live traffic too, once it is known for this road.
+  const pace = trafficReading && route?.duration_min ? trafficReading.duration_min / route.duration_min : 1;
+  const navProgress = useMemo(
+    () => (trip.progress && pace !== 1 ? { ...trip.progress, remaining_s: trip.progress.remaining_s * pace } : trip.progress),
+    [trip.progress, pace],
+  );
 
   const drivePhase = !navMode
     ? "idle"
@@ -477,14 +498,16 @@ export function Dashboard({
   }, [acquire]);
 
   useEffect(() => {
-    if (!assisting || geoError) return;
+    if (!assisting) return;
     const refresh = () => {
       if (Date.now() - (geoPosition?.timestamp ?? 0) > 30000) void refreshAssistLocation();
     };
     refresh();
+    // A slow or missed fix is worth another try; a refusal is checked only once.
+    if (geo.status === "denied" || geo.status === "unsupported") return;
     const timer = window.setInterval(refresh, 10000);
     return () => window.clearInterval(timer);
-  }, [assisting, geoError, geoPosition, refreshAssistLocation]);
+  }, [assisting, geo.status, geoPosition, refreshAssistLocation]);
 
   useEffect(() => {
     if (assisting && !safetyPriority && fatiguePhase !== "idle" && fatiguePhase !== "paused") {
@@ -514,7 +537,7 @@ export function Dashboard({
   }, [ensureAudio, playPing]);
   // Sleep Drive holds the microphone while it runs, so it passes the phrase on.
   const sleepListening = fatiguePhase !== "idle" && fatiguePhase !== "paused";
-  const wakeState = useWakeWord(canWake && !sleepListening, onWake);
+  const wakeState = useWakeWord(canWake && !sleepListening, prefs.language || "en-IN", onWake);
   useEffect(() => {
     setWakeHandler(canWake ? (text) => {
       const command = afterWakePhrase(text);
@@ -604,10 +627,28 @@ export function Dashboard({
 
   // ── route loading ────────────────────────────────────────────────────────
   const optionsRequest = useRef(0);
-  const showRoute = useCallback((next: RouteResponse) => {
-    setRoute(next);
+  const trafficRequest = useRef(0);
+  const [trafficStatus, setTrafficStatus] = useState<LiveTraffic["status"]>("idle");
+  // Safety and traffic each suggest their own routes for the same trip.
+  const routeSets = useRef<Record<MapMode, RouteSet | null>>({ safety: null, traffic: null });
+  const [routeKind, setRouteKind] = useState<MapMode>("safety");
+  const routeKindRef = useRef(routeKind);
+  useEffect(() => { routeKindRef.current = routeKind; }, [routeKind]);
+  const cancelTraffic = useCallback(() => {
+    trafficRequest.current++;
+    setTrafficStatus("idle");
+  }, []);
+  /** A new trip: whatever was suggested for the last one is dropped. */
+  const newTrip = useCallback((next: RouteResponse) => {
+    routeSets.current = { safety: { route: next, options: [], at: Date.now() }, traffic: null };
+    setRouteKind("safety");
     setOptions([]);
     optionsRequest.current++;
+    cancelTraffic();
+  }, [cancelTraffic]);
+
+  const display = useCallback((next: RouteResponse) => {
+    setRoute(next);
     setHazards([]);
     setRouteError(null);
     setLoading(false);
@@ -618,6 +659,61 @@ export function Dashboard({
       })
       .catch((err) => console.warn("hazards could not be loaded", err));
   }, []);
+
+  const showRoute = useCallback((next: RouteResponse) => {
+    newTrip(next);
+    display(next);
+  }, [newTrip, display]);
+
+  const showSet = useCallback((kind: MapMode, set: RouteSet) => {
+    routeSets.current[kind] = set;
+    setRouteKind(kind);
+    setOptions(set.options);
+    setSelected(null);
+    setShowBreakdown(false);
+    display(set.route);
+  }, [display]);
+
+  /** Routes picked by live traffic. False when there are none to show. */
+  const loadTrafficRoutes = useCallback(async (trip: RouteResponse): Promise<boolean> => {
+    const request = ++trafficRequest.current;
+    const safety = routeSets.current.safety;
+    const shown = safety?.options.length ? safety.options : [trip];
+    setTrafficStatus("loading");
+    try {
+      const found = await api.getTrafficRoutes(trip.start, trip.end, shown);
+      if (request !== trafficRequest.current) return false;
+      const { source, checked_at } = found;
+      addTraffic([...found.routes, ...shown], { source, checked_at, routes: [...found.traffic, ...found.shown] });
+      setTrafficStatus(found.routes.length ? "idle" : "failed");
+      if (!found.routes.length) return false;
+      showSet("traffic", { route: found.routes[0], options: found.routes, at: Date.now() });
+      return true;
+    } catch (err) {
+      if (request !== trafficRequest.current) return false;
+      console.warn("traffic routes could not be loaded", err);
+      setTrafficStatus("failed");
+      return false;
+    }
+  }, [addTraffic, showSet]);
+
+  // Outside a drive the routes follow the chosen view. During one only the colours change.
+  useEffect(() => {
+    if (navMode || starting || loading || !route || routeKind === mapMode) return;
+    const kept = routeSets.current[mapMode];
+    if (kept && (mapMode === "safety" || Date.now() - kept.at < TRAFFIC_FRESH_MS)) {
+      showSet(mapMode, kept);
+      return;
+    }
+    void loadTrafficRoutes(route);
+    return cancelTraffic;
+  }, [navMode, starting, loading, route, routeKind, mapMode, showSet, loadTrafficRoutes, cancelTraffic]);
+
+  const traffic = useMemo<LiveTraffic>(() => ({
+    readings,
+    status: trafficStatus,
+    refresh: () => { if (route) void loadTrafficRoutes(route); },
+  }), [readings, trafficStatus, route, loadTrafficRoutes]);
 
   /** Other ways to get there. They arrive after the first route, so it is never held up. */
   const findOptions = useCallback((shown: RouteResponse, from: Place, to: Place) => {
@@ -640,22 +736,22 @@ export function Dashboard({
         console.warn("other routes could not be loaded");
         return;
       }
-      if (result.options.length > 1) setOptions(result.options);
+      if (result.options.length < 2) return;
+      const set = routeSets.current.safety;
+      if (set) routeSets.current.safety = { ...set, options: result.options };
+      if (routeKindRef.current === "safety") setOptions(result.options);
     });
   }, []);
 
   const chooseOption = useCallback((next: RouteResponse) => {
     if (next === route) return;
-    const all = options;
-    showRoute(next);
-    setOptions(all);
-    setSelected(null);
-    setShowBreakdown(false);
-  }, [route, options, showRoute]);
+    const set = routeSets.current[routeKind];
+    showSet(routeKind, { route: next, options, at: set?.at ?? Date.now() });
+  }, [route, options, routeKind, showSet]);
 
   /** Resolves once this route is on screen; a newer request wins over it. */
   const loadRoute = useCallback(
-    async (from: Place, to: Place, origin: RouteOrigin = "selected"): Promise<{ ok: boolean; error: string | null }> => {
+    async (from: Place, to: Place, origin: RouteOrigin = "selected"): Promise<{ ok: boolean; error: string | null; route?: RouteResponse }> => {
       const request = ++requestRef.current;
       setLoading(true);
       setRouteError(null);
@@ -676,7 +772,7 @@ export function Dashboard({
           distance_km: next.distance_km,
         });
         if (next.source === "live") findOptions(next, from, to);
-        return { ok: true, error: null };
+        return { ok: true, error: null, route: next };
       } catch (err) {
         if (request !== requestRef.current) return { ok: false, error: null };
         console.error("route failed", err);
@@ -975,6 +1071,8 @@ export function Dashboard({
       setStartIssue(null);
       const from = await placeAt(fix.lat, fix.lon, "Current location");
       const result = await loadRoute({ ...from, name: "Current location" }, end, "current");
+      // Without a traffic route the drive still starts, on the normal one.
+      if (result.route && mapMode === "traffic") await loadTrafficRoutes(result.route);
       setStarting(false);
       if (!result.ok) {
         setStartIssue({
@@ -985,7 +1083,7 @@ export function Dashboard({
       }
       beginDrive("live", fix);
     },
-    [end, starting, loadRoute, beginDrive],
+    [end, starting, loadRoute, beginDrive, mapMode, loadTrafficRoutes],
   );
 
   const journeyStart = useMemo<SavedJourneyStart | null>(
@@ -1119,10 +1217,10 @@ export function Dashboard({
         : { top: bannerBottom, right: 0, bottom: panelTop, left: 0 };
     }
     return {
-      // Top leaves room for the destination label, right for the map buttons.
+      // Top leaves room for the destination label, right for the map buttons, bottom for the colour key.
       top: wide ? 72 : 124,
       right: 40,
-      bottom: planning && !wide ? Math.round(window.innerHeight * SHEET_HALF) : 0,
+      bottom: planning && !wide ? Math.round(window.innerHeight * SHEET_HALF) : planning && desktop ? 72 : 0,
       left: planning && wide && !desktop ? 360 : 0,
     };
   }, [navMode, beside, bannerBottom, panelTop, planning, wide, desktop]);
@@ -1203,8 +1301,10 @@ export function Dashboard({
       start={start}
       end={end}
       route={route}
-      options={options}
-      onSelectOption={chooseOption}
+      mode={mapMode}
+      onMode={setMapMode}
+      traffic={traffic}
+      choice={routeKind === mapMode && options.length > 1}
       starting={starting}
       onStartDemo={startDemo}
       loading={loading}
@@ -1287,14 +1387,13 @@ export function Dashboard({
         }}
         apply={(next, target) => {
           requestRef.current++;
-          optionsRequest.current++;
           navRequest.current++;
           setRerouting(false);
           if (navMode === "demo") restartDemo.current = true;
           else simReset();
           clearOffRoute();
           setStop(null);
-          setOptions([]);
+          newTrip(next);
           setSelected(null);
           setShowBreakdown(false);
           setRouteError(null);
@@ -1311,15 +1410,17 @@ export function Dashboard({
         <div className="relative min-h-0 w-full flex-1 overflow-hidden lg:rounded-[28px] lg:border lg:border-[var(--border)]">
           <MapView
             route={route}
-            hazards={prefs.showWarnings || item?.kind === "warning" ? mapHazards : null}
+            hazards={item?.kind === "warning" || (prefs.showWarnings && (navMode || mapMode === "safety")) ? mapHazards : null}
             memories={memoryLayer}
             tracks={tracks}
             selectedItem={item}
             onSelectItem={selectItem}
             onHold={(lat, lon) => void dropPin(lat, lon)}
             selectedSegment={selected}
-            options={options}
+            options={navMode || routeKind === mapMode ? options : NO_OPTIONS}
             onSelectOption={chooseOption}
+            mode={mapMode}
+            traffic={readings}
             navigation={mapNavigation}
             stop={stop ? { lat: stop.lat, lon: stop.lon, name: stop.name ?? stop.label } : null}
             onSelectSegment={(segment) => {
@@ -1341,18 +1442,12 @@ export function Dashboard({
             insets={insets}
           />
           {route && planning && desktop && !item && (
-            <ul
-              aria-label="Route risk colours"
-              className="absolute bottom-4 left-4 z-[1040] flex gap-4 rounded-2xl border px-4 py-2.5 text-xs font-medium"
+            <div
+              className="absolute bottom-4 left-4 z-[1040] max-w-[calc(100%-5rem)] rounded-2xl border px-4 py-2.5"
               style={{ background: "var(--surface)", borderColor: "var(--border)" }}
             >
-              {(Object.keys(RISK_META) as RiskLevel[]).map((level) => (
-                <li key={level} className="flex items-center gap-2">
-                  <span className="h-2 w-4 rounded-full" style={{ background: RISK_META[level].color }} />
-                  {RISK_META[level].label}
-                </li>
-              ))}
-            </ul>
+              {mapMode === "traffic" ? <TrafficLegend reading={trafficReading} /> : <SafetyLegend />}
+            </div>
           )}
         </div>
         {planning && desktop && nav}
@@ -1470,6 +1565,9 @@ export function Dashboard({
             <NavPanel
               route={route}
               progress={navProgress}
+              mode={mapMode}
+              onMode={setMapMode}
+              reading={trafficReading}
               demo={navMode === "demo" ? { paused: sim.phase === "paused", onToggle: sim.phase === "paused" ? simResume : simPause } : null}
               voice={{
                 on: sleepOn,

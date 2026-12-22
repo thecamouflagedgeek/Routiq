@@ -1,4 +1,5 @@
 import { formatDistance, formatMinutes, type RouteHazard } from './geo.ts'
+import { closest } from './soundsLike.ts'
 import { warningLabel } from './warnings.ts'
 
 /** Requests answered from the journey itself, without asking the server. */
@@ -6,12 +7,21 @@ export type LocalCommand =
   | { kind: 'time' | 'hazards' | 'save' | 'tired' | 'end' }
   | { kind: 'go'; name: string }
 
+/** Words the commands below depend on, and what a misheard one is corrected to. */
+const VOCABULARY = ['hazard', 'hazards', 'warning', 'warnings', 'pothole', 'potholes', 'danger', 'dangers', 'ahead', 'route',
+  'location', 'remaining', 'arrive', 'navigate', 'tired', 'sleepy', 'drowsy', 'exhausted']
+
+/** What was asked, first as it was heard, then with misheard words put right. */
 export function localCommand(text: string): LocalCommand | null {
+  return command(text) ?? command(text.replace(/[a-z]+/gi, word => closest(word, VOCABULARY) ?? word))
+}
+
+function command(text: string): LocalCommand | null {
   const t = text.toLowerCase().replace(/[.,!?।]/g, ' ').replace(/\s+/g, ' ').trim()
   if (/^((thanks?( you)?|ok(ay)?) )?(that'?s all|that is all|bye|goodbye|never ?mind|you can go|stop talking)( routiq)?$/.test(t)) return { kind: 'end' }
   if (/\bsave\b.*\b(place|location|spot|here|this)\b|जगह (सेव|याद)|सेव कर/.test(t)) return { kind: 'save' }
   if (/\b(how (much|long)|when)\b.*\b(time|long|left|remain\w*|arrive|reach|get there|away)\b|\btime (left|remaining)\b|\beta\b|\bhow far (is it|am i|to go|left|until)\b|कितना (समय|टाइम)|कितनी देर|कब पहुँच/.test(t)) return { kind: 'time' }
-  if (/\b(hazards?|warnings?|potholes?|dangers?)\b.*\b(ahead|route|road|way|near\w*|here)\b|\bwhat'?s ahead\b|आगे (कोई )?(खतरा|गड्ढ)/.test(t)) return { kind: 'hazards' }
+  if (/\b(hazards?|warnings?|potholes?|dangers?)\b.*\b(ahead|route|road|way|near\w*|here)\b|\bwhat'?s ahead\b|आगे (कोई )?(खतर|गड्ढ|हैज)|हैज\u093c?ा?र्ड.*(अहेड|आगे|रूट|रोड)/.test(t)) return { kind: 'hazards' }
   if (/\b(i'?m|i am|feeling|getting|feel)\b.*\b(tired|sleepy|drowsy|exhausted)\b|नींद आ|थक गय/.test(t)) return { kind: 'tired' }
   const go = /\b(?:take me|navigate|drive|go|route)\s+(?:to\s+)?(?:my\s+)?(.+)$/.exec(t)
   return go ? { kind: 'go', name: go[1] } : null
@@ -44,7 +54,10 @@ export function hazardsAnswer(hazards: RouteHazard[], drivenM: number, hindi: bo
 
 /** True when the microphone most likely picked up Routiq's own voice. */
 export function isEcho(heard: string, spoken: string): boolean {
-  const words = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').split(/\s+/).filter(Boolean)
+  // Transcripts may write "I'm" as "I am", so compare the long forms.
+  const words = (s: string) => s.toLowerCase().replace(/’/g, "'")
+    .replace(/'m\b/g, ' am').replace(/'re\b/g, ' are').replace(/'s\b/g, ' is').replace(/'ll\b/g, ' will')
+    .replace(/[^\p{L}\p{N}\s]/gu, '').split(/\s+/).filter(Boolean)
   const said = new Set(words(spoken))
   const got = words(heard)
   return got.length >= 2 && got.filter(w => said.has(w)).length / got.length >= 0.75

@@ -7,7 +7,7 @@ Every segment gets a 0-100 score from five explainable factors:
     accidents    (REAL Mumbai risk datasets: high-risk corridors, blackspot
                   junctions, pedestrian hit-and-run blackspots)
     road_quality (no surface data exists in the datasets -> neutral baseline)
-    traffic      (live TomTom flow when keyed, disclosed estimate otherwise)
+    traffic      (live TomTom flow when keyed, neutral otherwise)
 
 The ``accidents`` factor is driven entirely by the real CSV datasets loaded
 by RiskDataService — the old hash-based "accident-history density layer" is
@@ -29,7 +29,6 @@ from app.config import (
 from app.models import FactorExplanation, Hazard, RiskLocationMatch, Segment
 from app.providers.base import Point
 from app.providers.hazards import HazardService
-from app.providers.traffic import DemoTrafficProvider, blend_route_traffic
 from app.providers.weather import weather_modifiers
 from app.services.risk_data import (
     HIGH_RISK_CORRIDOR,
@@ -91,7 +90,6 @@ class SafetyEngine:
                  risk_data: RiskDataService | None = None):
         self.weights = weights or settings.safety_weights
         self.hazards = HazardService()
-        self.traffic = DemoTrafficProvider()
         self.risk_data = risk_data or RiskDataService()
 
     # ------------------------------------------------------------------ API
@@ -101,18 +99,12 @@ class SafetyEngine:
                                 weather: dict | None = None,
                                 route_traffic: float | None = None) -> list[Segment]:
         w = weights or self.weights
-        midpoints = [_midpoint(seg) for seg in segments_geo]
         traffic_live = route_traffic is not None
-        if traffic_live:
-            # live route-level baseline + deterministic per-segment variation
-            traffic_values = [blend_route_traffic(route_traffic, m) for m in midpoints]
-        else:
-            traffic_values = [await self.traffic.traffic_condition(m) for m in midpoints]
         out: list[Segment] = []
         from_km = 0.0
         for idx, seg in enumerate(segments_geo):
             scored = await self.score_segment(
-                idx, seg, w, traffic=traffic_values[idx],
+                idx, seg, w, traffic=route_traffic,
                 weather=weather, traffic_live=traffic_live)
             to_km = from_km + self._length_km(seg)
             if scored.name == f"Stretch {idx + 1}":
@@ -165,8 +157,9 @@ class SafetyEngine:
         quality -= wx["road_quality"]
         quality = _clamp(quality)
         # -- factor: traffic ------------------------------------------------------
+        # No live feed -> the same honest neutral baseline as lighting and surface.
         if traffic is None:
-            traffic = await self.traffic.traffic_condition(mid)
+            traffic = NEUTRAL_BASELINE
         traffic -= wx["traffic"]
         traffic = _clamp(traffic)
 
@@ -263,7 +256,7 @@ class SafetyEngine:
     @staticmethod
     def _traffic_detail(traffic_score: float, traffic_live: bool) -> str:
         if not traffic_live:
-            return "Traffic estimated from typical conditions (no live feed)"
+            return "No live traffic data — treated as neutral"
         if traffic_score >= 80:
             flow = "Light traffic flow"
         elif traffic_score >= 55:

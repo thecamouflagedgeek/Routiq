@@ -1,19 +1,23 @@
 import { ArrowRight, LoaderCircle, Navigation, Play, Thermometer } from 'lucide-react'
 import { RISK_META, SEVERITY_META } from '../config'
-import { routeOptionTag, summarizeRouteOptions } from '../lib/routeOptions'
+import type { LiveTraffic } from '../hooks/useLiveTraffic'
+import { readingFor, routeMinutes, type MapMode } from '../lib/traffic'
 import { warningDetail, warningLabel } from '../lib/warnings'
 import { formatDistance, formatMinutes, type RouteHazard } from '../lib/geo'
 import type { JourneyState, Place, RouteResponse, Segment } from '../types'
 import { PlaceFields } from './PlaceAutocomplete'
 import { SavedPlaces } from './SavedPlaces'
-import { Button, RiskBadge, RiskRibbon, SectionLabel } from './ui'
+import { MapModeSwitch, TimeSource, TrafficLegend, TrafficRibbon, TrafficSummary } from './TrafficView'
+import { Button, RiskBadge, RiskRibbon, SafetyScale, SectionLabel } from './ui'
 
 export function PlanningContent({
   start,
   end,
   route,
-  options,
-  onSelectOption,
+  mode,
+  onMode,
+  traffic,
+  choice,
   starting,
   onStartDemo,
   loading,
@@ -34,9 +38,11 @@ export function PlanningContent({
   start: Place | null
   end: Place | null
   route: RouteResponse | null
-  /** Routes to choose between; fewer than two means there is no choice. */
-  options: RouteResponse[]
-  onSelectOption: (route: RouteResponse) => void
+  mode: MapMode
+  onMode: (mode: MapMode) => void
+  traffic: LiveTraffic
+  /** The map offers more than one route. */
+  choice: boolean
   /** Waiting for a first location before the drive starts. */
   starting: boolean
   onStartDemo: () => void
@@ -73,29 +79,40 @@ export function PlanningContent({
           </div>
         ) : route ? (
           <>
-            {options.length > 1 && <RouteChoice options={options} chosen={route} onSelect={onSelectOption} />}
-            <div className="flex items-start justify-between gap-3">
+            <MapModeSwitch mode={mode} onChange={onMode} />
+            <div className="mt-4 flex items-start justify-between gap-3">
               <div>
-                <p className="font-display text-[32px] font-semibold leading-none tabular-nums">{formatMinutes(route.duration_min)}</p>
+                <p className="font-display text-[32px] font-semibold leading-none tabular-nums">{formatMinutes(routeMinutes(route, traffic.readings))}</p>
                 <p className="mt-1.5 flex items-center gap-2 text-sm tabular-nums" style={{ color: 'var(--text-3)' }}>
                   {route.distance_km.toFixed(1)} km
-                  {route.weather?.temp_c != null && <span className="flex items-center gap-0.5"><Thermometer size={14} />{Math.round(route.weather.temp_c)}°C</span>}
+                  {route.weather?.source === 'live' && route.weather.temp_c != null && <span className="flex items-center gap-0.5"><Thermometer size={14} />{Math.round(route.weather.temp_c)}°C</span>}
                 </p>
               </div>
-              <div className="flex flex-col items-end gap-1.5">
+              {mode === 'traffic' ? <TrafficSummary route={route} traffic={traffic} /> : <div className="flex flex-col items-end gap-1.5">
                 <p className="leading-none">
                   <span className="font-display text-[32px] font-semibold tabular-nums" style={{ color: RISK_META[route.overall_risk].ink }}>{Math.round(route.overall_score)}</span>
                   <span className="ml-1 text-sm" style={{ color: 'var(--text-3)' }}>/ 100</span>
                 </p>
                 <RiskBadge level={route.overall_risk} />
-              </div>
+              </div>}
             </div>
-            <RiskRibbon segments={route.segments} onSelect={onSelectSegment} />
-            <div className="mt-1 grid grid-cols-[1fr_auto] gap-2">
+            {mode === 'traffic' ? (
+              <>
+                <TrafficRibbon reading={readingFor(traffic.readings, route)} />
+                <TrafficLegend reading={readingFor(traffic.readings, route)} className="-mt-1 mb-2 lg:hidden" />
+              </>
+            ) : (
+              <>
+                <RiskRibbon segments={route.segments} onSelect={onSelectSegment} />
+                <SafetyScale className="-mt-1.5 mb-2 lg:hidden" />
+              </>
+            )}
+            <div className="mb-3"><TimeSource route={route} traffic={traffic} mode={mode} choice={choice} /></div>
+            <div className={`mt-1 grid gap-2 ${mode === 'safety' ? 'grid-cols-[1fr_auto]' : ''}`}>
               <Button onClick={onStartDrive} disabled={starting} className="text-[15px]">
                 {starting ? <><LoaderCircle size={17} className="animate-spin" /> Finding you…</> : <><Navigation size={17} fill="currentColor" /> Start navigation</>}
               </Button>
-              <Button variant="quiet" onClick={onOpenBreakdown}>Breakdown</Button>
+              {mode === 'safety' && <Button variant="quiet" onClick={onOpenBreakdown}>Breakdown</Button>}
             </div>
             <button type="button" onClick={onStartDemo} className="mt-1 flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 text-sm font-semibold" style={{ color: 'var(--accent-ink)' }}>
               <Play size={14} fill="currentColor" /> Watch a demo drive
@@ -108,7 +125,7 @@ export function PlanningContent({
 
       <SavedPlaces onSelectPlace={onSelectSavedPlace} onAdd={onSavePlace} onOpenMemories={onOpenMemories} />
 
-      <section>
+      {mode === 'safety' && <section>
         <div className="flex items-center justify-between">
           <SectionLabel>Hazards on this route</SectionLabel>
           <button type="button" onClick={onReportHazard} className="-mr-2 min-h-[44px] cursor-pointer px-2 text-sm font-semibold" style={{ color: 'var(--accent-ink)' }}>Report one</button>
@@ -135,41 +152,7 @@ export function PlanningContent({
             )}
           </ul>
         )}
-      </section>
-    </div>
-  )
-}
-
-/** The routes side by side, so time and safety can be weighed against each other. */
-function RouteChoice({ options, chosen, onSelect }: { options: RouteResponse[]; chosen: RouteResponse; onSelect: (route: RouteResponse) => void }) {
-  const summary = summarizeRouteOptions(options)
-  return (
-    <div className="mb-4">
-      <div role="radiogroup" aria-label="Choose a route" className="grid auto-cols-fr grid-flow-col gap-2">
-        {options.map((option, i) => {
-          const selected = option === chosen
-          const score = Math.round(option.overall_score)
-          const tag = routeOptionTag(option, options)
-          return (
-            <button
-              key={i}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              onClick={() => onSelect(option)}
-              className="min-h-[68px] min-w-0 cursor-pointer rounded-2xl border-2 px-2.5 py-2 text-left"
-              style={{ borderColor: selected ? 'var(--accent-ink)' : 'var(--border)', background: selected ? 'var(--accent-soft)' : 'transparent' }}
-            >
-              <span className="block truncate text-base font-semibold tabular-nums">{formatMinutes(option.duration_min)}</span>
-              <span className="mt-0.5 flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-3)' }}>
-                <span className="truncate">{tag}</span>
-                <span className="font-semibold tabular-nums" style={{ color: RISK_META[option.overall_risk].ink }}><span className="sr-only">Safety score </span>{score}</span>
-              </span>
-            </button>
-          )
-        })}
-      </div>
-      {summary.note && <p className="mt-1.5 text-xs" style={{ color: 'var(--text-3)' }}>{summary.note}</p>}
+      </section>}
     </div>
   )
 }

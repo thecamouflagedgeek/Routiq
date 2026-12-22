@@ -3,11 +3,12 @@ import type { ExpressionSpecification, GeoJSONSource, Map as MapLibreMap, MapLay
 import { RISK_META } from '../../config'
 import { distanceM, formatMinutes } from '../../lib/geo'
 import { pieceAlong, type RouteLine } from '../../lib/navigation'
-import type { EmergencyRoute, LatLng, RouteResponse, Segment } from '../../types'
+import { NO_TRAFFIC_COLOR, readingFor, routeMinutes, TRAFFIC_META, type MapMode, type TrafficReadings } from '../../lib/traffic'
+import type { EmergencyRoute, LatLng, RiskLevel, RouteResponse, Segment } from '../../types'
 import { MapContext } from './mapContext'
 import { MapMarker } from './MapMarker'
 
-const SOURCES = ['tracks', 'options', 'route', 'driven', 'emergency'] as const
+const SOURCES = ['tracks', 'options', 'route', 'traffic', 'driven', 'emergency'] as const
 type SourceId = (typeof SOURCES)[number]
 /** A road driven before; the selected one stands out. */
 export interface Track {
@@ -21,9 +22,12 @@ interface Feature {
   geometry: { type: 'LineString'; coordinates: [number, number][] }
 }
 
+/** Riskier stretches are also wider, so colour is not the only cue. */
+const RISK_WEIGHT: Record<RiskLevel, number> = { SAFE: 1, MODERATE: 1.1, HIGH: 1.22, CRITICAL: 1.35 }
+
 /** Line width that grows with zoom, so the route covers the road it is on. */
 function width(scale: number): ExpressionSpecification {
-  const strong = (size: number) => ['case', ['boolean', ['get', 'strong'], false], size * 1.35, size]
+  const strong = (size: number) => ['*', size, ['case', ['boolean', ['get', 'strong'], false], 1.35, 1], ['number', ['get', 'weight'], 1]]
   return ['interpolate', ['linear'], ['zoom'], 10, strong(5 * scale), 14, strong(7 * scale), 17, strong(14 * scale), 19, strong(22 * scale)] as unknown as ExpressionSpecification
 }
 
@@ -56,21 +60,22 @@ function install(map: MapLibreMap, dark: boolean) {
     'line-width': width(0.7),
     'line-dasharray': [1, 1.8],
   })
-  add('options-casing', 'options', { 'line-color': dark ? '#0f2b55' : '#5f7396', 'line-width': width(1.5) })
-  add('options-line', 'options', { 'line-color': dark ? '#4b82c4' : '#a9bbd8', 'line-width': width(0.95) })
+  add('options-casing', 'options', { 'line-color': dark ? '#111a2a' : '#64707f', 'line-width': width(1.5) })
+  add('options-line', 'options', { 'line-color': dark ? '#8b95a5' : '#b4bcc8', 'line-width': width(0.95) })
   add('options-hit', 'options', { 'line-color': '#000', 'line-opacity': 0, 'line-width': 28 })
   add('route-casing', 'route', { 'line-color': casing, 'line-width': width(1.5) })
   add('route-line', 'route', { 'line-color': ['get', 'color'], 'line-width': width(1) })
+  add('traffic-line', 'traffic', { 'line-color': ['get', 'color'], 'line-width': width(1) })
   add('driven-line', 'driven', { 'line-color': dark ? '#64748b' : '#94a3b8', 'line-width': width(1.05) })
   add('route-hit', 'route', { 'line-color': '#000', 'line-opacity': 0, 'line-width': 28 })
   add('emergency-casing', 'emergency', { 'line-color': '#fff', 'line-width': width(1.5) })
   add('emergency-line', 'emergency', { 'line-color': '#dc2626', 'line-width': width(1) })
 }
 
-/** A spot where this route is clearly apart from the chosen one, for its label. */
-function labelPoint(route: RouteResponse, chosen: RouteResponse): LatLng {
+/** A spot where this route is clearly apart from the others, for its label. */
+function labelPoint(route: RouteResponse, apartFrom: LatLng[]): LatLng {
   const every = (points: LatLng[], n: number) => points.filter((_, i) => i % Math.max(1, Math.floor(points.length / n)) === 0)
-  const others = every(chosen.geometry, 80)
+  const others = every(apartFrom, 160)
   let best = route.geometry[Math.floor(route.geometry.length / 2)]
   let far = -1
   for (const point of every(route.geometry, 40)) {
@@ -88,6 +93,8 @@ export function RouteLayers({
   dark,
   route,
   options,
+  mode,
+  traffic,
   selectedId,
   currentId,
   path,
@@ -101,6 +108,8 @@ export function RouteLayers({
   dark: boolean
   route: RouteResponse | null
   options: RouteResponse[]
+  mode: MapMode
+  traffic: TrafficReadings
   selectedId: number | null
   currentId: number | null
   path: RouteLine | null
@@ -124,10 +133,17 @@ export function RouteLayers({
     if (!map || !styleVersion) return
     setData(map, 'route', (route?.segments ?? []).map(s => line(s.geometry, {
       id: s.id,
-      color: RISK_META[s.risk_level].color,
-      strong: s.id === selectedId || s.id === currentId,
+      color: mode === 'traffic' ? NO_TRAFFIC_COLOR : RISK_META[s.risk_level].color,
+      weight: mode === 'traffic' ? 1 : RISK_WEIGHT[s.risk_level],
+      strong: mode === 'safety' && (s.id === selectedId || s.id === currentId),
     })))
-  }, [map, styleVersion, route, selectedId, currentId])
+  }, [map, styleVersion, route, mode, selectedId, currentId])
+
+  useEffect(() => {
+    if (!map || !styleVersion) return
+    const pieces = mode === 'traffic' ? readingFor(traffic, route)?.pieces ?? [] : []
+    setData(map, 'traffic', pieces.map(p => line(p.geometry, { color: TRAFFIC_META[p.level].color })))
+  }, [map, styleVersion, route, mode, traffic])
 
   useEffect(() => {
     if (!map || !styleVersion) return
@@ -179,23 +195,47 @@ export function RouteLayers({
     }
   }, [map])
 
-  const labels = useMemo(
-    () => (route ? others.map(option => ({ option, at: labelPoint(option, route) })) : []),
-    [others, route],
-  )
-  return labels.map(({ option, at }, i) => (
-    <MapMarker key={i} lat={at[0]} lon={at[1]} z={2}>
-      <button
-        type="button"
-        onClick={event => {
-          event.stopPropagation()
-          onSelectOption?.(option)
-        }}
-        className="min-h-[36px] cursor-pointer rounded-xl border px-3 text-sm font-semibold tabular-nums"
-        style={{ background: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--text-2)', boxShadow: 'var(--shadow-md)' }}
-      >
-        <span className="sr-only">Switch to the route that takes </span>{formatMinutes(option.duration_min)}
-      </button>
-    </MapMarker>
-  ))
+  // The routes are chosen here, on the map. Each label sits where its road is apart from the other.
+  const labels = useMemo(() => {
+    if (!route || !others.length) return []
+    const all = [route, ...others]
+    return all.map(option => {
+      const rest = all.filter(o => o !== option).flatMap(o => o.geometry)
+      const at = labelPoint(option, rest)
+      const facing = rest.reduce((a, b) => (distanceM(b, at) < distanceM(a, at) ? b : a))
+      return { option, at, anchor: at[1] < facing[1] ? 'right' as const : 'left' as const }
+    })
+  }, [others, route])
+  return labels.map(({ option, at, anchor }, i) => {
+    const chosen = option === route
+    const minutes = formatMinutes(routeMinutes(option, traffic))
+    const estimated = mode === 'traffic' && !readingFor(traffic, option)
+    const score = Math.round(option.overall_score)
+    return (
+      <MapMarker key={`${i}-${anchor}`} lat={at[0]} lon={at[1]} anchor={anchor} z={chosen ? 4 : 3}>
+        <div className="px-2.5">
+          <button
+            type="button"
+            aria-pressed={chosen}
+            aria-label={`${chosen ? 'Chosen route' : 'Switch to this route'}: ${estimated ? 'about ' : ''}${minutes}${mode === 'safety' ? `, safety score ${score} out of 100` : ''}`}
+            onClick={event => {
+              event.stopPropagation()
+              onSelectOption?.(option)
+            }}
+            className="flex min-h-[44px] cursor-pointer items-center gap-2 whitespace-nowrap rounded-2xl border-2 px-3 text-sm font-semibold tabular-nums"
+            style={{
+              background: 'var(--surface)',
+              borderColor: chosen ? 'var(--accent-ink)' : 'transparent',
+              color: chosen ? 'var(--text)' : 'var(--text-3)',
+              boxShadow: 'var(--shadow-md)',
+            }}
+          >
+            {estimated && '~'}{minutes}
+            {mode === 'traffic' && <span className="font-medium" style={{ color: 'var(--text-3)' }}>{option.distance_km.toFixed(1)} km</span>}
+            {mode === 'safety' && <span style={{ color: RISK_META[option.overall_risk].ink }}>{score}</span>}
+          </button>
+        </div>
+      </MapMarker>
+    )
+  })
 }

@@ -5,7 +5,7 @@ Coordinate convention: geometry is a list of [lat, lon] pairs.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -148,6 +148,51 @@ class RouteResponse(BaseModel):
     # none = ordinary routing without traffic data.
     traffic_source: Literal["live", "approximated", "none"] = "none"
     computed_at: str = Field(default_factory=utcnow)
+
+
+Latitude = Annotated[float, Field(ge=-90, le=90)]
+Longitude = Annotated[float, Field(ge=-180, le=180)]
+
+
+class TrafficRequest(BaseModel):
+    """Geometries ([lat, lon] pairs) of the routes on screen; all share both ends."""
+
+    routes: list[Annotated[list[tuple[Latitude, Longitude]], Field(min_length=2, max_length=20000)]] = Field(min_length=1, max_length=3)
+    start: Optional[tuple[Latitude, Longitude]] = None  # where the trip was asked from
+    end: Optional[tuple[Latitude, Longitude]] = None
+
+
+class TrafficRoutesRequest(BaseModel):
+    start: tuple[Latitude, Longitude]
+    end: tuple[Latitude, Longitude]
+    # The routes of the safety view, so traffic does not simply repeat them.
+    shown: list[Annotated[list[tuple[Latitude, Longitude]], Field(min_length=2, max_length=20000)]] = Field(default_factory=list, max_length=3)
+
+
+class TrafficPiece(BaseModel):
+    level: Literal["light", "moderate", "heavy"]
+    distance_km: float
+    geometry: list[list[float]]
+
+
+class RouteTraffic(BaseModel):
+    duration_min: float  # right now
+    usual_min: Optional[list[int]] = None  # usual range, when the provider gives one
+    pieces: list[TrafficPiece] = Field(default_factory=list)
+
+
+class TrafficResponse(BaseModel):
+    source: Literal["tomtom", "google"]  # google: one level for the whole route
+    checked_at: str
+    routes: list[Optional[RouteTraffic]]  # None: no reading for that road
+
+
+class TrafficRoutesResponse(BaseModel):
+    source: Literal["tomtom", "google"]
+    checked_at: str
+    routes: list[RouteResponse]  # quickest right now first
+    traffic: list[RouteTraffic]  # one per route
+    shown: list[Optional[RouteTraffic]]  # one per route in the request
 
 
 class SafetyScoreRequest(BaseModel):

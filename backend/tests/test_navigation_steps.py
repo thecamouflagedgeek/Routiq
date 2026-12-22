@@ -61,8 +61,8 @@ def test_demo_route_has_no_turns(monkeypatch):
 def test_same_road_detection():
     line = [[19.0 + i * 0.001, 72.8] for i in range(30)]
     shifted = [[lat, lon + 0.01] for lat, lon in line]
-    assert routing._same_road(line, line[::3])
-    assert not routing._same_road(line, shifted)
+    assert routing.same_road(line, line[::3])
+    assert not routing.same_road(line, shifted)
 
 
 def test_route_endpoint_passes_the_stop_on(monkeypatch):

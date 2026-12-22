@@ -1,12 +1,12 @@
 """Weather conditions for the safety engine (OpenWeather when keyed).
 
-Returns a normalized dict or None. Rain/fog/night make lighting and road
+Returns a normalized dict, or None without a key or a live answer: weather is
+never made up. Rain/fog/night make lighting and road
 quality worse; snow/rain make surfaces slippery. This is a modifier on top
 of the deterministic layers — never a whole new weight.
 """
 from __future__ import annotations
 
-import hashlib
 import time
 from datetime import datetime, timezone
 
@@ -16,11 +16,6 @@ from app.config import settings
 from app.providers.base import Point
 
 _WEATHER_CACHE: dict[tuple[float, float], dict | None] = {}
-
-
-def _hash01(*parts: object) -> float:
-    raw = "|".join(str(p) for p in parts).encode()
-    return int(hashlib.md5(raw).hexdigest()[:8], 16) / 0xFFFFFFFF
 
 
 _fetched = {}
@@ -64,23 +59,7 @@ async def get_weather(point: Point) -> dict | None:
         except Exception:
             pass
 
-    # deterministic demo conditions (stable per grid cell)
-    r = _hash01("weather", key[0], key[1])
-    mains = ["Clear", "Clear", "Clouds", "Clouds", "Rain", "Fog"]
-    main = mains[int(r * len(mains))]
-    result = {
-        "main": main,
-        "description": main.lower(),
-        "temp_c": round(14 + r * 18, 1),
-        "visibility_m": 10000 if main in ("Clear", "Clouds") else 3500,
-        "wind_ms": round(2 + r * 9, 1),
-        "clouds_pct": 10 if main == "Clear" else 75 if main == "Clouds" else 90,
-        "is_night": False,
-        "source": "demo",
-    }
-    _fetched[key] = time.monotonic()
-    _WEATHER_CACHE[key] = result
-    return result
+    return None
 
 
 def weather_modifiers(weather: dict | None) -> dict[str, float]:

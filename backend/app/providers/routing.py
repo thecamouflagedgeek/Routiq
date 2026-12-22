@@ -363,7 +363,26 @@ async def get_route(start: Point, end: Point, via: Point | None = None) -> dict:
     return _route("demo", geo, km, km / 40.0 * 60.0, [], source="demo")
 
 
-def _same_road(a: list[list[float]], b: list[list[float]], within_m: float = 60.0) -> bool:
+async def route_through(points: list[Point]) -> dict | None:
+    """A live route shaped by the points in between, which the driver never hears about."""
+    result = None
+    provider = "osrm"
+    if settings.has_geoapify:
+        from app.providers.geoapify import GeoapifyProvider
+        provider = "geoapify"
+        result = await GeoapifyProvider().navigate(points)
+    if not result:
+        provider = "osrm"
+        result = next(iter(await OsrmRoutingProvider().navigate(points)), None)
+    if not result or len(result[0]) < 2:
+        return None
+    geometry, km, minutes, steps = result
+    if any(s["maneuver"] == "waypoint" and doubles_back(geometry, s["index"]) for s in steps):
+        return None
+    return _route(provider, geometry, km, minutes, without_waypoint(steps))
+
+
+def same_road(a: list[list[float]], b: list[list[float]], within_m: float = 60.0) -> bool:
     """True when nearly all of `a` runs along `b`."""
     k = math.cos(math.radians(a[0][0])) * 111320
     flat = [(p[1] * k, p[0] * 111320) for p in b]
@@ -385,7 +404,7 @@ def _bearing(a: list[float], b: list[float]) -> float:
     return math.degrees(math.atan2((b[1] - a[1]) * math.cos(math.radians(a[0])), b[0] - a[0]))
 
 
-def _doubles_back(geometry: list[list[float]], index: int) -> bool:
+def doubles_back(geometry: list[list[float]], index: int) -> bool:
     if not 0 < index < len(geometry) - 1:
         return True
     turn = abs(_bearing(geometry[index - 1], geometry[index]) - _bearing(geometry[index], geometry[index + 1])) % 360
@@ -411,7 +430,7 @@ async def get_route_options(start: Point, end: Point, limit: int = 3) -> list[di
                 return None
             geometry, km, minutes, steps = result
             stop = waypoint_index(steps)
-            if stop is None or _doubles_back(geometry, stop):
+            if stop is None or doubles_back(geometry, stop):
                 return None
             return geometry, km, minutes, without_waypoint(steps)
 
@@ -431,7 +450,7 @@ async def get_route_options(start: Point, end: Point, limit: int = 3) -> list[di
             continue
         if options and option["duration_min"] > options[0]["duration_min"] * 1.6:
             continue
-        if any(_same_road(option["geometry"], kept["geometry"]) for kept in options):
+        if any(same_road(option["geometry"], kept["geometry"]) for kept in options):
             continue
         options.append(option)
     # The first one is the route the app already shows, so it stays first.

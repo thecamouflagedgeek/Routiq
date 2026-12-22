@@ -308,10 +308,10 @@ MUMBAI_BOUNDS = {
 }
 
 RISK_LEVELS = {
-    "SAFE": {"min": 80, "color": "#22c55e", "label": "Safe"},
-    "MODERATE": {"min": 60, "color": "#facc15", "label": "Moderate risk"},
-    "HIGH": {"min": 45, "color": "#f97316", "label": "High risk"},
-    "CRITICAL": {"min": 0, "color": "#ef4444", "label": "Critical risk"},
+    "SAFE": {"min": 80, "color": "#5ad0f7", "label": "Safe"},
+    "MODERATE": {"min": 60, "color": "#8f7cf5", "label": "Moderate risk"},
+    "HIGH": {"min": 45, "color": "#c23fe0", "label": "High risk"},
+    "CRITICAL": {"min": 0, "color": "#ff1f96", "label": "Critical risk"},
 }
 
 RISK_ORDER = ["SAFE", "MODERATE", "HIGH", "CRITICAL"]

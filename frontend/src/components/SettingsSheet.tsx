@@ -115,6 +115,27 @@ export function SettingsSheet({ dark, onToggleDark, onOpenMemories, onClose }: {
                 : 'The microphone is off until you tap Ask Routiq.'}
           </p>
         </fieldset>
+        <fieldset className="py-3">
+          <legend className="float-left mb-2 w-full text-sm font-semibold">Conversation language</legend>
+          <div className="clear-both grid grid-cols-2 gap-1 rounded-2xl p-1" style={{ background: 'var(--bg-2)' }}>
+            {([['en-IN', 'English'], ['hi-IN', 'हिंदी']] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                lang={value}
+                aria-pressed={prefs.language === value}
+                onClick={() => setPreference('language', value)}
+                className="min-h-[44px] cursor-pointer rounded-xl text-sm font-semibold"
+                style={prefs.language === value ? { background: 'var(--surface)', boxShadow: 'var(--shadow-sm)' } : { color: 'var(--text-3)' }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-2 text-xs leading-relaxed" style={{ color: 'var(--text-3)' }}>
+            {prefs.language ? 'You can also say “switch to Hindi” or “switch to English”. Sleep Drive asks you separately.' : 'Routiq asks you the first time you talk to it.'}
+          </p>
+        </fieldset>
         {toggle('drivingAssistant', 'Driving assistant', 'When off, Routiq does not listen during navigation unless you tap Ask Routiq.')}
         {toggle('sleepDriveAuto', 'Start Sleep Drive with every journey', 'Routiq starts talking to you during the drive to notice tiredness.')}
         <label className="block py-3">
