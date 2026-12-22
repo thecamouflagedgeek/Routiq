@@ -144,6 +144,9 @@ class RouteResponse(BaseModel):
     hazards: list[Hazard] = Field(default_factory=list)
     steps: list[RouteStep] = Field(default_factory=list)  # empty: provider gave no turns
     weather: Optional[dict] = None  # current conditions at route midpoint
+    # live = provider traffic delay; approximated = congestion-aware model;
+    # none = ordinary routing without traffic data.
+    traffic_source: Literal["live", "approximated", "none"] = "none"
     computed_at: str = Field(default_factory=utcnow)
 
 
@@ -171,6 +174,7 @@ class RouteAlternative(BaseModel):
     geometry: list[list[float]]  # [lat, lon] pairs
     segments: list[Segment]
     hazards: list[Hazard] = Field(default_factory=list)
+    traffic_source: Literal["live", "approximated", "none"] = "none"
     computed_at: str = Field(default_factory=utcnow)
 
 

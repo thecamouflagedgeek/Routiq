@@ -1,93 +1,49 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  GeoAcquirer,
+  browserGeoEnvironment,
+  type GeoAcquireResult,
+  type GeoPosition,
+  type GeoSnapshot,
+} from '../lib/geolocation.ts'
 
-export interface GeoPosition {
-  lat: number
-  lon: number
-  accuracy_m?: number
-  accuracy?: number | null
-  speed?: number | null
-  heading?: number | null
-  timestamp?: number
-}
+export type { GeoAcquireResult, GeoPermission, GeoPosition, GeoStatus } from '../lib/geolocation.ts'
 
-/** Normalized geolocation outcome so the assistant can distinguish a denied
- *  permission from unavailable/timeout hardware. */
-export type GeoStatus =
-  | 'unknown'
-  | 'available'
-  | 'denied'
-  | 'unavailable'
-  | 'timeout'
-  | 'unsupported'
-
-function statusFromError(err: GeolocationPositionError): GeoStatus {
-  if (err.code === 1) return 'denied'
-  if (err.code === 2) return 'unavailable'
-  if (err.code === 3) return 'timeout'
-  return 'unavailable'
-}
-
+/**
+ * One shared location watcher for the page. `acquire()` returns a validated,
+ * fresh fix when one is available, waits briefly for a new fix when needed,
+ * and reports why location is unavailable (denied, pending, timeout, low
+ * accuracy, unsupported) instead of silently returning null.
+ */
 export function useGeolocation() {
-  const [position, setPosition] = useState<GeoPosition | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [status, setStatus] = useState<GeoStatus>('unknown')
-  const [loading, setLoading] = useState(false)
-
-  const getPosition = useCallback((): Promise<GeoPosition | null> => {
-    return new Promise((resolve) => {
-      if (!('geolocation' in navigator)) {
-        setError('Geolocation not available in this browser.')
-        setStatus('unsupported')
-        resolve(null)
-        return
-      }
-      setLoading(true)
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const p = { lat: pos.coords.latitude, lon: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp }
-          setPosition(p)
-          setError(null)
-          setStatus('available')
-          setLoading(false)
-          resolve(p)
-        },
-        (err) => {
-          setError(err.message || 'Location unavailable')
-          setStatus(statusFromError(err))
-          setLoading(false)
-          resolve(null)
-        },
-        { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 },
-      )
-    })
-  }, [])
+  const ref = useRef<GeoAcquirer | null>(null)
+  if (!ref.current) ref.current = new GeoAcquirer(browserGeoEnvironment())
+  const acquirer = ref.current
+  const [snap, setSnap] = useState<GeoSnapshot>(() => acquirer.getSnapshot())
 
   useEffect(() => {
-    if (!('geolocation' in navigator)) {
-      setError('Geolocation not available in this browser.')
-      setStatus('unsupported')
-      return
+    const unsubscribe = acquirer.subscribe(setSnap)
+    acquirer.start()
+    setSnap(acquirer.getSnapshot())
+    return () => {
+      unsubscribe()
+      acquirer.stop()
     }
-    const id = navigator.geolocation.watchPosition(
-      (pos) => {
-        setPosition({ lat: pos.coords.latitude, lon: pos.coords.longitude, speed: pos.coords.speed, accuracy: pos.coords.accuracy, accuracy_m: pos.coords.accuracy, heading: pos.coords.heading, timestamp: pos.timestamp })
-        setError(null)
-        setStatus('available')
-      },
-      (err) => {
-        // Previously a silent no-op — errors (denied permission, timeout,
-        // unavailable) now surface so the UI can react instead of just
-        // showing a stuck "no GPS fix" with no explanation.
-        setError(err.message || 'Location unavailable')
-        setStatus(statusFromError(err))
-      },
-      { enableHighAccuracy: true, maximumAge: 1000 },
-    )
-    // Always clear the watcher in cleanup. A module-level "already watching"
-    // guard kept the subscription dead after React StrictMode's dev
-    // mount/unmount/mount cycle, leaving roadContext permanently null.
-    return () => navigator.geolocation.clearWatch(id)
-  }, [])
+  }, [acquirer])
 
-  return { position, error, status, loading, getPosition }
+  const acquire = useCallback((): Promise<GeoAcquireResult> => acquirer.acquire(), [acquirer])
+  const getPosition = useCallback(
+    async (): Promise<GeoPosition | null> => (await acquirer.acquire()).position,
+    [acquirer],
+  )
+
+  return {
+    position: snap.position,
+    error: snap.error,
+    status: snap.status,
+    permission: snap.permission,
+    loading: snap.loading,
+    getPosition,
+    acquire,
+  }
 }

@@ -92,6 +92,10 @@ export interface RouteStepDetail {
   duration_s: number
 }
 
+/** live = provider traffic delay; approximated = congestion-aware model;
+ *  none = ordinary routing with no traffic data. */
+export type RouteTrafficSource = 'live' | 'approximated' | 'none'
+
 export interface RouteResponse {
   source: 'live' | 'demo'
   provider: string
@@ -105,6 +109,7 @@ export interface RouteResponse {
   overall_risk: RiskLevel
   overall_color: string
   hazards: Hazard[]
+  traffic_source?: RouteTrafficSource
   /** Missing on routes stored before turn data existed; empty when the provider has none. */
   steps?: RouteStepDetail[]
   weather?: {
@@ -134,6 +139,7 @@ export interface RouteAlternative {
   geometry: LatLng[]
   segments: Segment[]
   hazards: Hazard[]
+  traffic_source?: RouteTrafficSource
   computed_at: string
 }
 

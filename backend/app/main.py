@@ -242,6 +242,7 @@ async def score_route(found: dict, start, end) -> Optional[RouteResponse]:
         overall_color=color,
         hazards=hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40),
         weather=weather,
+        traffic_source=found.get("traffic_source", "none"),
     )
 
 # Startup banner — provider availability only, never keys.
@@ -418,6 +419,7 @@ async def scored_alternatives(start, end, *, live_only=False) -> list[RouteAlter
             geometry=geometry,
             segments=segments,
             hazards=hazards,
+            traffic_source=alt.get("traffic_source", "none"),
         ))
     return out
 
