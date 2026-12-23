@@ -33,6 +33,7 @@ interface MapViewProps {
   onSelectOption?: (route: RouteResponse) => void
   mode?: MapMode
   traffic?: TrafficReadings
+  civic?: { visible: boolean; stale: boolean; toggle: () => void }
   hazards?: Hazard[] | null
   hospitals?: Hospital[] | null
   showHospitals?: boolean
@@ -76,6 +77,7 @@ export function MapView({
   onSelectOption,
   mode = 'safety',
   traffic = NO_TRAFFIC,
+  civic,
   hazards,
   hospitals,
   showHospitals = false,
@@ -278,6 +280,14 @@ export function MapView({
           ))}
           {showHospitals && hospitals?.map(h => <HospitalMarker key={h.id} hospital={h} />)}
           {navigation && <NavVehicle nav={navigation} insets={insets} />}
+          {civic && <button type="button" aria-pressed={civic.visible} onClick={civic.toggle}
+            title={civic.stale ? "Community data may be outdated" : "Show community reports"}
+            className={'absolute z-[1000] flex min-h-10 items-center gap-2 rounded-full border px-3 text-xs font-semibold shadow-md ' +
+              (driving ? 'left-3 bottom-28' : 'right-16 top-[calc(max(12px,env(safe-area-inset-top))+56px)] md:top-[72px]')}
+            style={{background:'var(--surface)', color:'var(--text)', borderColor:'var(--border)'}}>
+            <span className="h-2 w-2 rounded-full" style={{background:civic.stale ? '#f59e0b' : civic.visible ? 'var(--blue)' : 'var(--text-4)'}}/>
+            Civic Pulse{civic.stale ? ' · stale' : civic.visible ? '' : ' · off'}
+          </button>}
           {onFullscreen && !driving && <MapControls map={map} onFullscreen={onFullscreen} isFullscreen={isFullscreen} onLocate={onLocate} />}
         </>
       )}

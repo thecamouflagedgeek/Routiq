@@ -66,6 +66,34 @@ export function friendlyError(error: unknown, fallback: string): string {
   return fallback
 }
 
+export const roadPhotoUrl = (id: string) => API_BASE_URL + '/api/hazards/photos/' + encodeURIComponent(id)
+
+let participant: Promise<string> | undefined
+
+async function enroll(): Promise<string> {
+  const key = 'routiq.civic.credential'
+  const saved = localStorage.getItem(key)
+  if (saved) return saved
+  const { token } = await request<{token: string}>('/hazards/participant', {method: 'POST'})
+  localStorage.setItem(key, token)
+  return token
+}
+
+async function civicWrite(path: string, body: object, signal?: AbortSignal): Promise<Hazard> {
+  try {
+    const token = await (participant ??= enroll())
+    if (body instanceof FormData) return await request<Hazard>(path, {
+      method: 'POST', signal, body, headers: { Authorization: 'Bearer ' + token },
+    }, 60000)
+    return await request<Hazard>(path, { method: 'POST', signal, body: JSON.stringify(body),
+      headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token} })
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('API 401:')) localStorage.removeItem('routiq.civic.credential')
+    participant = undefined
+    throw error
+  }
+}
+
 export const api = {
   geocode(query: string, signal?: AbortSignal, near?: [number, number]): Promise<GeocodeResult[]> {
     const bias = near ? `&lat=${near[0]}&lon=${near[1]}` : ''
@@ -107,8 +135,22 @@ export const api = {
     lat: number
     lon: number
     description: string
-  }): Promise<Hazard> {
-    return request<Hazard>('/hazards', { method: 'POST', body: JSON.stringify(h) })
+  }, photos: File[] = []): Promise<Hazard> {
+    if (photos.length) {
+      const form = new FormData()
+      for (const [key, value] of Object.entries(h)) form.append(key, String(value))
+      for (const photo of photos) form.append('photos', photo)
+      return civicWrite('/hazards/photos', form)
+    }
+    return civicWrite('/hazards', h)
+  },
+
+  civicSubmit(draft: import('./audio/assistSession').CivicDraft, signal?: AbortSignal) {
+    if ('id' in draft) {
+      const {id, ...vote} = draft
+      return civicWrite('/hazards/' + encodeURIComponent(id) + '/vote', vote, signal)
+    }
+    return civicWrite('/hazards', draft, signal)
   },
 
   getHospitals(lat: number, lon: number): Promise<Hospital[]> {

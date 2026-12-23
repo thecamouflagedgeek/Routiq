@@ -7,4 +7,5 @@ venv/
 *.db-shm
 *.db-wal
 app/data/hazards.json
+app/data/civic.sqlite3*
 app/data/risk_locations_geocoded.json

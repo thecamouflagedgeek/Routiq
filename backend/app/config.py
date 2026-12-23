@@ -271,6 +271,18 @@ class Settings:
     segment_target_meters: float = _env_float("SEGMENT_TARGET_METERS", 750.0)
     max_segments: int = _env_int("MAX_SEGMENTS", 10)
     min_segments: int = _env_int("MIN_SEGMENTS", 4)
+    # Civic Pulse defaults are unvalidated heuristics, not accident probabilities.
+    civic_merge_m: float = max(1, _env_float("CIVIC_MERGE_M", 35))
+    civic_corridor_m: float = max(1, _env_float("CIVIC_CORRIDOR_M", 75))
+    civic_vote_m: float = max(1, _env_float("CIVIC_VOTE_M", 120))
+    civic_accuracy_m: float = max(1, _env_float("CIVIC_ACCURACY_M", 80))
+    civic_weight: float = max(0, _env_float("CIVIC_WEIGHT", 1))
+    civic_expiry_hours: dict[str, float] = field(default_factory=lambda: {
+        key: max(0.01, _env_float(f"CIVIC_TTL_{key.upper()}_H", hours))
+        for key, hours in {"pothole": 720, "poor_road": 720, "poor_lighting": 168,
+                           "signal_failure": 12, "flooding": 6, "road_blockage": 8,
+                           "accident": 2, "congestion": 1, "other": 24}.items()
+    })
     hazard_radius_m: float = _env_float("HAZARD_RADIUS_METERS", 700.0)
 
     # --- Real Mumbai risk datasets -------------------------------------------

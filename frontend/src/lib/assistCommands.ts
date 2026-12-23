@@ -46,6 +46,16 @@ export function hazardsAnswer(hazards: RouteHazard[], drivenM: number, hindi: bo
   const [next] = ahead
   const more = ahead.length - 1
   const what = warningLabel(next)
+  if (next.source === 'user' && next.status) {
+    const distance = formatDistance(next.along_m - drivenM)
+    const confidence = Math.round((next.confidence ?? 0) * 100)
+    const impact = next.risk_points
+      ? ' Its severity and proximity lower the estimated segment score by ' + next.risk_points + ' points.'
+      : ' This is not official verification.'
+    return hindi ? distance + ' आगे ' + what + ' की सामुदायिक रिपोर्ट है। अनुमानित विश्वास ' + confidence + ' प्रतिशत है।'
+      : 'Drivers reported ' + what + ' ' + distance + ' ahead. The report is ' + next.status + ' with ' +
+        confidence + '% estimated confidence.' + impact
+  }
   const far = formatDistance(next.along_m - drivenM)
   return hindi
     ? `अगली चेतावनी ${far} आगे है: ${what}।${more ? ` उसके बाद ${more} और हैं।` : ''}`

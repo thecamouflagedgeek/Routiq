@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import math
-import uuid
+from pathlib import Path
 from typing import Optional
 
 from app.config import settings
 from app.models import Hazard, HazardIn, HAZARD_LABELS
 from app.providers.base import Point
 from app.providers.routing import haversine_km
-from app.storage import JsonStore
+from app.providers.civic import CivicStore
+from app.services.assistant_search import _point_to_route_km
 
 HAZARD_TYPES = [
     "pothole", "poor_lighting", "dangerous_intersection", "construction",
@@ -43,7 +44,7 @@ def _pick(choices: list[str], weights: list[float], r: float) -> str:
 class HazardService:
     def __init__(self, store_path: str | None = None):
         path = store_path or f"{settings.data_dir}/hazards.json"
-        self._store = JsonStore(path, [])
+        self.civic = CivicStore(Path(path).with_suffix(".sqlite3") if store_path else Path(settings.data_dir) / "civic.sqlite3", path)
 
     # ------------------------------------------------------------------ demo
     def _cell_hazards(self, ci: int, cj: int) -> list[Hazard]:
@@ -86,7 +87,7 @@ class HazardService:
 
     # ------------------------------------------------------------------ store
     def user_hazards(self) -> list[Hazard]:
-        return [Hazard(**h) for h in self._store.get()]
+        return self.civic.active()
 
     def all_hazards(self, center: Point, radius_m: Optional[float] = None,
                     limit: int = 60, include_demo: bool = True) -> list[Hazard]:
@@ -101,20 +102,13 @@ class HazardService:
         merged.sort(key=lambda h: h.distance_m if h.distance_m is not None else 1e9)
         return merged[:limit]
 
-    def create(self, hazard: HazardIn) -> Hazard:
-        new = Hazard(
-            id=f"u-{uuid.uuid4().hex[:10]}",
-            type=hazard.type,
-            severity=hazard.severity,
-            lat=hazard.lat,
-            lon=hazard.lon,
-            description=hazard.description or HAZARD_LABELS[hazard.type],
-            source="user",
-        )
-        items = self._store.get()
-        items.append(new.model_dump())
-        self._store.set(items)
-        return new
+    def create(self, hazard: HazardIn, actor: str) -> Hazard:
+        return self.civic.submit(hazard, actor)
 
-    def hazards_near_segment(self, midpoint: Point, radius_m: float) -> list[Hazard]:
-        return self.all_hazards(midpoint, radius_m, limit=8)
+    def corridor(self, geometry, reports=None) -> list[Hazard]:
+        result = []
+        for h in self.user_hazards() if reports is None else reports:
+            km = _point_to_route_km((h.lat, h.lon), geometry, precision=6)
+            if km is not None and km * 1000 <= settings.civic_corridor_m:
+                result.append(h.model_copy(update={"distance_m": round(km * 1000, 1)}))
+        return sorted(result, key=lambda h: h.distance_m)

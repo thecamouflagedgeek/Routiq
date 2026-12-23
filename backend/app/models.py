@@ -19,6 +19,7 @@ def utcnow() -> str:
 # --------------------------------------------------------------------------
 
 HazardType = Literal[
+    "signal_failure",
     "pothole",
     "poor_lighting",
     "accident",
@@ -36,6 +37,7 @@ HazardType = Literal[
 HazardSeverity = Literal["low", "medium", "high", "critical"]
 
 HAZARD_LABELS: dict[str, str] = {
+    "signal_failure": "Traffic signal failure",
     "pothole": "Pothole",
     "poor_lighting": "Poor lighting",
     "accident": "Accident",
@@ -59,12 +61,36 @@ class HazardIn(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lon: float = Field(ge=-180, le=180)
     description: str = ""
+    accuracy_m: float | None = Field(None, ge=0, allow_inf_nan=False)
+    location_timestamp: float | None = Field(None, allow_inf_nan=False)
+
+
+class HazardVote(BaseModel):
+    action: Literal["confirm", "dispute"]
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    accuracy_m: float = Field(ge=0, allow_inf_nan=False)
+    location_timestamp: float = Field(allow_inf_nan=False)
+
+
+class RoadObservation(BaseModel):
+    description: str
+    photos: list[str]
+    created_at: str
 
 
 class Hazard(HazardIn):
+    observations: list[RoadObservation] = Field(default_factory=list)
     id: str
     source: Literal["demo", "user", "dataset"] = "user"
     reported_at: str = Field(default_factory=utcnow)
+    last_confirmed_at: str | None = None
+    expires_at: str | None = None
+    confirmations: int = 0
+    disputes: int = 0
+    confidence: float | None = None
+    status: Literal["unverified", "corroborated", "expired", "resolved"] | None = None
+    risk_points: float | None = None
     distance_m: Optional[float] = None  # set when attached to a segment
     detail: Optional[str] = None  # evidence behind a dataset record
 
@@ -146,6 +172,7 @@ class RouteResponse(BaseModel):
     weather: Optional[dict] = None  # current conditions at route midpoint
     # live = provider traffic delay; approximated = congestion-aware model;
     # none = ordinary routing without traffic data.
+    scoring_traffic: float | None = None
     traffic_source: Literal["live", "approximated", "none"] = "none"
     computed_at: str = Field(default_factory=utcnow)
 
@@ -196,7 +223,10 @@ class TrafficRoutesResponse(BaseModel):
 
 
 class SafetyScoreRequest(BaseModel):
-    geometry: list[list[float]]
+    geometry: list[tuple[Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=-180, le=180)]]] = Field(min_length=2, max_length=30000)
+    vehicle: Literal["car", "motorcycle", "bicycle", "truck"] | None = None
+    driver_state: Literal["NORMAL", "ATTENTION", "ELEVATED", "HIGH_CONCERN"] | None = None
+    traffic: float | None = Field(None, ge=0, le=100)
     name: Optional[str] = None
 
 

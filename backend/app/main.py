@@ -27,7 +27,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from app.providers.civic import road_photo
 
 from app.config import RISK_LEVELS, SUPPORTED_LANGUAGES, settings
 from app.models import (
@@ -43,6 +44,7 @@ from app.models import (
     AssistantSearchResponse,
     Hazard,
     HazardIn,
+    HazardVote,
     Hospital,
     JourneyState,
     JourneyUpdateResponse,
@@ -158,6 +160,9 @@ _event_limiter = RateLimiter(120, 60, "events")
 _emergency_limiter = RateLimiter(5, 60, "emergency")
 _token_limiter = RateLimiter(10, 60, "elevenlabs")
 _search_limiter = RateLimiter(20, 60, "assistant_search")
+_civic_join = RateLimiter(3, 3600, "civic_enroll")
+_civic_write = RateLimiter(12, 60, "civic_write")
+_civic_read = RateLimiter(90, 60, "civic_read")
 _traffic_limiter = RateLimiter(10, 60, "traffic")
 
 
@@ -227,6 +232,7 @@ app.add_middleware(
 hazards_svc = HazardService()
 hospitals_svc = HospitalProvider()
 safety = SafetyEngine(risk_data=risk_data)
+safety.hazards = hazards_svc
 fatigue = FatigueEngine()
 
 
@@ -275,6 +281,7 @@ async def score_route(found: dict, start, end) -> Optional[RouteResponse]:
         overall_color=color,
         hazards=hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40, include_demo=False),
         weather=weather,
+        scoring_traffic=found["traffic"],
         traffic_source=found.get("traffic_source", "none"),
     )
 
@@ -468,12 +475,15 @@ async def scored_alternatives(start, end, *, live_only=False) -> list[RouteAlter
 
 @app.post("/api/safety-score")
 async def safety_score(req: SafetyScoreRequest) -> RouteResponse:
-    geometry = req.geometry
+    geometry = [list(p) for p in req.geometry]
     if len(geometry) < 2:
         raise HTTPException(400, "Geometry must contain at least 2 points")
     segments_geo = segment_route(geometry)
     weather = await get_weather(geometry[len(geometry) // 2])
-    segments = await safety.score_route_async(geometry, segments_geo, weather=weather)
+    _civic_reports = hazards_svc.user_hazards()
+    segments = await safety.score_route_async(geometry, segments_geo, weather=weather,
+        route_traffic=req.traffic, driver_state=req.driver_state, vehicle=req.vehicle,
+        reports=_civic_reports)
     score, risk, color = overall_score(segments)
     return RouteResponse(
         source="demo",
@@ -487,7 +497,7 @@ async def safety_score(req: SafetyScoreRequest) -> RouteResponse:
         overall_score=score,
         overall_risk=risk,
         overall_color=color,
-        hazards=[],
+        hazards=hazards_svc.corridor(geometry, _civic_reports),
     )
 
 
@@ -1034,12 +1044,15 @@ async def reverse_geocode_location(
 async def list_hazards(
     lat: float = Query(ge=-90, le=90, description="Center latitude"),
     lon: float = Query(ge=-180, le=180, description="Center longitude"),
-    radius_m: float = 5000,
-    limit: int = 40,
+    radius_m: float = Query(5000, gt=0, le=100000),
+    limit: int = Query(40, ge=1, le=500),
+    community_only: bool = False,
 ) -> list[Hazard]:
     """Real hazards only: user-submitted reports + real dataset blackspots.
     The fabricated demo hazard layer is excluded from this production feed."""
     user = hazards_svc.all_hazards((lat, lon), radius_m, limit, include_demo=False)
+    if community_only:
+        return user
     dataset = risk_data.hazards_near((lat, lon), radius_m, limit)
     merged = user + dataset
     merged.sort(key=lambda h: h.distance_m if h.distance_m is not None else 1e9)
@@ -1047,8 +1060,65 @@ async def list_hazards(
 
 
 @app.post("/api/hazards", response_model=Hazard, status_code=201)
-async def create_hazard(hazard: HazardIn) -> Hazard:
-    return hazards_svc.create(hazard)
+def create_hazard(hazard: HazardIn, request: Request) -> Hazard:
+    return hazards_svc.create(hazard, civic_actor(request))
+
+
+@app.post("/api/hazards/photos", response_model=Hazard, status_code=201)
+def report_with_photos(request: Request, type: str = Form(), severity: str = Form(),
+                       lat: float = Form(), lon: float = Form(), description: str = Form(""),
+                       photos: list[UploadFile] = File()):
+    actor = civic_actor(request)
+    if not 1 <= len(photos) <= 3:
+        raise HTTPException(422, "Attach one to three photos")
+    try:
+        report = HazardIn(type=type, severity=severity, lat=lat, lon=lon, description=description)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid hazard details") from exc
+    return hazards_svc.civic.submit(report, actor, [road_photo(photo) for photo in photos])
+
+
+@app.get("/api/hazards/photos/{photo_id}")
+def view_road_photo(photo_id: str):
+    return Response(hazards_svc.civic.photo(photo_id), media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+def civic_actor(request: Request) -> str:
+    _civic_write.check(request)
+    return hazards_svc.civic.identity(request.headers.get("authorization", ""))
+
+
+@app.post("/api/hazards/participant")
+def enroll_reporter(request: Request):
+    _civic_join.check(request)
+    return JSONResponse({"token": hazards_svc.civic.enroll()}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/hazards/{report_id}/vote", response_model=Hazard)
+def vote_hazard(report_id: str, vote: HazardVote, request: Request):
+    return hazards_svc.civic.vote(report_id, vote, civic_actor(request))
+
+
+@app.post("/api/hazards/corridor", response_model=list[Hazard])
+def corridor_hazards(req: SafetyScoreRequest, request: Request):
+    _civic_read.check(request)
+    return hazards_svc.corridor([list(point) for point in req.geometry])
+
+
+@app.get("/api/civic/summary")
+def civic_summary(request: Request):
+    _civic_read.check(request)
+    groups = {}
+    for h in hazards_svc.user_hazards():
+        if h.type not in {"pothole", "poor_road", "poor_lighting", "signal_failure", "flooding", "road_blockage"}:
+            continue
+        cell = (round(h.lat, 2), round(h.lon, 2), h.type)
+        group = groups.setdefault(cell, {"lat": cell[0], "lon": cell[1], "category": h.type,
+                                         "active": 0, "corroborated": 0})
+        group["active"] += 1
+        group["corroborated"] += int(h.status == "corroborated")
+    return {"source": "community", "grid_degrees": 0.01, "cells": list(groups.values())}
 
 
 # --------------------------------------------------------------------------

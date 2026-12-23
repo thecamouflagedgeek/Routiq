@@ -26,7 +26,7 @@ from app.config import (
     risk_color_for,
     risk_level_for,
 )
-from app.models import FactorExplanation, Hazard, RiskLocationMatch, Segment
+from app.models import HAZARD_LABELS, FactorExplanation, Hazard, RiskLocationMatch, Segment
 from app.providers.base import Point
 from app.providers.hazards import HazardService
 from app.providers.weather import weather_modifiers
@@ -38,6 +38,7 @@ from app.services.risk_data import (
 
 SEVERITY_PENALTY = {"low": 10, "medium": 18, "high": 34, "critical": 46}
 TYPE_PENALTY = {
+    "signal_failure": 1.5,
     "pothole": 1.2,
     "poor_lighting": 0.8,
     "accident": 1.6,
@@ -81,6 +82,28 @@ def _hazard_penalty(hazards: list[Hazard]) -> float:
     return total
 
 
+def civic_penalty(h: Hazard, weather, vehicle, driver_state):
+    """Unvalidated screening heuristic. Confidence already includes time decay."""
+    proximity = max(0, 1 - h.distance_m / settings.civic_corridor_m)
+    factor = 1.0
+    reasons = []
+    if vehicle in ("motorcycle", "bicycle") and h.type in SURFACE_TYPES:
+        factor *= 1.3
+        reasons.append("two wheels")
+    if weather and weather.get("source") == "live":
+        if weather.get("is_night") and h.type in DARK_TYPES | {"signal_failure"}:
+            factor *= 1.35
+            reasons.append("night")
+        if weather.get("main") in ("Rain", "Thunderstorm", "Drizzle") and h.type in SURFACE_TYPES | {"flooding"}:
+            factor *= 1.25
+            reasons.append("rain")
+    if driver_state in ("ATTENTION", "ELEVATED", "HIGH_CONCERN"):
+        factor *= 1.15
+        reasons.append("driver fatigue")
+    base = SEVERITY_PENALTY[h.severity] * TYPE_PENALTY.get(h.type, 1)
+    return base * proximity * (h.confidence or 0) * factor * settings.civic_weight, reasons
+
+
 def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, value))
 
@@ -97,7 +120,9 @@ class SafetyEngine:
                                 segments_geo: list[list[list[float]]],
                                 weights: SafetyWeights | None = None,
                                 weather: dict | None = None,
-                                route_traffic: float | None = None) -> list[Segment]:
+                                route_traffic: float | None = None, *, vehicle=None, driver_state=None, reports=None) -> list[Segment]:
+        if reports is None:
+            reports = self.hazards.user_hazards()
         w = weights or self.weights
         traffic_live = route_traffic is not None
         out: list[Segment] = []
@@ -105,7 +130,8 @@ class SafetyEngine:
         for idx, seg in enumerate(segments_geo):
             scored = await self.score_segment(
                 idx, seg, w, traffic=route_traffic,
-                weather=weather, traffic_live=traffic_live)
+                weather=weather, traffic_live=traffic_live, reports=reports,
+                vehicle=vehicle, driver_state=driver_state)
             to_km = from_km + self._length_km(seg)
             if scored.name == f"Stretch {idx + 1}":
                 # Unnamed road: say where it is on the route instead.
@@ -119,41 +145,44 @@ class SafetyEngine:
                             weights: SafetyWeights | None = None,
                             traffic: float | None = None,
                             weather: dict | None = None,
-                            traffic_live: bool = False) -> Segment:
+                            traffic_live: bool = False, *, vehicle=None, driver_state=None, reports=None) -> Segment:
         w = weights or self.weights
         mid = _midpoint(geometry)
-        radius = settings.hazard_radius_m
 
         # -- REAL dataset evidence (only applies inside Greater Mumbai) --------
         matches = self.risk_data.near_segment(geometry, settings.risk_match_radius_m)
         dataset_hazards = self.risk_data.matches_as_hazards(matches)
-        user_hazards = [h for h in self.hazards.hazards_near_segment(mid, radius)
-                        if h.source == "user"]
+        user_hazards = self.hazards.corridor(geometry, reports)
         hazards = dataset_hazards + user_hazards
         wx = weather_modifiers(weather)
 
         # -- factor: hazards --------------------------------------------------
-        hazard_score = max(0.0, 100.0 - _hazard_penalty(hazards))
+        hazard_score = max(0.0, 100.0 - _hazard_penalty(dataset_hazards))
+        civic_details = []
+        for h in user_hazards:
+            penalty, reasons = civic_penalty(h, weather, vehicle, driver_state)
+            applied = min(hazard_score, penalty)
+            hazard_score -= applied
+            h.risk_points = round(applied * w.hazards, 2)
+            context = ", " + ", ".join(reasons) if reasons else ""
+            civic_details.append(FactorExplanation(
+                factor="Civic Pulse", score=round(100 - applied, 1), impact=h.risk_points,
+                detail=f"{HAZARD_LABELS[h.type]} · {h.status} community report, {h.severity}, "
+                       f"{h.distance_m:g} m from route, {h.confidence:.0%} estimated confidence{context}. "
+                       f"Estimated penalty {h.risk_points:g} points (unvalidated)."))
         # -- factor: lighting ---------------------------------------------------
         # The datasets contain no lighting data -> honest neutral baseline.
         # User-reported poor lighting and real weather (night/rain) still apply.
         lighting = NEUTRAL_BASELINE
-        if any(h.type in DARK_TYPES for h in user_hazards):
-            lighting -= 28
         lighting -= wx["lighting"]
         lighting = _clamp(lighting)
         # -- factor: accidents (REAL dataset-driven) ----------------------------
         accidents = 100.0 - self.risk_data.segment_penalty(matches)
-        if any(h.type == "accident" for h in user_hazards):
-            accidents -= 22
         accidents = _clamp(accidents)
         # -- factor: road quality ------------------------------------------------
         # The datasets contain no surface data -> honest neutral baseline.
         # User-reported potholes and real weather still apply.
         quality = NEUTRAL_BASELINE
-        potholes = [h for h in user_hazards if h.type in SURFACE_TYPES]
-        if potholes:
-            quality -= min(40.0, len(potholes) * 14 + _hazard_penalty(potholes) * 0.3)
         quality -= wx["road_quality"]
         quality = _clamp(quality)
         # -- factor: traffic ------------------------------------------------------
@@ -174,7 +203,10 @@ class SafetyEngine:
         score = round(score, 0)
         risk = risk_level_for(score)
 
-        explanation = self._explain(factors, hazards, w, matches, traffic_live)
+        baseline = dict(factors)
+        if user_hazards:
+            baseline["hazards"] = round(max(0, 100 - _hazard_penalty(dataset_hazards)), 1)
+        explanation = civic_details + self._explain(baseline, dataset_hazards, w, matches, traffic_live)
         name = self._name(idx, matches)
         risk_locations = [self._match_model(m) for m in matches]
 

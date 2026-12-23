@@ -3,6 +3,7 @@ export type LatLng = [number, number]
 export type RiskLevel = 'SAFE' | 'MODERATE' | 'HIGH' | 'CRITICAL'
 
 export type HazardType =
+  | 'signal_failure'
   | 'pothole'
   | 'poor_lighting'
   | 'accident'
@@ -27,6 +28,15 @@ export interface Hazard {
   description: string
   source: 'demo' | 'user' | 'dataset'
   reported_at: string
+  accuracy_m?: number | null
+  last_confirmed_at?: string | null
+  expires_at?: string | null
+  confirmations?: number
+  disputes?: number
+  status?: 'unverified' | 'corroborated' | 'expired' | 'resolved' | null
+  confidence?: number | null
+  risk_points?: number | null
+  observations?: { description: string; photos: string[]; created_at: string }[]
   distance_m?: number | null
   /** The evidence behind an accident record. */
   detail?: string | null
@@ -131,6 +141,7 @@ export interface RouteResponse {
   overall_risk: RiskLevel
   overall_color: string
   hazards: Hazard[]
+  scoring_traffic?: number | null
   traffic_source?: RouteTrafficSource
   /** Missing on routes stored before turn data existed; empty when the provider has none. */
   steps?: RouteStepDetail[]

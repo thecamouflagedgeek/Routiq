@@ -18,7 +18,12 @@ export interface Target {
   distance_km?: number | null
   route_detour_km?: number | null
 }
+export type CivicDraft = { lat: number; lon: number; accuracy_m: number; location_timestamp: number } & (
+  | { type: Hazard['type']; description: string; severity: Hazard['severity'] }
+  | { id: string; action: 'confirm' | 'dispute' }
+)
 interface Answer {
+  civic?: CivicDraft | null
   tools: string[]
   reply: string
   places: Target[]

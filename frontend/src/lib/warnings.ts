@@ -17,6 +17,7 @@ const TEXT: Record<WarningKind, { label: string; advice: string }> = {
   congestion: { label: 'Heavy traffic', advice: 'Leave more space to the vehicle in front.' },
   road_blockage: { label: 'Road blocked', advice: 'Be ready to stop or take another road.' },
   sharp_turn: { label: 'Sharp turn', advice: 'Brake before the bend, not in it.' },
+  signal_failure: { label: 'Traffic signal failure', advice: 'Approach the junction cautiously.' },
   dangerous_intersection: { label: 'Dangerous junction', advice: 'Cover the brake and check every side.' },
   low_visibility: { label: 'Low visibility', advice: 'Use low beams and keep a longer distance.' },
   poor_lighting: { label: 'Poor lighting', advice: 'Slow down and watch for people without lights.' },
@@ -39,6 +40,12 @@ export function warningSource(hazard: Hazard): string {
   if (hazard.source === 'dataset') return 'From Mumbai road accident records'
   if (hazard.source === 'demo') return 'Sample data, not a real report'
   const time = Date.parse(hazard.reported_at)
+  if (hazard.status && hazard.confidence != null) {
+    const minutes = Math.max(0, Math.floor((Date.now() - time) / 60000))
+    const age = minutes < 60 ? minutes + ' min' : Math.floor(minutes / 60) + ' h'
+    return 'Civic Pulse · ' + hazard.status + ' · ' + Math.round(100 * hazard.confidence) +
+      '% estimated confidence · ' + (hazard.confirmations ?? 0) + (hazard.confirmations === 1 ? ' independent confirmation · ' : ' independent confirmations · ') + age + ' ago'
+  }
   if (Number.isNaN(time)) return 'Reported by a driver'
   return `Reported by a driver on ${new Date(time).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}`
 }

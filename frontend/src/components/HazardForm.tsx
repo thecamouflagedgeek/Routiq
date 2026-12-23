@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { CheckCircle2, Crosshair, LoaderCircle, MapPin } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { CheckCircle2, Crosshair, LoaderCircle, MapPin, Camera, X } from 'lucide-react'
 import { HAZARD_TYPES, SEVERITY_META } from '../config'
 import { api, friendlyError } from '../services/api'
 import type { Hazard, HazardSeverity, HazardType } from '../types'
@@ -21,6 +21,13 @@ const chip = 'min-h-[44px] cursor-pointer rounded-xl border px-3 text-sm font-me
 export function HazardForm({ hidden, location, onClose, onPickFromMap, onUseMyLocation, onSubmitted }: Props) {
   const [type, setType] = useState<HazardType>('pothole')
   const [severity, setSeverity] = useState<HazardSeverity>('medium')
+  const [photos, setPhotos] = useState<File[]>([])
+  const [previews, setPreviews] = useState<string[]>([])
+  useEffect(() => {
+    const urls = photos.map(file => URL.createObjectURL(file))
+    setPreviews(urls)
+    return () => urls.forEach(url => URL.revokeObjectURL(url))
+  }, [photos])
   const [description, setDescription] = useState('')
   const [busy, setBusy] = useState<'gps' | 'submit' | null>(null)
   const [error, setError] = useState('')
@@ -44,10 +51,13 @@ export function HazardForm({ hidden, location, onClose, onPickFromMap, onUseMyLo
     setBusy('submit')
     setError('')
     try {
-      onSubmitted(await api.submitHazard({ type, severity, ...location, description: description.trim() }))
+      onSubmitted(await api.submitHazard({ type, severity, ...location, description: description.trim() }, photos))
       setDone(true)
     } catch (e) {
-      setError(friendlyError(e, 'The report was not sent. Please try again.'))
+      const message = e instanceof Error ? e.message : ''
+      setError(message.startsWith('API 409') ? 'This location has reached its attachment limit.'
+        : photos.length && /^API (413|422)/.test(message) ? 'Use still JPEG, PNG or WebP images up to 8 MB and 25 megapixels each.'
+        : friendlyError(e, 'The report was not sent. Please try again.'))
     } finally {
       setBusy(null)
     }
@@ -121,17 +131,45 @@ export function HazardForm({ hidden, location, onClose, onPickFromMap, onUseMyLo
       </fieldset>
 
       <label htmlFor="hazard-note" className="mb-2 mt-5 block text-sm font-semibold">
-        Details <span className="font-normal" style={{ color: 'var(--text-3)' }}>(optional)</span>
+        Road conditions <span className="font-normal" style={{ color: 'var(--text-3)' }}>(optional)</span>
       </label>
-      <input
+      <textarea rows={2} disabled={busy === "submit"}
         id="hazard-note"
         value={description}
-        maxLength={140}
+        maxLength={300}
         onChange={e => setDescription(e.target.value)}
         placeholder="Deep pothole in the right lane"
-        className="min-h-[48px] w-full rounded-2xl border px-4 text-base"
+        className="min-h-[48px] w-full rounded-2xl border px-4 py-3 text-base"
         style={{ background: 'var(--surface-2)', borderColor: 'var(--border)' }}
       />
+
+      <div className="mt-3 flex items-center justify-between text-xs" style={{ color: 'var(--text-2)' }}>
+        <label className="flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border px-3 text-sm font-semibold focus-within:ring-2" style={idle}>
+          <Camera size={17} /> Add photos ({photos.length}/3)
+          <input type="file" multiple accept="image/jpeg,image/png,image/webp" className="sr-only"
+            disabled={busy !== null || photos.length >= 3} onChange={e => {
+              const files = Array.from(e.target.files ?? [])
+              e.target.value = ''
+              if (files.length + photos.length > 3) return setError('Choose up to three photos.')
+              if (files.some(f => !['image/jpeg', 'image/png', 'image/webp'].includes(f.type) || !f.size || f.size > 8 * 1024 * 1024))
+                return setError('Choose JPEG, PNG or WebP photos up to 8 MB each.')
+              setError('')
+              setPhotos([...photos, ...files])
+            }} />
+        </label>
+        <span>{description.length}/300 characters</span>
+      </div>
+      {!!previews.length && <div className="mt-3 grid grid-cols-3 gap-2">
+        {previews.map((url, i) => <div key={url} className="relative">
+          <img src={url} alt={'Road photo ' + (i + 1)} className="aspect-square w-full rounded-xl object-cover" />
+          <button type="button" disabled={busy !== null} aria-label={'Remove photo ' + (i + 1)}
+            className="absolute right-1 top-1 rounded-full bg-black/75 p-2 text-white"
+            onClick={() => { setPhotos(photos.filter((_, index) => index !== i)); setError('') }}><X size={16} /></button>
+        </div>)}
+      </div>}
+      <p className="mt-2 text-xs leading-relaxed" style={{ color: 'var(--text-2)' }}>
+        Share only when parked. Photos and notes are public. Avoid faces, plates and personal details. Up to 8 MB per photo.
+      </p>
 
       {error && <p role="alert" className="mt-3 text-sm font-medium" style={{ color: 'var(--ink-critical)' }}>{error}</p>}
       <Button className="mt-5 w-full" onClick={() => void submit()} disabled={busy !== null}>

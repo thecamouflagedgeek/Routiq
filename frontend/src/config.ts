@@ -154,6 +154,7 @@ export const HAZARD_TYPES: { value: HazardType; label: string }[] = [
   { value: 'congestion', label: 'Heavy traffic' },
   { value: 'road_blockage', label: 'Road blocked' },
   { value: 'sharp_turn', label: 'Sharp turn' },
+  { value: 'signal_failure', label: 'Traffic signal failure' },
   { value: 'dangerous_intersection', label: 'Dangerous junction' },
   { value: 'low_visibility', label: 'Low visibility' },
   { value: 'poor_lighting', label: 'Poor lighting' },

@@ -433,6 +433,16 @@ async def _recommend_with_shared_chat(turn: Turn) -> dict:
 
 
 async def recommend(turn: Turn):
+    from app.main import hazards_svc
+    from app.services.civic_voice import report_road_hazard
+
+    action = report_road_hazard(turn, hazards_svc)
+    if action:
+        return action
+    fatigue = turn.journey.get("fatigue") or {}
+    if isinstance(fatigue, dict) and fatigue.get("state") in {"ELEVATED", "HIGH_CONCERN"} and fallback(turn.text)[0] == "alternatives":
+        return {"reply": "Please pull over somewhere legal and rest. Changing routes cannot address severe fatigue.",
+                "tools": ["road"], "places": [], "proposal": None}
     # Stateless callers use the original ranked results and confirmation flow.
     # A journey session keeps the selection context across voice surfaces.
     if (turn.session_id or turn.journey_state) and _uses_shared_chat(turn):

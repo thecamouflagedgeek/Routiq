@@ -276,7 +276,7 @@ def _parse_coord_list(value: Any) -> tuple[float, float] | None:
     return None
 
 
-def _point_to_route_km(point: tuple[float, float], geometry: list[list[float]]) -> float | None:
+def _point_to_route_km(point: tuple[float, float], geometry: list[list[float]], precision: int = 2) -> float | None:
     """Shortest distance from a point to a route polyline (None if no route)."""
     pts = [p for p in (_parse_coord_list(g) for g in geometry) if p is not None]
     if len(pts) < 2:
@@ -295,7 +295,7 @@ def _point_to_route_km(point: tuple[float, float], geometry: list[list[float]]) 
         t = 0.0 if seg_len_sq == 0 else max(0.0, min(1.0, (-(ax * dx + ay * dy)) / seg_len_sq))
         cx, cy = ax + t * dx, ay + t * dy
         best = min(best, math.hypot(cx, cy))
-    return round(best, 2) if best != float("inf") else None
+    return round(best, precision) if best != float("inf") else None
 
 
 def _route_ahead(

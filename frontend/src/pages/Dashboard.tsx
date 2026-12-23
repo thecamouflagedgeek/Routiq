@@ -41,6 +41,7 @@ import { TrafficLegend } from "../components/TrafficView";
 import { useNavigation, type NavMode } from "../hooks/useNavigation";
 import { useNavVoice } from "../hooks/useNavVoice";
 import { usePlaceSuggestions } from "../hooks/usePlaceSuggestions";
+import { useCivicPulse } from "../hooks/useCivicPulse";
 import { useSimulation } from "../hooks/useSimulation";
 import { useWakeLock } from "../hooks/useWakeLock";
 import { useWakeWord } from "../hooks/useWakeWord";
@@ -195,10 +196,10 @@ export function Dashboard({
 
   const [start, setStart] = useState<Place | null>(DEFAULT_START);
   const [end, setEnd] = useState<Place | null>(DEFAULT_END);
-  const [route, setRoute] = useState<RouteResponse | null>(null);
+  const [baseRoute, setRoute] = useState<RouteResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
-  const [hazards, setHazards] = useState<Hazard[]>([]);
+  const [roadRecords, setHazards] = useState<Hazard[]>([]);
 
   // The planner edits a draft, so backing out leaves the current route alone.
   const [draft, setDraft] = useState<{ start: Place | null; end: Place | null }>({ start: null, end: null });
@@ -217,7 +218,7 @@ export function Dashboard({
   const [activeJourney, setActiveJourney] = useState<StoredJourney | null>(null);
   const [journeyError, setJourneyError] = useState<string | null>(null);
   const [map, setMap] = useState<MapLibreMap | null>(null);
-  const [options, setOptions] = useState<RouteResponse[]>([]);
+  const [baseOptions, setOptions] = useState<RouteResponse[]>([]);
 
   // ── navigation state ──
   const [navMode, setNavMode] = useState<NavMode | null>(null);
@@ -263,6 +264,14 @@ export function Dashboard({
     acquire,
   } = geo;
 
+  const fatigue = useFatigue(onOpenEmergency);
+  const civic = useCivicPulse(baseRoute, baseOptions, geoPosition,
+    fatigue.phase === "idle" ? undefined : fatigue.driver.state);
+  const route = civic.route;
+  const options = useMemo(() => baseOptions.map(r => civic.scores.get(r) ?? r), [baseOptions, civic.scores]);
+  const hazards = useMemo(() => [...roadRecords.filter(h => h.source !== "user"), ...civic.reports],
+    [roadRecords, civic.reports]);
+
   // last segment's risk level, to detect route colour changes mid-drive
   const prevRiskRef = useRef<RiskLevel | null>(null);
   // WebAudio context for the ping notification (created on a user gesture)
@@ -307,17 +316,22 @@ export function Dashboard({
   }, []);
 
   // ── simulation ──────────────────────────────────────────────────────────
-  const { sim, start: simStart, pause: simPause, resume: simResume, reset: simReset } = useSimulation(route);
+  const { sim, start: simStart, pause: simPause, resume: simResume, reset: simReset } = useSimulation(baseRoute);
   const cumulative = useMemo(() => (route ? cumulativeM(route.geometry) : [0]), [route]);
   const routeHazards = useMemo(
-    () => (route ? hazardsAlongRoute(hazards, route.geometry, cumulative) : []),
+    () => {
+      if (!route) return []
+      const corridor = new Set(route.segments.flatMap(s => s.hazards.map(h => h.id)))
+      return hazardsAlongRoute(hazards.filter(h => h.source !== 'user' || corridor.has(h.id)), route.geometry, cumulative)
+    },
     [route, hazards, cumulative],
   );
   // A driver's own report stays visible even when it is off this route.
   const mapHazards = useMemo(() => {
     const onRoute = new Set(routeHazards.map((h) => h.id));
-    return hazards.filter((h) => onRoute.has(h.id) || h.source === "user");
-  }, [hazards, routeHazards]);
+    return hazards.filter(h => h.source === "user" ? civic.visible :
+      onRoute.has(h.id) && prefs.showWarnings);
+  }, [hazards, routeHazards, civic.visible, prefs.showWarnings]);
 
   // ── navigation ──────────────────────────────────────────────────────────
   // The demo feeds the same code as the phone's GPS, so both behave alike.
@@ -445,7 +459,7 @@ export function Dashboard({
   }, [drivePhase]);
 
   // ── fatigue (Sleep Drive runs in the background during a drive) ──────────
-  const fatigue = useFatigue(onOpenEmergency);
+
   const {
     phase: fatiguePhase,
     start: startFatigue,
@@ -468,7 +482,7 @@ export function Dashboard({
   const restartDemo = useRef(false);
 
   const voice = useNavVoice({
-    routeKey: route,
+    routeKey: baseRoute,
     progress: navProgress,
     active: drivePhase === "running" && fatiguePhase !== "alert",
     arrived: drivePhase === "finished",
@@ -477,11 +491,18 @@ export function Dashboard({
     onSpeak: ignoreSpeech,
   });
 
+  const lastCommunityAlert = useRef(0);
   const { announce } = voice;
   useEffect(() => {
     if (!hazardAlert || !["high", "critical"].includes(hazardAlert.hazard.severity)) return;
+    if (hazardAlert.hazard.source === 'user') {
+      if (safetyPriority || civic.stale || Date.now() - lastCommunityAlert.current < 60000) return
+      lastCommunityAlert.current = Date.now()
+      announce('Community report of ' + warningLabel(hazardAlert.hazard) + ' in ' + formatDistance(hazardAlert.distance_m) + '. Unverified by authorities.')
+      return
+    }
     announce(`${warningLabel(hazardAlert.hazard)} in ${formatDistance(hazardAlert.distance_m)}.`);
-  }, [hazardAlert, announce]);
+  }, [hazardAlert, announce, safetyPriority, civic.stale]);
 
   const recorder = useJourneyRecorder(navProgress, routeHazards);
   const lastTrip = useRef({ start, end, route });
@@ -1505,6 +1526,8 @@ export function Dashboard({
         </div>
       )}
       <RoutiqAssist
+        onCivic={civic.submitted}
+        civicStale={civic.stale}
         active={assisting}
         setActive={setAssisting}
         blocked={safetyPriority || loading || drivePhase === "finished"}
@@ -1553,7 +1576,8 @@ export function Dashboard({
         <div className="relative min-h-0 w-full flex-1 overflow-hidden lg:rounded-[28px] lg:border lg:border-[var(--border)]">
           <MapView
             route={route}
-            hazards={item?.kind === "warning" || (prefs.showWarnings && (navMode || mapMode === "safety")) ? mapHazards : null}
+            hazards={item?.kind === "warning" || navMode || mapMode === "safety" ? mapHazards : mapHazards.filter(h => h.source === "user")}
+            civic={{ visible: civic.visible, stale: civic.stale, toggle: () => civic.setVisible(!civic.visible) }}
             memories={memoryLayer}
             tracks={tracks}
             selectedItem={item}
@@ -1972,7 +1996,7 @@ export function Dashboard({
             if (fix) setReportLocation({ lat: fix.lat, lon: fix.lon });
             return Boolean(fix);
           }}
-          onSubmitted={(hazard) => setHazards((prev) => [hazard, ...prev.filter((h) => h.id !== hazard.id)])}
+          onSubmitted={civic.submitted}
         />
       )}
 

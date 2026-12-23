@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Mic, MicOff, RefreshCw, X } from 'lucide-react'
 import { LngLatBounds, Marker, type Map as MapLibreMap } from 'maplibre-gl'
-import { request } from '../services/api'
+import { api, request } from '../services/api'
 import { SarvamVadCapture } from '../services/audio/sarvamCapture'
-import { AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
+import { type CivicDraft, AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
 import { voiceDiag } from '../services/audio/diagnostics'
 import type { SttErrorInfo } from '../services/audio/sttErrors'
 import type { RouteHazard } from '../lib/geo'
@@ -28,6 +28,8 @@ const WHICH_LANGUAGE = 'Which language do you want to talk in, English or Hindi?
 
 interface Props {
   journey: Journey
+  civicStale?: boolean
+  onCivic: (hazard: import('../types').Hazard) => void
   /** The drive in progress, for answers about time and what is ahead. */
   trip: { remaining_s: number; remaining_m: number; driven_m: number } | null
   hazards: RouteHazard[]
@@ -119,6 +121,7 @@ export function RoutiqAssist(props: Props) {
       /* use default settling delay */
     }
     let spokenUntil = 0
+    let civicDraft: CivicDraft | undefined
     let pending: { target: Target; expires: number; route: Journey['route'] } | undefined
     let last = ''
     let history: string[] = []
@@ -275,9 +278,10 @@ export function RoutiqAssist(props: Props) {
       const signal = turn.signal
       const text = withoutName(said)
       finalTranscript = said
-      const command = text.toLowerCase().replace(/[.,!?।]/g, '').trim()
+      const command = text.toLowerCase().replace(/[.,!?।]/g, '').replace(/\s+/g, ' ').trim()
       // Emergency requests interrupt ordinary conversation before anything else.
-      if (isEmergencyDisclosure(text)) {
+      const witnessed = /^(?:please )?(?:report|confirm|dispute|i see|there(?:'s| is)) (?:an? |the |this )?(?:road )?(?:accident|crash|collision)(?: here| nearby)?[.!]?$/i.test(text)
+      if (isEmergencyDisclosure(text) && !witnessed) {
         setHeard(said)
         const message = emergencyReply(language)
         setReply(message)
@@ -300,6 +304,7 @@ export function RoutiqAssist(props: Props) {
         }
         return
       }
+      const observation = /\b(report|confirm|dispute|there's|there is|i see|still there|fixed|cleared|huge|deep|big|small)\b|गड्ढ|रिपोर्ट/i.test(text)
       const local = localCommand(text)
       if (choice && local?.kind !== 'end') {
         setHeard(said)
@@ -330,6 +335,8 @@ export function RoutiqAssist(props: Props) {
       const journey = latest.current.journey
       const confirm = /^(yes( please| go ahead| take me there)?|confirm|go ahead|हाँ|हां|हाँ चलो|जी हाँ|haan)$/.test(command)
       const cancel = /^(no|cancel|no thanks|नहीं|रद्द करो)$/.test(command)
+      const civic = civicDraft
+      if (!repeat) civicDraft = undefined
       const offer = pending
       const kept = local?.kind === 'go' ? savedPlace(local.name) : null
       if (!repeat) pending = undefined
@@ -337,10 +344,27 @@ export function RoutiqAssist(props: Props) {
       let answer = ''
       try {
         if (repeat) answer = last || (hindi ? 'अभी कोई जवाब नहीं है।' : 'Nothing to repeat yet.')
+        else if (civic && cancel) answer = hindi ? 'रिपोर्ट रद्द कर दी।' : 'Cancelled. Nothing was submitted.'
+        else if (civic && confirm) {
+          if (Date.now() - civic.location_timestamp > 45000) {
+            answer = hindi ? 'GPS पुराना है। फिर से रिपोर्ट करें।' : 'That GPS fix expired. Please report again.'
+          } else {
+            try {
+              const result = await api.civicSubmit(civic, signal)
+              if (signal.aborted) return
+              latest.current.onCivic(result)
+              answer = hindi ? 'सामुदायिक रिपोर्ट दर्ज है।' : 'Community report on file. Status is ' + result.status +
+                ', with ' + (result.confirmations ?? 0) + (result.confirmations === 1 ? ' independent confirmation.' : ' independent confirmations.')
+            } catch {
+              if (signal.aborted) return
+              answer = hindi ? 'रिपोर्ट की पुष्टि नहीं हुई।' : 'I couldn’t confirm the submission. Please try again later.'
+            }
+          }
+        }
         else if (cancel && offer) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
         else if (confirm && offer) {
           const gps = fix(journey.position)
-          if (!gps || offer.route !== journey.route || Date.now() > offer.expires) {
+          if (!gps || offer.route?.geometry !== journey.route?.geometry || Date.now() > offer.expires) {
             answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'No current confirmation or GPS fix. Route unchanged.'
           } else {
             const target = offer.target
@@ -348,7 +372,7 @@ export function RoutiqAssist(props: Props) {
               end_lat: String(target.lat), end_lon: String(target.lon)})
             const route = target.route ?? await request<RouteResponse>('/route?' + query, {signal})
             if (signal.aborted) return
-            if (route.source !== 'live' || latest.current.journey.route !== journey.route || latest.current.blocked)
+            if (route.source !== 'live' || latest.current.journey.route?.geometry !== journey.route?.geometry || latest.current.blocked)
               throw new Error()
             latest.current.apply(route, target)
             clearMarkers()
@@ -358,8 +382,13 @@ export function RoutiqAssist(props: Props) {
           }
         } else if (local?.kind === 'time') {
           answer = timeAnswer(latest.current.trip, journey.destination.split(',')[0], hindi)
-        } else if (local?.kind === 'hazards') {
-          answer = hazardsAnswer(latest.current.hazards, latest.current.trip?.driven_m ?? 0, hindi)
+        } else if (!observation && (local?.kind === 'hazards' || /\bcivic pulse\b|why.*(risk|danger)/i.test(text) &&
+          latest.current.hazards.some(h => h.source === 'user' && h.along_m > (latest.current.trip?.driven_m ?? 0)))) {
+          const rows = local?.kind === 'hazards' && !/civic pulse/i.test(text)
+            ? latest.current.hazards : latest.current.hazards.filter(h => h.source === 'user')
+          answer = latest.current.civicStale
+            ? (hindi ? 'सामुदायिक जानकारी पुरानी हो सकती है।' : 'Community data may be outdated. I can’t confirm current conditions.')
+            : hazardsAnswer(rows, latest.current.trip?.driven_m ?? 0, hindi)
         } else if (local?.kind === 'save') {
           answer = await latest.current.onSavePlace(signal)
           if (signal.aborted) return
@@ -390,10 +419,11 @@ export function RoutiqAssist(props: Props) {
             session_id: context.journeyState?.session_id ?? sessionId.current,
             journey_state: context.journeyState,
           }, signal)
-          if (signal.aborted || latest.current.journey.route !== journey.route) {
+          if (signal.aborted || latest.current.journey.route?.geometry !== journey.route?.geometry) {
             if (!signal.aborted) setStatus('Listening')
             return
           }
+          civicDraft = result.civic ?? undefined
           if (result.action?.type === 'emergency') {
             const message = result.reply || emergencyReply(language)
             setReply(message)

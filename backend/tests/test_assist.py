@@ -13,6 +13,8 @@ def test_silent_clip_is_not_a_provider_error(monkeypatch):
     from app.services import sarvam
 
     class SilentResponse:
+        status_code = 200
+
         def raise_for_status(self):
             pass
 
