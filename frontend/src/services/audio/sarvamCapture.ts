@@ -17,6 +17,7 @@
  */
 import { api } from '../api'
 import { voiceDiag } from './diagnostics'
+import { classifySttError, classifySttResponse, type SttErrorInfo } from './sttErrors.ts'
 import type { SpeechEvent } from './transport'
 
 /** Minimum RMS threshold (0..1 normalized) to start speech in a quiet cabin. */
@@ -64,7 +65,7 @@ interface Chunk {
 
 export interface SarvamCaptureHandlers {
   onLevel?: (level: number) => void
-  onTranscriptionError?: () => void
+  onTranscriptionError?: (info?: SttErrorInfo) => void
   onPartial?: (text: string) => void
   onFinal?: (text: string, language: string | null) => void
   onEvent: (e: SpeechEvent) => void
@@ -79,6 +80,7 @@ export class SarvamVadCapture {
   private source: MediaStreamAudioSourceNode | null = null
   private processor: ScriptProcessorNode | null = null
   private running = false
+  private paused = false
   private starting = false
   private micBlocked = false
   private sampleRate = 16000
@@ -119,6 +121,64 @@ export class SarvamVadCapture {
 
   get isRunning(): boolean {
     return this.running
+  }
+
+  get isPaused(): boolean {
+    return this.paused
+  }
+
+  /**
+   * Suspend VAD and discard any in-progress segment without closing the mic
+   * stream. Used during TTS playback for strict half-duplex turn-taking so
+   * resume() immediately reactivates capture with zero re-prompt overhead.
+   */
+  pause(): void {
+    if (this.paused) return
+    this.paused = true
+    window.clearInterval(this.preview)
+    this.preview = 0
+    if (this.speechStartTimer != null) {
+      window.clearTimeout(this.speechStartTimer)
+      this.speechStartTimer = null
+    }
+    if (this.silenceTimer != null) {
+      window.clearTimeout(this.silenceTimer)
+      this.silenceTimer = null
+    }
+    if (this.segmentTimer != null) {
+      window.clearTimeout(this.segmentTimer)
+      this.segmentTimer = null
+    }
+    this.speechActive = false
+    this.segmentStart = null
+    this.pendingStartSample = null
+    this.chunks = []
+    this.totalSamples = 0
+    this.handlers.onLevel?.(0)
+    voiceDiag('capture:paused', { running: this.running })
+    if (this.running) {
+      this.setPhase('idle')
+      this.handlers.onStatus?.({ listening: false, micBlocked: this.micBlocked, phase: 'idle' })
+    }
+  }
+
+  /** Reactivate VAD after TTS playback + settling delay. */
+  resume(): void {
+    if (!this.paused) return
+    this.paused = false
+    this.chunks = []
+    this.totalSamples = 0
+    this.segmentStart = null
+    this.pendingStartSample = null
+    this.speechActive = false
+    voiceDiag('capture:resumed', { running: this.running })
+    if (this.running) {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {})
+      }
+      this.setPhase('listening')
+      this.handlers.onStatus?.({ listening: true, micBlocked: this.micBlocked, phase: 'listening' })
+    }
   }
 
   /** Current language hint sent to Sarvam (BCP-47 or "auto"). */
@@ -249,12 +309,17 @@ export class SarvamVadCapture {
     }
     this.running = true
     this.starting = false
-    this.setPhase('listening')
+    if (this.paused) {
+      this.setPhase('idle')
+      this.handlers.onStatus?.({ listening: false, micBlocked: this.micBlocked, phase: 'idle' })
+    } else {
+      this.setPhase('listening')
+    }
     return true
   }
 
   private onAudio(samples: Float32Array) {
-    if (!this.running) return
+    if (!this.running || this.paused) return
     // compute RMS + downsample to 16k mono Int16
     const ratio = this.sampleRate / 16000
     const outLen = Math.max(1, Math.ceil(samples.length / Math.max(ratio, 1e-6)))
@@ -361,12 +426,12 @@ export class SarvamVadCapture {
     if (this.handlers.onPartial) {
       let inFlight = false
       this.preview = window.setInterval(async () => {
-        if (inFlight) return
+        if (inFlight || this.paused || !this.running || !this.speechActive) return
         inFlight = true
         const wav = encodeWav(this.collect(start, this.totalSamples), 16000)
         try {
           const res = await api.fatigueTranscribe(wav, this.language, this.lifetime.signal)
-          if (this.running && this.segmentStart === start && res.transcript) {
+          if (this.running && !this.paused && this.segmentStart === start && res.transcript) {
             this.handlers.onPartial?.(res.transcript)
           }
         } catch {
@@ -443,29 +508,48 @@ export class SarvamVadCapture {
   }
 
   private async transcribe(pcm: Int16Array, token: number) {
-    if (token !== this.runToken || !this.running) return
+    if (token !== this.runToken || !this.running || this.paused) return
     this.setPhase('transcribing')
     const wav = encodeWav(pcm, 16000)
     const started = performance.now()
+    voiceDiag('stt:request_start', {
+      provider: 'sarvam',
+      language: this.language,
+      bytes: wav.size,
+      durationMs: Math.round((pcm.length / 16000) * 1000),
+    })
     try {
       const res = await this.withTimeout(
         api.fatigueTranscribe(wav, this.language, this.lifetime.signal),
         STT_TIMEOUT_MS,
         'transcribe',
       )
-      if (token !== this.runToken || !this.running) return
+      if (token !== this.runToken || !this.running || this.paused) return
       const text = (res.transcript || '').trim()
       const elapsedMs = Math.round(performance.now() - started)
+      voiceDiag('stt:response', {
+        provider: res.provider ?? res.source,
+        source: res.source,
+        httpStatus: res.http_status ?? 200,
+        errorCode: res.error_code ?? '',
+        fallback: Boolean(res.fallback),
+        elapsedMs,
+        chars: text.length,
+      })
       if (this.handlers.onFinal) {
         if (res.source === 'sarvam') {
+          if (text) voiceDiag('capture:transcript_accepted', { chars: text.length, elapsedMs })
+          else voiceDiag('capture:transcript_rejected', { reason: 'empty_transcript', elapsedMs })
           this.handlers.onFinal(text, res.language_code)
         } else {
+          const info = classifySttResponse(res)
           voiceDiag('capture:transcript_rejected', {
-            reason: res.source === 'error' ? 'asr_error' : 'empty_transcript',
+            reason: info.category,
+            httpStatus: info.httpStatus ?? 0,
             elapsedMs,
           })
           if (this.handlers.onTranscriptionError) {
-            this.handlers.onTranscriptionError()
+            this.handlers.onTranscriptionError(info)
           } else {
             this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
           }
@@ -473,30 +557,50 @@ export class SarvamVadCapture {
       } else if (text) {
         voiceDiag('capture:transcript_accepted', { chars: text.length, elapsedMs })
         this.handlers.onEvent({ kind: 'result', finalText: text })
-      } else {
-        // Empty/error result: recover by re-arming rather than wedging. The
-        // manager treats asr_error as a transient STT failure and re-asks.
+      } else if (res.source === 'sarvam') {
+        // Provider returned 200 with an empty transcript: do not count it as
+        // a provider failure or trip the fallback streak.
         voiceDiag('capture:transcript_rejected', {
-          reason: res.source === 'error' ? 'asr_error' : 'empty_transcript',
+          reason: 'empty_transcript',
+          elapsedMs,
+        })
+      } else {
+        // Provider failure / fallback response: recover by re-arming rather
+        // than wedging. The manager treats asr_error as a transient failure.
+        const info = classifySttResponse(res)
+        voiceDiag('capture:transcript_rejected', {
+          reason: info.category,
+          httpStatus: info.httpStatus ?? 0,
           elapsedMs,
         })
         this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
       }
     } catch (error) {
-      if (token === this.runToken && this.running) {
-        const timedOut = error instanceof Error && error.message.includes('timeout')
+      if (token === this.runToken && this.running && !this.paused) {
+        const info = classifySttError(error)
+        const elapsedMs = Math.round(performance.now() - started)
+        voiceDiag('stt:response', {
+          provider: 'sarvam',
+          source: 'error',
+          httpStatus: info.httpStatus ?? 0,
+          errorCode: info.category,
+          fallback: false,
+          elapsedMs,
+          chars: 0,
+        })
         voiceDiag('capture:transcript_rejected', {
-          reason: timedOut ? 'stt_timeout' : 'stt_error',
-          elapsedMs: Math.round(performance.now() - started),
+          reason: info.category,
+          httpStatus: info.httpStatus ?? 0,
+          elapsedMs,
         })
         if (this.handlers.onTranscriptionError) {
-          this.handlers.onTranscriptionError()
+          this.handlers.onTranscriptionError(info)
         } else {
           this.handlers.onEvent({ kind: 'error', error: 'asr_error' })
         }
       }
     } finally {
-      if (token === this.runToken && this.running) {
+      if (token === this.runToken && this.running && !this.paused) {
         this.setPhase(this.speechActive ? 'recording' : 'listening')
       }
     }
@@ -506,6 +610,7 @@ export class SarvamVadCapture {
     this.lifetime.abort()
     this.runToken += 1
     this.running = false
+    this.paused = false
     this.starting = false
     this.setPhase('idle')
     window.clearInterval(this.preview)
