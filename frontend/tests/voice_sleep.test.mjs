@@ -25,6 +25,7 @@ globalThis.localStorage = {
 globalThis.window = globalThis
 const {
   detectSleepTrigger,
+  dizzinessSafetyNotice,
   sleepTriggerNotice,
 } = await import('../src/lib/voiceVocabulary.ts')
 const { sleepDisclosureReply } = await import('../src/services/conversation/phrases.ts')
@@ -155,21 +156,55 @@ test('Sleep Drive handles sleepiness locally, does not restart, and preserves th
   storage.set('roadsafe.activeJourney', JSON.stringify(journey))
   const { transport, calls } = makeMockTransport()
   let chatCalls = 0
+  const hospitalRoute = {
+    source: 'live', provider: 'mock', start: [19.07, 72.87], end: [19.05, 72.9],
+    distance_km: 1.2, duration_min: 4, geometry: [[19.07, 72.87], [19.05, 72.9]],
+    segments: [], overall_score: 80, overall_risk: 'SAFE', overall_color: 'green', hazards: [],
+    computed_at: '2026-01-01T00:00:00Z',
+  }
+  const medicalJourney = {
+    session_id: 'sess-1', original_destination: 'Pune Station',
+    original_destination_coordinates: [18.5204, 73.8567],
+    temporary_destination: null,
+    stop_status: 'not_active', journey_status: 'original',
+    search_context: [],
+    medical_safety_state: 'awaiting_safe_stop_confirmation',
+    medical_safety_results_status: 'available',
+    safe_stop_confirmed: false,
+    medical_safety_hospitals: [{ title: 'City Hospital', address: '1 Hospital Road', lat: 19.05, lon: 72.9, distance_km: 1.2, rating: 4.4, eta_min: 4, emergency_confirmed: true }],
+    active_route: { start: [19.07, 72.87], end: [18.52, 73.85], distance_km: 140, duration_min: 200 },
+  }
   const medicalReply = {
-    reply: 'Here are verified hospitals near you. City Hospital is 1.2 km away.',
+    reply: `${dizzinessSafetyNotice('en-IN')} These are the verified hospitals I found: City Hospital, 1 Hospital Road, 1.2 km away. I have not started navigation and will not start it while you are still driving and feeling dizzy. Confirm you are safely stopped first.`,
     source: 'scripted', intent: 'MEDICAL_SAFETY', language: 'en-IN',
-    action: { type: 'medical_safety', severity: 'dizzy' },
-    journey: {
-      session_id: 'sess-1', original_destination: 'Pune Station',
-      temporary_destination: { title: 'City Hospital', lat: 19.05, lon: 72.9 },
-      stop_status: 'en_route', journey_status: 'visiting_stop',
-      active_route: { start: [19.07, 72.87], end: [19.05, 72.9], distance_km: 1.2, duration_min: 4 },
+    action: {
+      type: 'medical_safety', severity: 'dizzy',
+      state: 'awaiting_safe_stop_confirmation',
+      medical_safety_state: 'awaiting_safe_stop_confirmation',
+      safe_stop_confirmed: false, navigation_unlocked: false,
+      requires_safe_stop_confirmation: true, route_preview: false,
     },
-    journey_route: { source: 'live', provider: 'mock', start: [19.07, 72.87], end: [19.05, 72.9], distance_km: 1.2, duration_min: 4, geometry: [[19.07, 72.87], [19.05, 72.9]], segments: [], overall_score: 80, overall_risk: 'SAFE', overall_color: 'green', hazards: [], computed_at: '2026-01-01T00:00:00Z' },
+    journey: medicalJourney,
+    journey_action: 'none',
+    journey_route: null,
+  }
+  const stopReply = {
+    reply: 'Thank you for confirming you are safely stopped. If your vehicle is blocking traffic, switch on your hazard warning lights. City Hospital route is ready. If you feel too unwell to drive yourself, ask a passenger or someone nearby for help.',
+    source: 'scripted', intent: 'MEDICAL_SAFETY', language: 'en-IN',
+    action: {
+      type: 'medical_safety', severity: 'dizzy',
+      state: 'hospital_route_ready', medical_safety_state: 'hospital_route_ready',
+      safe_stop_confirmed: true, navigation_unlocked: true,
+      requires_safe_stop_confirmation: false, route_preview: true,
+    },
+    journey: { ...medicalJourney, medical_safety_state: 'hospital_route_ready', safe_stop_confirmed: true },
+    journey_action: 'none',
+    journey_route: hospitalRoute,
   }
   api.fatigueChat = async (req) => {
     chatCalls += 1
     if (req.driver_text && /dizzy/i.test(req.driver_text)) return medicalReply
+    if (req.driver_text && /pulled over|safely parked|car is stopped/i.test(req.driver_text)) return stopReply
     return { reply: 'All good.', source: 'scripted', intent: 'GENERAL_CONVERSATION', language: 'en-IN', action: null }
   }
   const { manager, getState } = makeManager(transport)
@@ -206,17 +241,37 @@ test('Sleep Drive handles sleepiness locally, does not restart, and preserves th
   assert.equal(getState().lastAction?.type, 'medical_safety')
   assert.equal(getState().lastAction?.severity, 'dizzy')
   const afterDizzy = getState().history.filter((h) => h.role === 'routiq')
-  assert.match(afterDizzy.at(-1).text, /112/)
+  assert.match(afterDizzy.at(-1).text, /medical assistance/i)
+  assert.match(afterDizzy.at(-1).text, /When you are safely stopped/i)
+  assert.equal(getState().lastAction?.state, 'awaiting_safe_stop_confirmation')
   assert.equal(getState().journey.original_destination, 'Pune Station')
   // Finish the pull-over notice, then the backend hospital follow-up.
   transport._pendingOnEnd?.()
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(chatCalls, 1, 'dizziness asks the backend for verified hospitals')
-  assert.ok(getState().lastAction?.type === 'medical_safety')
-  assert.equal(getState().journey.temporary_destination.title, 'City Hospital')
+  assert.equal(getState().lastAction?.navigation_unlocked, false)
+  assert.equal(getState().lastAction?.requires_safe_stop_confirmation, true)
+  assert.equal(getState().journey.medical_safety_state, 'awaiting_safe_stop_confirmation')
+  assert.equal(getState().journey.safe_stop_confirmed, false)
+  assert.equal(getState().journey.temporary_destination, null)
+  assert.equal(getState().journey.original_destination, 'Pune Station')
+  assert.equal(getState().journeyRoute, null, 'no route before safe-stop confirmation')
+  const hospitalReply = getState().history.filter((h) => h.role === 'routiq').at(-1).text
+  assert.match(hospitalReply, /City Hospital/)
+  assert.match(hospitalReply, /not started navigation/i)
+  transport._pendingOnEnd?.()
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(getState().phase, 'quiet')
+
+  // Explicit confirmation unlocks the hospital route presentation only.
+  transport.emitSpeech({ kind: 'result', finalText: "I've pulled over." })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(chatCalls, 2)
+  assert.equal(getState().lastAction?.navigation_unlocked, true)
+  assert.equal(getState().journey.medical_safety_state, 'hospital_route_ready')
+  assert.equal(getState().journey.safe_stop_confirmed, true)
   assert.equal(getState().journey.original_destination, 'Pune Station')
   assert.equal(getState().journeyRoute?.end[0], 19.05)
-  assert.match(getState().history.filter((h) => h.role === 'routiq').at(-1).text, /City Hospital/)
   transport._pendingOnEnd?.()
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(getState().phase, 'quiet')
@@ -227,7 +282,7 @@ test('Sleep Drive handles sleepiness locally, does not restart, and preserves th
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(chatCalls, 1)
   const dizzyTrigger = detectSleepTrigger("I'm feeling dizzy")
-  assert.match(sleepDisclosureReply(dizzyTrigger), /112/)
+  assert.match(sleepDisclosureReply(dizzyTrigger), /medical assistance/i)
 })
 
 test('sleepiness without a wake word still starts Sleep Drive while Routiq is listening', async () => {
