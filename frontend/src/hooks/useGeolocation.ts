@@ -1,49 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
-  GeoAcquirer,
-  browserGeoEnvironment,
   type GeoAcquireResult,
   type GeoPosition,
   type GeoSnapshot,
 } from '../lib/geolocation.ts'
+import { sharedGeoAcquirer } from '../services/location/sharedLocation.ts'
 
-export type { GeoAcquireResult, GeoPermission, GeoPosition, GeoStatus } from '../lib/geolocation.ts'
+export type { GeoAcquireResult, GeoPermission, GeoPosition, GeoStatus, LocationLiveness } from '../lib/geolocation.ts'
 
 /**
- * One shared location watcher for the page. `acquire()` returns a validated,
- * fresh fix when one is available, waits briefly for a new fix when needed,
- * and reports why location is unavailable (denied, pending, timeout, low
- * accuracy, unsupported) instead of silently returning null.
+ * Subscribes to the one shared live-location service. The app shell owns the
+ * watcher, so mounting or unmounting a screen never stops or duplicates it.
+ * `acquire()` returns a validated fresh fix when one is available, waits
+ * briefly for a new fix when needed, and reports why location is unavailable.
  */
 export function useGeolocation() {
-  const ref = useRef<GeoAcquirer | null>(null)
-  if (!ref.current) ref.current = new GeoAcquirer(browserGeoEnvironment())
-  const acquirer = ref.current
-  const [snap, setSnap] = useState<GeoSnapshot>(() => acquirer.getSnapshot())
+  const service = sharedGeoAcquirer()
+  const [snap, setSnap] = useState<GeoSnapshot>(() => service.getSnapshot())
 
   useEffect(() => {
-    const unsubscribe = acquirer.subscribe(setSnap)
-    acquirer.start()
-    setSnap(acquirer.getSnapshot())
-    return () => {
-      unsubscribe()
-      acquirer.stop()
-    }
-  }, [acquirer])
+    const unsubscribe = service.subscribe(setSnap)
+    setSnap(service.getSnapshot())
+    return unsubscribe
+  }, [service])
 
-  const acquire = useCallback((): Promise<GeoAcquireResult> => acquirer.acquire(), [acquirer])
+  const acquire = useCallback((): Promise<GeoAcquireResult> => service.acquire(), [service])
   const getPosition = useCallback(
-    async (): Promise<GeoPosition | null> => (await acquirer.acquire()).position,
-    [acquirer],
+    async (): Promise<GeoPosition | null> => (await service.acquire()).position,
+    [service],
   )
+  const revalidate = useCallback(() => service.handleForeground(), [service])
 
   return {
     position: snap.position,
+    cached: snap.cached,
+    liveness: snap.liveness,
+    tracking: snap.tracking,
     error: snap.error,
+    lastError: snap.lastError,
     status: snap.status,
     permission: snap.permission,
     loading: snap.loading,
+    accuracyM: snap.accuracyM,
+    timestamp: snap.timestamp,
+    recoveredAt: snap.recoveredAt,
     getPosition,
     acquire,
+    revalidate,
   }
 }

@@ -4,6 +4,7 @@ import type { MemoryFilter } from "./components/memories/MemoriesView";
 import { Dashboard } from "./pages/Dashboard";
 import { Emergency } from "./pages/Emergency";
 import { SleepDrive } from "./pages/SleepDrive";
+import { retainSharedLocation } from "./services/location/sharedLocation";
 
 function parseHash(): { page: Page; report: boolean } {
   const raw = window.location.hash.replace(/^#\/?/, '')
@@ -30,6 +31,9 @@ export default function App() {
   const [dark, setDark] = useState(readDark);
   const [memories, setMemories] = useState<MemoryFilter | null>(null);
   const [dockHidden, setDockHidden] = useState(false);
+
+  // One live-location watcher for the whole session; it survives page changes.
+  useEffect(() => retainSharedLocation(), []);
 
   const navigate = useCallback((next: Page) => {
     window.location.hash = `#/${next}`;
