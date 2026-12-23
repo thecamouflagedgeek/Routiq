@@ -101,17 +101,26 @@ from app.services.companion import (
     recent_unresolved_fatigue,
 )
 from app.services.medical_safety import (
+    awaiting_safe_stop_reminder,
+    dizziness_safety_reply,
     hospital_summary_reply,
     medical_safety_base_reply,
+    medical_safety_navigation_unlocked,
+    next_medical_safety_state,
     no_location_reply,
+    passenger_assistance_offer,
+    safe_stop_acknowledgement,
     search_nearby_hospitals,
 )
 from app.services.intent import (
     classify_intent,
     fatigue_severity,
     is_companionship_request,
+    is_hospital_navigation_request,
     is_location_identification_request,
+    is_medical_safety,
     is_place_search,
+    is_safe_stop_confirmation,
     is_cancel_stop,
     is_resume_journey,
     merge_intent,
@@ -644,11 +653,13 @@ def _emergency_chat_response(
     journey_state: Optional[JourneyState] = None,
 ) -> FatigueChatResponse:
     """Immediate emergency hand-off. The frontend owns the demo call state;
-    the backend never contacts emergency services itself."""
+    the backend never contacts emergency services itself and never recommends
+    self-driving to a hospital. Emergency help does not depend on any hospital
+    search result."""
     if (language or "").lower().startswith("hi"):
-        reply = "मैं समझ रहा हूँ। आपातकालीन सहायता शुरू कर रहा हूँ।"
+        reply = "कृपया सुरक्षित जगह पर गाड़ी रोकें। मैं समझ रहा हूँ। आपातकालीन सहायता शुरू कर रहा हूँ।"
     else:
-        reply = "I understand. Activating emergency assistance."
+        reply = "Please stop safely if you can. I understand. Activating emergency assistance."
     return FatigueChatResponse(
         reply=reply,
         source="scripted",
@@ -658,10 +669,60 @@ def _emergency_chat_response(
             "type": "emergency",
             "simulated_call": True,
             "emergency_number": "112",
+            "medical_safety_state": "emergency_required",
+            "self_drive_recommended": False,
         },
         journey=journey_state,
         journey_action="none",
     )
+
+
+def _medical_safety_action(
+    state: Optional[JourneyState],
+    *,
+    navigation_unlocked: bool = False,
+    **extra: object,
+) -> dict:
+    """Structured contract for the safety gate and the UI policy layer."""
+    action: dict = {
+        "type": "medical_safety",
+        "severity": "dizzy",
+        "navigation_unlocked": bool(navigation_unlocked),
+        "requires_safe_stop_confirmation": not bool(
+            state is not None and state.safe_stop_confirmed
+        ),
+        "route_preview": False,
+    }
+    if state is not None:
+        action["state"] = state.medical_safety_state
+        action["medical_safety_state"] = state.medical_safety_state
+        action["safe_stop_confirmed"] = bool(state.safe_stop_confirmed)
+        action["hospitals"] = [h.model_dump() for h in state.medical_safety_hospitals]
+    action.update(extra)
+    return action
+
+
+async def _search_verified_hospitals_for_medical(
+    current: Optional[tuple[float, float]], language: str
+) -> tuple[list[PlaceResult], Optional[str]]:
+    if current is None:
+        return [], "location_unavailable"
+    try:
+        return await search_nearby_hospitals(current, language=language, limit=3)
+    except Exception as exc:  # noqa: BLE001 — safety flow must never crash
+        Log.warn("medical_safety", f"hospital search error ({type(exc).__name__})")
+        return [], "provider_error"
+
+
+def _hospital_search_payload(
+    results: list[PlaceResult], error_code: Optional[str]
+) -> dict:
+    return {
+        "query": "hospitals",
+        "results": [r.model_dump() for r in results],
+        "nearest_hospital": results[0].model_dump() if results else None,
+        "error_code": None if results else (error_code or "no_results"),
+    }
 
 
 async def _medical_safety_chat(
@@ -672,91 +733,58 @@ async def _medical_safety_chat(
     journey_state: Optional[JourneyState],
     current: Optional[tuple[float, float]],
 ) -> FatigueChatResponse:
-    """Dizziness / non-severe medical disclosure.
+    """New dizziness / non-severe medical disclosure.
 
-    Always gives immediate pull-over advice. Uses live GPS to find verified
-    hospitals through the existing SerpApi provider (never cafes/rest stops),
-    and routes to the nearest one as a temporary stop while preserving the
-    original journey. Without a valid GPS fix it asks for a location instead
-    of inventing hospitals.
+    Immediately gives the exact pull-over instruction, enters the explicit
+    AWAITING_SAFE_STOP_CONFIRMATION state, and may discover verified hospitals
+    from live GPS. It NEVER activates or previews a route: navigation stays
+    unavailable until the driver explicitly confirms they are safely stopped.
     """
-    base = medical_safety_base_reply(language)
-    action: dict = {"type": "medical_safety", "severity": "dizzy"}
-    if current is None:
-        action["search"] = {
-            "query": "hospitals",
-            "results": [],
-            "error_code": "location_unavailable",
-        }
-        return FatigueChatResponse(
-            reply=f"{base} {no_location_reply(language)}",
-            source="scripted",
-            intent=intent,
-            language=language,
-            action=action,
-            journey=journey_state,
-            journey_action="none",
-        )
-
-    try:
-        results, error_code = await search_nearby_hospitals(
-            current, language=language, limit=3
-        )
-    except Exception as exc:  # noqa: BLE001 — safety flow must never crash
-        Log.warn("medical_safety", f"hospital search error ({type(exc).__name__})")
-        results, error_code = [], "provider_error"
-    if not results:
-        action["search"] = {
-            "query": "hospitals",
-            "results": [],
-            "error_code": error_code or "no_results",
-        }
-        return FatigueChatResponse(
-            reply=f"{base} {hospital_summary_reply([], language=language)}",
-            source="scripted",
-            intent=intent,
-            language=language,
-            action=action,
-            journey=journey_state,
-            journey_action="none",
-        )
-
-    route_response: Optional[RouteResponse] = None
-    route_failed = False
-    journey_action = "none"
+    immediate = dizziness_safety_reply(language)
     if journey_state is not None:
-        journey_state = journeys.apply_search(journey_state, results, "nearby hospitals")
-        nearest = results[0]
-        result = await journeys.select_place(journey_state, nearest, current)
-        journey_state = result.state
-        route_response = result.route_response
-        if route_response is not None:
-            journey_action = "select_place"
+        state = journey_state
+        # Preserve the original journey. Re-enter the safety gate on any new
+        # dizziness disclosure even if a previous gate had been unlocked.
+        state.medical_safety_state = next_medical_safety_state("none", "dizziness")
+        state.safe_stop_confirmed = False
+        state.medical_safety_hospitals = []
+        state.medical_safety_results_status = "not_searched"
+        state.expected_response = "safe_stop_confirmation"
+        state.medical_safety_state = next_medical_safety_state(
+            state.medical_safety_state, "instructions_issued"
+        )
+        state.medical_safety_state = next_medical_safety_state(
+            state.medical_safety_state, "await_confirmation"
+        )
+
+    results, error_code = await _search_verified_hospitals_for_medical(current, language)
+    if journey_state is not None:
+        if results:
+            journey_state.medical_safety_hospitals = list(results)
+            journey_state.medical_safety_results_status = "available"
         else:
-            route_failed = True
+            journey_state.medical_safety_results_status = "unavailable"
         journeys.save(journey_state)
 
-    reply = " ".join(
-        part
-        for part in (
-            base,
-            hospital_summary_reply(
-                results,
-                language=language,
-                route_distance_km=route_response.distance_km if route_response else None,
-                route_duration_min=route_response.duration_min if route_response else None,
-                route_failed=route_failed,
-            ),
+    if results:
+        detail = hospital_summary_reply(
+            results, language=language, awaiting_safe_stop_confirmation=True
         )
-        if part
+    elif current is None:
+        detail = f"{no_location_reply(language)} {passenger_assistance_offer(language)}"
+    else:
+        detail = (
+            f"{hospital_summary_reply([], language=language)} "
+            f"{passenger_assistance_offer(language)}"
+        )
+    reply = f"{immediate} {detail}".strip()
+    action = _medical_safety_action(
+        journey_state,
+        navigation_unlocked=False,
+        requires_safe_stop_confirmation=True,
+        hospitals=[r.model_dump() for r in results],
+        search=_hospital_search_payload(results, error_code),
     )
-    action["search"] = {
-        "query": "hospitals",
-        "results": [r.model_dump() for r in results],
-        "nearest_hospital": results[0].model_dump(),
-        "error_code": None,
-    }
-    action["hospitals"] = [r.model_dump() for r in results]
     return FatigueChatResponse(
         reply=reply,
         source="scripted",
@@ -764,9 +792,197 @@ async def _medical_safety_chat(
         language=language,
         action=action,
         journey=journey_state,
-        journey_action=journey_action,
+        journey_action="none",
+        journey_route=None,
+    )
+
+
+def _medical_safety_repeat_instruction(
+    language: str, journey_state: JourneyState
+) -> FatigueChatResponse:
+    """A repeated dizziness statement while the gate is closed. No new search,
+    no navigation, no place lookup."""
+    results = list(journey_state.medical_safety_hospitals)
+    parts = [dizziness_safety_reply(language)]
+    if results:
+        parts.append(
+            hospital_summary_reply(
+                results, language=language, awaiting_safe_stop_confirmation=True
+            )
+        )
+    else:
+        parts.append(awaiting_safe_stop_reminder(language))
+    action = _medical_safety_action(
+        journey_state,
+        navigation_unlocked=False,
+        requires_safe_stop_confirmation=True,
+        hospitals=[r.model_dump() for r in results],
+        search=_hospital_search_payload(
+            results,
+            None if results else ("no_results" if journey_state.medical_safety_results_status == "available" else "location_unavailable"),
+        ),
+    )
+    return FatigueChatResponse(
+        reply=" ".join(part for part in parts if part).strip(),
+        source="scripted",
+        intent="MEDICAL_SAFETY",
+        language=language,
+        action=action,
+        journey=journey_state,
+        journey_action="none",
+        journey_route=None,
+    )
+
+
+def _medical_safety_gate_response(
+    language: str, journey_state: JourneyState
+) -> FatigueChatResponse:
+    """Block unrelated conversational turns and place searches while the driver
+    has not confirmed they are safely stopped."""
+    action = _medical_safety_action(
+        journey_state,
+        navigation_unlocked=False,
+        requires_safe_stop_confirmation=True,
+        blocked_by_safety_gate=True,
+        hospitals=[h.model_dump() for h in journey_state.medical_safety_hospitals],
+    )
+    return FatigueChatResponse(
+        reply=awaiting_safe_stop_reminder(language),
+        source="scripted",
+        intent="MEDICAL_SAFETY",
+        language=language,
+        action=action,
+        journey=journey_state,
+        journey_action="none",
+        journey_route=None,
+    )
+
+
+async def _medical_safety_confirm_safe_stop(
+    req: FatigueChatRequest,
+    intent: str,
+    language: str,
+    journey_state: JourneyState,
+    current: Optional[tuple[float, float]],
+) -> FatigueChatResponse:
+    """Explicit safe-stop confirmation unlocks hospital route presentation.
+
+    The original destination/route stay intact. After this response the route
+    is a preview ready for the driver to select or decline; no hospital is
+    forced as a destination, and a passenger/112 option is always offered.
+    """
+    state = journey_state
+    state.safe_stop_confirmed = True
+    state.medical_safety_state = next_medical_safety_state(
+        state.medical_safety_state, "safe_stop_confirmed"
+    )
+    if state.medical_safety_state != "safely_stopped":
+        # Tolerate a restored snapshot where the gate was already open.
+        state.medical_safety_state = "safely_stopped"
+    state.expected_response = "ordinary_conversation"
+
+    results = list(state.medical_safety_hospitals)
+    error_code: Optional[str] = None
+    if not results:
+        results, error_code = await _search_verified_hospitals_for_medical(current, language)
+        if results:
+            state.medical_safety_hospitals = list(results)
+            state.medical_safety_results_status = "available"
+        else:
+            state.medical_safety_results_status = "unavailable"
+    if results:
+        state.medical_safety_state = next_medical_safety_state(
+            state.medical_safety_state, "hospital_results"
+        )
+
+    route_response: Optional[RouteResponse] = None
+    route_failed = False
+    if results and current is not None:
+        nearest = results[0]
+        route_response = await journeys.preview_route_to(nearest, current)
+        if route_response is not None:
+            state.medical_safety_state = next_medical_safety_state(
+                state.medical_safety_state, "route_ready"
+            )
+        else:
+            route_failed = True
+    journeys.save(state)
+
+    if results:
+        detail = hospital_summary_reply(
+            results,
+            language=language,
+            route_distance_km=route_response.distance_km if route_response else None,
+            route_duration_min=route_response.duration_min if route_response else None,
+            route_failed=route_failed,
+        )
+    elif current is None:
+        detail = f"{no_location_reply(language)} {passenger_assistance_offer(language)}"
+    else:
+        detail = (
+            f"{hospital_summary_reply([], language=language)} "
+            f"{passenger_assistance_offer(language)}"
+        )
+    reply = f"{safe_stop_acknowledgement(language)} {detail}".strip()
+    unlocked = medical_safety_navigation_unlocked(state)
+    action = _medical_safety_action(
+        state,
+        navigation_unlocked=unlocked,
+        requires_safe_stop_confirmation=False,
+        route_preview=route_response is not None,
+        hospitals=[r.model_dump() for r in results],
+        search=_hospital_search_payload(results, error_code),
+    )
+    return FatigueChatResponse(
+        reply=reply,
+        source="scripted",
+        intent="MEDICAL_SAFETY",
+        language=language,
+        action=action,
+        journey=state,
+        journey_action="none",
         journey_route=route_response,
     )
+
+
+def _resolve_hospital_choice(
+    driver_text: str, state: JourneyState
+) -> Optional[PlaceResult]:
+    """Resolve an explicit selection against verified stored hospitals only."""
+    hospitals = state.medical_safety_hospitals
+    if not hospitals:
+        return None
+    context = {"results": [p.model_dump() for p in hospitals]}
+    selection_cue = (
+        is_hospital_navigation_request(driver_text)
+        or is_pure_selection_reference(driver_text)
+        or is_place_name_selection(driver_text, context)
+    )
+    if not selection_cue:
+        return None
+    t = driver_text.strip().lower()
+    ordinal_words = {
+        "first": 0, "1st": 0, "one": 0, "1": 0,
+        "second": 1, "2nd": 1, "two": 1, "2": 1,
+        "third": 2, "3rd": 2, "three": 2, "3": 2,
+    }
+    if re.search(r"\b(?:hospital|option|number|choice|place)\b", t):
+        match = re.search(
+            r"\b(?:1st|2nd|3rd|first|second|third|option\s*[123]|number\s*[123]|[123])\b",
+            t,
+        )
+        if match:
+            token = match.group(0)
+            digit = re.search(r"[123]", token)
+            index = int(digit.group(0)) - 1 if digit else ordinal_words.get(token, 0)
+            if 0 <= index < len(hospitals):
+                return hospitals[index]
+    outcome = resolve_place_selection(driver_text, context)
+    if outcome.status == "selected" and outcome.place is not None:
+        return PlaceResult(**outcome.place)
+    if is_hospital_navigation_request(driver_text):
+        return hospitals[0]
+    return None
 
 
 def _journey_chat_response(
@@ -1040,11 +1256,65 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
 
         # Safety hand-offs interrupt ordinary journey/place processing.
         if driver_text and intent == "EMERGENCY":
+            if journey_state is not None:
+                journey_state.medical_safety_state = next_medical_safety_state(
+                    journey_state.medical_safety_state, "emergency"
+                )
+                journeys.save(journey_state)
             return _emergency_chat_response(req, intent, language, journey_state)
+        if (
+            driver_text
+            and journey_state is not None
+            and journey_state.medical_safety_state == "awaiting_safe_stop_confirmation"
+            and not journey_state.safe_stop_confirmed
+        ):
+            if is_safe_stop_confirmation(driver_text):
+                return await _medical_safety_confirm_safe_stop(
+                    req, intent, language, journey_state, current
+                )
+            if intent == "MEDICAL_SAFETY" or is_medical_safety(driver_text):
+                return _medical_safety_repeat_instruction(language, journey_state)
+            # Unrelated conversation, place search or navigation cannot bypass the gate.
+            return _medical_safety_gate_response(language, journey_state)
         if driver_text and intent == "MEDICAL_SAFETY":
             return await _medical_safety_chat(
                 req, intent, language, driver_text, journey_state, current
             )
+        # Only after explicit safe-stop confirmation may the driver choose one of
+        # the verified hospitals as an actual temporary destination.
+        if (
+            driver_text
+            and journey_state is not None
+            and journey_state.safe_stop_confirmed
+            and journey_state.medical_safety_hospitals
+        ):
+            chosen = _resolve_hospital_choice(driver_text, journey_state)
+            if chosen is not None:
+                result = await journeys.select_place(journey_state, chosen, current)
+                journeys.save(result.state)
+                if result.action == "select_place":
+                    reply = f"{result.reply} {passenger_assistance_offer(language)}".strip()
+                    return FatigueChatResponse(
+                        reply=reply,
+                        source="scripted",
+                        intent="MEDICAL_SAFETY",
+                        language=language,
+                        action=_medical_safety_action(
+                            result.state,
+                            navigation_unlocked=True,
+                            requires_safe_stop_confirmation=False,
+                            navigation_started=True,
+                            selected_hospital=chosen.model_dump(),
+                            hospitals=[
+                                h.model_dump()
+                                for h in journey_state.medical_safety_hospitals
+                            ],
+                        ),
+                        journey=result.state,
+                        journey_action=result.action,
+                        journey_route=result.route_response,
+                    )
+                return _journey_chat_response(result, req, "MEDICAL_SAFETY", language)
 
         if driver_text and journey_state is not None:
             pending_stop = journey_state.pending_stop_candidate
@@ -1444,6 +1714,18 @@ async def journey_resume(req: JourneyResumeRequest) -> JourneyUpdateResponse:
     state = journeys.get(req.session_id)
     if state is None:
         state = journeys.create(req.session_id)
+    if (
+        state.medical_safety_state == "awaiting_safe_stop_confirmation"
+        and not state.safe_stop_confirmed
+    ):
+        return JourneyUpdateResponse(
+            reply=awaiting_safe_stop_reminder("en-IN"),
+            state=state,
+            action="none",
+            route=state.active_route,
+            error_code="safe_stop_confirmation_required",
+            original_destination_preserved=_has_original_state(state),
+        )
     result = await journeys.resume(state, (req.lat, req.lon))
     journeys.save(result.state)
     return result
@@ -1568,7 +1850,7 @@ def _scripted_for(intent: str, session, driver_text: str) -> str:
     if intent == "PROACTIVE_CHECKIN":
         return fatigue.next_prompt(session)
     if intent == "EMERGENCY":
-        return "I understand. Activating emergency assistance."
+        return "Please stop safely if you can. I understand. Activating emergency assistance."
     if intent == "MEDICAL_SAFETY":
         return medical_safety_base_reply("en-IN")
     if intent == "COMPANIONSHIP":
