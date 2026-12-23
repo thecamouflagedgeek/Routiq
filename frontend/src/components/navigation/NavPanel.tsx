@@ -30,6 +30,7 @@ export function NavPanel({
   demo,
   voice,
   nextHazard,
+  gpsNotice,
   stop,
   onExit,
   onEmergency,
@@ -47,6 +48,8 @@ export function NavPanel({
   /** Sleep Drive's spoken check-ins, which only run when the driver wants them. */
   voice: { on: boolean; micBlocked: boolean; onToggle: (on: boolean) => void }
   nextHazard: HazardAhead | null
+  /** Shown when live GPS is lost, old or approximate during a real drive. */
+  gpsNotice?: string | null
   stop: string | null
   onExit: () => void
   onEmergency: () => void
@@ -99,6 +102,12 @@ export function NavPanel({
       <div className={mode === 'traffic' ? 'mt-1' : 'mt-2.5'}>
         {mode === 'traffic' ? <TrafficRibbon reading={reading} progress={share} /> : <RiskRibbon segments={route.segments} progress={share} />}
       </div>
+
+      {gpsNotice && (
+        <p role="status" className="mt-1.5 flex items-center gap-1.5 text-[13px]" style={{ color: 'var(--ink-moderate)' }}>
+          <AlertTriangle size={14} className="shrink-0" /> {gpsNotice}
+        </p>
+      )}
 
       {demo && (
         <div className="mt-1.5 flex items-center justify-between gap-3 text-[13px]" style={{ color: 'var(--text-3)' }}>

@@ -23,6 +23,7 @@ export function PlanningContent({
   loading,
   routeError,
   hazards,
+  locationNotice,
   journey,
   onRetry,
   onOpenPlanner,
@@ -49,6 +50,8 @@ export function PlanningContent({
   loading: boolean
   routeError: string | null
   hazards: RouteHazard[]
+  /** Live/cached/error location status; never shown as live when cached. */
+  locationNotice?: string | null
   journey: { state: JourneyState; error: string | null; canResume: boolean; onResume: () => void; onDismiss: () => void } | null
   onRetry: () => void
   onOpenPlanner: (field: 'start' | 'end') => void
@@ -64,6 +67,12 @@ export function PlanningContent({
   return (
     <div className="space-y-4">
       <PlaceFields start={start} end={end} onOpen={onOpenPlanner} />
+
+      {locationNotice && (
+        <p role="status" className="rounded-xl border px-3 py-2 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--surface-2)', color: 'var(--text-2)' }}>
+          {locationNotice}
+        </p>
+      )}
 
       <div aria-live="polite" aria-busy={loading}>
         {loading ? (

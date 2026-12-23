@@ -65,11 +65,14 @@ export function SleepDrive({
       merged.location_accuracy_m = geo.position.accuracy_m ?? geo.position.accuracy ?? undefined;
       merged.location_timestamp = geo.position.timestamp;
       merged.gps_status = check.approximate ? "stale" : "available";
+    } else if (geo.liveness === "cached" || geo.liveness === "stale") {
+      // A restored saved fix is never sent as the current live position.
+      merged.gps_status = "stale";
     } else if (hasStatus) {
       merged.gps_status = geo.status;
     }
     setRoadContext(merged);
-  }, [geo.position, geo.status, setRoadContext]);
+  }, [geo.position, geo.status, geo.liveness, setRoadContext]);
 
   const [typed, setTyped] = useState("");
   const idle = f.phase === "idle";

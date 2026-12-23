@@ -30,7 +30,7 @@ import { DEFAULT_END, DEFAULT_START } from "../config";
 import { useEdges } from "../hooks/useEdges";
 import { useFatigue } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
-import { assessFix, type GeoPosition, type GeoStatus } from "../lib/geolocation";
+import { assessFix, locationStatusMessage, type GeoPosition, type GeoStatus } from "../lib/geolocation";
 import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
 import { fetchRouteOptions, shouldRequestOptions } from "../lib/routeOptions";
 import { useJourneyRecorder } from "../hooks/useJourneyRecorder";
@@ -247,7 +247,17 @@ export function Dashboard({
   const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const requestRef = useRef(0);
   const geo = useGeolocation();
-  const { error: geoError, position: geoPosition, getPosition, acquire } = geo;
+  const {
+    error: geoError,
+    position: geoPosition,
+    liveness: geoLiveness,
+    loading: geoLoading,
+    status: geoStatus,
+    permission: geoPermission,
+    recoveredAt: geoRecoveredAt,
+    getPosition,
+    acquire,
+  } = geo;
 
   // last segment's risk level, to detect route colour changes mid-drive
   const prevRiskRef = useRef<RiskLevel | null>(null);
@@ -309,13 +319,14 @@ export function Dashboard({
   // The demo feeds the same code as the phone's GPS, so both behave alike.
   const watcherFix = useMemo<NavFix | null>(() => {
     if (!geoPosition) return null;
-    if (!assessFix(geoPosition).valid) return null;
+    // Only a usable live fix drives navigation; a cached saved fix never does.
+    if (!assessFix(geoPosition).usable) return null;
     return { ...geoPosition, timestamp: geoPosition.timestamp ?? Date.now() };
   }, [geoPosition]);
 
   const liveNavFix = useMemo<NavFix | null>(() => {
     // The fix that started the drive is used until the watcher reports newer data.
-    if (liveFix && (liveFix.timestamp ?? 0) > (watcherFix?.timestamp ?? 0) && assessFix(liveFix).valid) {
+    if (liveFix && (liveFix.timestamp ?? 0) > (watcherFix?.timestamp ?? 0) && assessFix(liveFix).usable) {
       return { ...liveFix, timestamp: liveFix.timestamp ?? Date.now() };
     }
     return watcherFix;
@@ -354,6 +365,28 @@ export function Dashboard({
   const drivenM = navProgress?.along_m ?? 0;
   const currentSegment = navProgress?.segment ?? null;
   useWakeLock(isDriving);
+
+  const locationNotice = locationStatusMessage({
+    liveness: geoLiveness,
+    loading: geoLoading,
+    error: geoError,
+    status: geoStatus,
+    permission: geoPermission,
+    recoveredAt: geoRecoveredAt,
+  });
+  const navGpsNotice = navMode === "live" && drivePhase === "running"
+    ? geoLiveness === "live"
+      ? null
+      : geoPermission === "denied"
+        ? "Location access is blocked. Using your last position."
+        : geoLiveness === "cached"
+          ? "Waiting for a fresh GPS fix. Using your last position."
+          : geoLiveness === "stale"
+            ? "Your GPS fix is old. Using your last position."
+            : geoLoading
+              ? "Getting your current location..."
+              : "GPS signal lost. Trying again..."
+    : null;
 
   /** Nearest hazard still in front of the vehicle. */
   const nextHazard = useMemo<HazardAhead | null>(() => {
@@ -584,7 +617,9 @@ export function Dashboard({
     // Never send a route start as if it were the driver's present position.
     const gpsStatus = current
       ? currentCheck?.approximate ? "stale" : "available"
-      : geo.status === "available" ? "stale" : geo.status !== "unknown" ? geo.status : "unknown";
+      : geoLiveness === "cached" || geoLiveness === "stale"
+        ? "stale"
+        : geo.status === "available" ? "stale" : geo.status !== "unknown" ? geo.status : "unknown";
     const step = Math.max(1, Math.ceil(route.geometry.length / 120));
     const geometry = route.geometry.filter(
       (_, i) => i % step === 0 || i === route.geometry.length - 1,
@@ -619,6 +654,7 @@ export function Dashboard({
     route,
     geo.position,
     geo.status,
+    geoLiveness,
     navProgress,
     driveShare,
     end,
@@ -1028,9 +1064,12 @@ export function Dashboard({
         stale: decision.stale,
         permission: decision.permission,
       });
+      const cachedNote = !acquired.position && acquired.cached && assessFix(acquired.cached).usable
+        ? " Using a recently saved location. Waiting for a fresh update."
+        : "";
       setStartIssue({
         kind: "no-gps",
-        text: decision.message,
+        text: `${decision.message}${cachedNote}`,
         status: decision.status,
         pending: decision.pending,
         stale: decision.stale,
@@ -1310,6 +1349,7 @@ export function Dashboard({
       loading={loading}
       routeError={routeError}
       hazards={routeHazards}
+      locationNotice={locationNotice}
       journey={
         // Without a stop or a pending change the card would only repeat the route.
         activeJourney &&
@@ -1431,6 +1471,10 @@ export function Dashboard({
               setSelected(segment);
             }}
             userLocation={geoPosition && assessFix(geoPosition).usable ? geoPosition : null}
+            onLocate={async () => {
+              const fix = await getPosition();
+              return fix ? { lat: fix.lat, lon: fix.lon } : null;
+            }}
             pickMode={pickMode !== null}
             onPickLocation={onPickLocation}
             onReady={setMap}
@@ -1575,6 +1619,7 @@ export function Dashboard({
                 onToggle: setSleepOn,
               }}
               nextHazard={nextHazard}
+              gpsNotice={navGpsNotice}
               stop={stop ? stop.name ?? stop.label : null}
               onExit={() => setConfirmExit(true)}
               onEmergency={onOpenEmergency}

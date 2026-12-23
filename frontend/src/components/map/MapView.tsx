@@ -37,6 +37,8 @@ interface MapViewProps {
   hospitals?: Hospital[] | null
   showHospitals?: boolean
   userLocation?: { lat: number; lon: number } | null
+  /** Shared live-location lookup for the locate button; no separate watcher. */
+  onLocate?: () => Promise<{ lat: number; lon: number } | null>
   /** Set while driving: the vehicle marker and camera take over. */
   navigation?: MapNavigation | null
   stop?: { lat: number; lon: number; name: string } | null
@@ -78,6 +80,7 @@ export function MapView({
   hospitals,
   showHospitals = false,
   userLocation,
+  onLocate,
   navigation,
   stop,
   selectedSegment,
@@ -275,14 +278,14 @@ export function MapView({
           ))}
           {showHospitals && hospitals?.map(h => <HospitalMarker key={h.id} hospital={h} />)}
           {navigation && <NavVehicle nav={navigation} insets={insets} />}
-          {onFullscreen && !driving && <MapControls map={map} onFullscreen={onFullscreen} isFullscreen={isFullscreen} />}
+          {onFullscreen && !driving && <MapControls map={map} onFullscreen={onFullscreen} isFullscreen={isFullscreen} onLocate={onLocate} />}
         </>
       )}
     </MapContext>
   )
 }
 
-function MapControls({ map, onFullscreen, isFullscreen }: { map: MapLibreMap; onFullscreen: () => void; isFullscreen: boolean }) {
+function MapControls({ map, onFullscreen, isFullscreen, onLocate }: { map: MapLibreMap; onFullscreen: () => void; isFullscreen: boolean; onLocate?: () => Promise<{ lat: number; lon: number } | null> }) {
   const [locateFailed, setLocateFailed] = useState(false)
   useEffect(() => {
     if (!locateFailed) return
@@ -290,28 +293,28 @@ function MapControls({ map, onFullscreen, isFullscreen }: { map: MapLibreMap; on
     return () => window.clearTimeout(timer)
   }, [locateFailed])
 
-  const locate = () => {
-    if (!('geolocation' in navigator)) {
+  const locate = async () => {
+    if (!onLocate) {
       setLocateFailed(true)
       return
     }
-    navigator.geolocation.getCurrentPosition(
-      ({ coords }) => {
-        setLocateFailed(false)
-        map.flyTo({ center: [coords.longitude, coords.latitude], zoom: 15 })
-      },
-      () => {
+    try {
+      const position = await onLocate()
+      if (!position) {
         setLocateFailed(true)
-        window.setTimeout(() => setLocateFailed(false), 8000)
-      },
-      { timeout: 8000, maximumAge: 10000 },
-    )
+        return
+      }
+      setLocateFailed(false)
+      map.flyTo({ center: [position.lon, position.lat], zoom: 15 })
+    } catch {
+      setLocateFailed(true)
+    }
   }
 
   return (
     <div className="absolute right-3 top-[calc(max(12px,env(safe-area-inset-top))+56px)] z-[1000] flex flex-col items-end gap-2 md:top-[72px]">
       <div className="flex items-center gap-2">
-        <button type="button" className="map-btn" title="Find my location" aria-label="Find my location" onClick={locate}>
+        <button type="button" className="map-btn" title="Find my location" aria-label="Find my location" onClick={() => void locate()}>
           <Crosshair size={18} />
         </button>
       </div>
@@ -329,7 +332,7 @@ function MapControls({ map, onFullscreen, isFullscreen }: { map: MapLibreMap; on
       )}
       {locateFailed && (
         <span role="alert" className="max-w-[190px] rounded-xl px-3 py-2 text-xs font-medium" style={{ background: 'var(--surface)', color: 'var(--text)', boxShadow: 'var(--shadow-md)' }}>
-          Could not find you. Check that location access is on.
+          Could not get your current location. Check that location access is on.
         </span>
       )}
     </div>

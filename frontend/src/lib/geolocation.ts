@@ -291,6 +291,39 @@ export function assessFix(
   }
 }
 
+/**
+ * Plain message for the dashboard status line. Never shows a trace or a
+ * permanent error while a fix is still being acquired. Cached is never live.
+ */
+export function locationStatusMessage(
+  state: {
+    liveness: LocationLiveness
+    loading: boolean
+    error: string | null
+    status: GeoStatus
+    permission: GeoPermission
+    recoveredAt?: number | null
+  },
+  now = Date.now(),
+): string {
+  if (state.liveness === 'live') {
+    if (state.recoveredAt != null && now - state.recoveredAt >= 0 && now - state.recoveredAt < 6000) {
+      return LOCATION_MESSAGES.restored
+    }
+    return ''
+  }
+  if (state.permission === 'denied' || /blocked/i.test(state.error ?? '')) return LOCATION_MESSAGES.blocked
+  if (state.permission === 'unsupported' || state.status === 'unsupported') {
+    return state.error ?? geoFailureMessage('unsupported')
+  }
+  if (state.loading) return LOCATION_MESSAGES.getting
+  if (state.liveness === 'cached') return LOCATION_MESSAGES.staleCache
+  if (state.error && /accuracy is too low|invalid location/i.test(state.error)) return state.error
+  if (state.liveness === 'stale') return LOCATION_MESSAGES.staleCache
+  if (state.status === 'timeout' || state.status === 'unavailable') return LOCATION_MESSAGES.unavailable
+  return state.error ?? ''
+}
+
 export function geoStatusFromErrorCode(code: number | null | undefined): GeoStatus {
   if (code === 1) return 'denied'
   if (code === 2) return 'unavailable'

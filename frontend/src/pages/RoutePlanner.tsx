@@ -303,17 +303,19 @@ function SuggestionGroup({ title, children }: { title: string; children: ReactNo
 }
 
 function CurrentLocationSuggestion({ loading, status, onClick }: { loading: boolean; status: string; onClick: () => void }) {
-  const statusText = status === 'available'
-    ? 'GPS is ready'
-    : status === 'denied'
-      ? 'Location access is blocked in this browser'
-      : status === 'timeout'
-        ? 'GPS timed out. Tap to try again'
-        : status === 'unavailable'
-          ? 'GPS is unavailable right now'
-          : status === 'unsupported'
-            ? 'GPS unavailable on this device'
-            : 'Uses your phone’s GPS'
+  const statusText = loading
+    ? 'Getting your current location...'
+    : status === 'available'
+      ? 'GPS is ready'
+      : status === 'denied'
+        ? 'Location access is blocked in this browser'
+        : status === 'timeout'
+          ? 'GPS timed out. Tap to try again'
+          : status === 'unavailable'
+            ? 'GPS is unavailable right now'
+            : status === 'unsupported'
+              ? 'GPS unavailable on this device'
+              : 'Uses your phone’s GPS'
   return <button type="button" onClick={onClick} disabled={loading} className="route-planner-row flex w-full cursor-pointer items-center gap-3 min-h-[56px] rounded-xl px-1 text-left hover:bg-[var(--bg-2)] disabled:opacity-70">
     <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full" style={{ background: 'var(--accent-soft)', color: 'var(--accent-ink)' }}>{loading ? <LoaderCircle size={18} className="animate-spin" /> : <Crosshair size={18} />}</span>
     <span className="min-w-0 flex-1">
