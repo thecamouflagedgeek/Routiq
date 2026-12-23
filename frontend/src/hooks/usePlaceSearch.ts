@@ -5,7 +5,7 @@ import type { GeocodeResult, Place } from '../types'
 
 const MIN_QUERY = 2
 
-function toPlace(result: GeocodeResult): Place {
+export function toPlace(result: GeocodeResult): Place {
   return {
     label: result.formattedAddress || result.name,
     sublabel: result.formattedAddress || result.name,

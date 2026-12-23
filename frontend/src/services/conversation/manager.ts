@@ -112,6 +112,7 @@ import {
   heardLine, offlineLine, repeatLine, restLine, stopLine, unclearLine, warningLine, warningQuestion,
 } from '../../lib/checkInTalk'
 import { listeningReply, offReply, wantsSleepDriveOff } from '../../lib/driveTalk.ts'
+import { parseJourneyCommand } from '../../lib/journeyCommand.ts'
 import { withoutName } from '../../lib/wakePhrase.ts'
 import type { LatencyResult, ManagerState, MusicConsent, QuestionSource, SleepPhase } from './types'
 import type {
@@ -1598,7 +1599,9 @@ export class ConversationManager {
     }
 
     // ── what the app knows itself: time left, warnings ahead, saved places ─
-    const known = this.languagePromptActive ? null : this.deps.localAnswer?.(text, this.language)
+    // Once safely stopped, "start navigation" may mean the hospital just found.
+    const forHospital = this.journey?.safe_stop_confirmed && this.journey.medical_safety_hospitals?.length && parseJourneyCommand(text)
+    const known = this.languagePromptActive || forHospital ? null : this.deps.localAnswer?.(text, this.language)
     if (known) {
       void this.answerLocally(text, known)
       return
@@ -1960,7 +1963,11 @@ export class ConversationManager {
         this.triggerEmergency(res.reply || emergencyReply(this.language))
         return
       }
-      let reply = res.reply
+      // The server recognised a journey request in words this phone did not.
+      const say = action === 'journey_command' ? res.action?.say : null
+      const carried = typeof say === 'string' ? this.deps.localAnswer?.(say, this.language) : null
+      let reply = carried ? await carried.catch(() => res.reply) : res.reply
+      if (carried && (sess !== this.sessionSeq || turn !== this.turnSeq || !this.deps.isActive())) return
       if (!reply) {
         const companionHistory = this.companionHistory()
         if (res.intent === 'COMPANIONSHIP') {

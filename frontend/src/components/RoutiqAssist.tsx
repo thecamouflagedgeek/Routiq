@@ -12,6 +12,8 @@ import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCo
 import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '../lib/talkLanguage'
 import { savedPlace } from '../lib/savedPlace'
 import { withoutName } from '../lib/wakePhrase'
+import { parseJourneyCommand } from '../lib/journeyCommand'
+import { soundsRight, type JourneyAnswer } from '../lib/journeyVoice'
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from '../lib/voiceVocabulary'
 import { emergencyReply, languageEnglishName } from '../services/conversation/phrases'
 import type { WakeState } from '../services/audio/wakeWord'
@@ -35,6 +37,8 @@ interface Props {
   hazards: RouteHazard[]
   /** Saves where the driver is and returns what to say about it. */
   onSavePlace: (signal: AbortSignal) => Promise<string>
+  /** Start a trip, preview it or run the demo. Null when the words ask for something else. */
+  onJourney: (text: string, language: string) => Promise<JourneyAnswer> | null
   /** "Hey Routiq" was heard, with whatever was said after it. */
   wake: { id: number; command: string } | null
   wakeState: WakeState
@@ -126,6 +130,7 @@ export function RoutiqAssist(props: Props) {
     let civicDraft: CivicDraft | undefined
     let pending: { target: Target; expires: number; route: Journey['route'] } | undefined
     let last = ''
+    let leaving = false
     let history: string[] = []
     let previous: Target[] = []
     let previousAt = 0
@@ -201,6 +206,8 @@ export function RoutiqAssist(props: Props) {
         settlingTimer = 0
         if (disposed || seq !== ttsSeq) return
         voiceDiag('tts:settling_complete', { settlingMs })
+        // A drive has begun: from here Sleep Drive does the talking and listening.
+        if (leaving) { setActive(false); setOpen(false); return }
         mic.resume()
         voiceDiag('mic:reactivated', { language })
         setStatus('Listening')
@@ -340,6 +347,22 @@ export function RoutiqAssist(props: Props) {
       if (change) return talkIn(change)
       setStatus('Thinking')
       resetTimer()
+      // A "yes" to this conversation's own question is not for the journey.
+      const wish = parseJourneyCommand(text)
+      // Picks from the places just listed, and hospitals found after a safe stop, are the server's.
+      const listed = wish?.destination && !wish.explicit
+        && previous.some(p => soundsRight(wish.destination!, { label: p.name, sublabel: '', lat: p.lat, lon: p.lon, city: '' }))
+      const hospital = journeyState.current?.safe_stop_confirmed && journeyState.current.medical_safety_hospitals?.length
+      const planned = ((pending || civicDraft) && !wish) || (wish && (listed || hospital)) ? null : latest.current.onJourney(text, language)
+      if (planned) {
+        previous = []
+        history = []
+        clearMarkers()
+        const done = await planned.catch(() => null)
+        if (signal.aborted) return
+        leaving = done?.started ?? false
+        return tell(done?.reply ?? (language === 'hi-IN' ? 'यह नहीं हो पाया। फिर से कोशिश कीजिए।' : 'That did not work. Please try again.'))
+      }
       const repeat = /^(repeat( that)?|say that again|दोहराओ|फिर से बोलो)$/.test(command)
       const hindi = language === 'hi-IN'
       const journey = latest.current.journey

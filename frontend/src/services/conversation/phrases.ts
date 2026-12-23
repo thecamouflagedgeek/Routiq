@@ -19,6 +19,7 @@ import {
   type SleepTrigger,
 } from '../../lib/voiceVocabulary.ts'
 import { companionshipFallback } from '../../lib/companionship.ts'
+import { parseJourneyCommand } from '../../lib/journeyCommand.ts'
 
 export const INTRO =
   "Hi, I'm Routiq, your driving companion. I'll check in with you from time to time during the drive. If you start feeling tired, just tell me."
@@ -501,6 +502,9 @@ export function classifyIntentClient(text: string): string {
   ) {
     return 'CANCEL_STOP'
   }
+  // "Take me to X" stays open: on a drive it may be a stop, which the server settles.
+  const journey = parseJourneyCommand(t)
+  if (journey?.explicit) return journey.action
   if (
     /\b(?:change|set|make|update|replace)\b.*\b(?:destination|journey|trip)\b.*\bto\b/.test(t) ||
     /\bnew\s+(?:permanent\s+)?destination\b/.test(t)

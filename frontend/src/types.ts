@@ -502,6 +502,8 @@ export interface FatigueChatResponse {
   intent: string
   language: string
   action?: {
+    /** journey_command: the request, in words the app can carry out. */
+    say?: string
     type: string
     search?: Record<string, unknown>
     severity?: 'tired' | 'significant' | 'severe'

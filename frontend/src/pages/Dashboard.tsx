@@ -26,13 +26,14 @@ import { PlanningContent } from "../components/PlanningContent";
 import { RouteBreakdown, SegmentPanel } from "../components/SegmentPanel";
 import { RoutiqAssist } from "../components/RoutiqAssist";
 import { Button, Modal, SafetyLegend } from "../components/ui";
-import { CIVIC_ALERT_METERS, DEFAULT_END, DEFAULT_START } from "../config";
+import { CIVIC_ALERT_METERS, DEFAULT_END, DEFAULT_MAP_CENTER, DEFAULT_START } from "../config";
 import { useEdges } from "../hooks/useEdges";
 import { useFatigue, type DriveSituation, type EmergencyActivationOptions } from "../hooks/useFatigue";
 import { useSafeStops } from "../hooks/useSafeStops";
 import { nextStop } from "../lib/safeStops";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { assessFix, locationStatusMessage, type GeoPosition, type GeoStatus } from "../lib/geolocation";
+import { toPlace as searchedPlace } from "../hooks/usePlaceSearch";
 import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
 import { fetchRouteOptions, shouldRequestOptions } from "../lib/routeOptions";
 import { useJourneyRecorder } from "../hooks/useJourneyRecorder";
@@ -52,6 +53,8 @@ import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../li
 import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
 import { headingAlong, type NavFix } from "../lib/navigation";
 import { hazardsAnswer, localCommand, timeAnswer } from "../lib/assistCommands";
+import { parseJourneyCommand } from "../lib/journeyCommand";
+import { createJourneyVoice, type JourneyActions } from "../lib/journeyVoice";
 import { savedPlace } from "../lib/savedPlace";
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
 import { emergencyReply } from "../services/conversation/phrases";
@@ -1332,6 +1335,82 @@ export function Dashboard({
     [end, starting, loadRoute, beginDrive, mapMode, loadTrafficRoutes],
   );
 
+  // ── journeys asked for by voice ──
+  // The same actions as the buttons: nothing here loads, starts or simulates on its own.
+  const [voiceCommand, setVoiceCommand] = useState(false);
+  const [demoAsked, setDemoAsked] = useState(false);
+  useEffect(() => {
+    // Waits until the route that was asked for is the one on screen.
+    if (!demoAsked || !route || loading) return;
+    setDemoAsked(false);
+    startDemo();
+  }, [demoAsked, route, loading, startDemo]);
+  const journeyActions = useRef<JourneyActions | null>(null);
+  useEffect(() => {
+    journeyActions.current = {
+      now: () => ({ mode: navMode, start, end, route, chosen: start !== DEFAULT_START || end !== DEFAULT_END }),
+      locate: acquire,
+      findPlace: async (name, near) => {
+        const saved = savedPlace(name);
+        if (saved) return saved === "unset" ? saved : toPlace(saved);
+        const [found] = await api.geocode(name, undefined, near ?? DEFAULT_MAP_CENTER);
+        return found ? searchedPlace(found) : null;
+      },
+      show: async (from, to) => {
+        const result = await loadRoute(from, to, "selected");
+        if (result.route && mapMode === "traffic") await loadTrafficRoutes(result.route);
+        return result;
+      },
+      offRoute: (acquired) => {
+        const decision = route ? evaluateDriveStart({ acquired, route, cumulative }) : null;
+        return decision?.action === "far" ? decision.distanceM : 0;
+      },
+      startLive: (fix) => {
+        ensureAudio();
+        beginDrive("live", fix);
+      },
+      startDemo: () => setDemoAsked(true),
+      preview: () => {
+        if (navMode) {
+          setCamera("overview");
+          return;
+        }
+        closePlanner();
+        setItem(null);
+        setSelected(null);
+      },
+      askOrigin: (to) => {
+        setStartIssue(null);
+        setDraft({ start: null, end: to ?? end });
+        setPlannerField("start");
+        setSnap("half");
+        setPlannerOpen(true);
+      },
+      change: (to) => rerouteTo(to, null),
+    };
+  });
+  const [journeyVoice] = useState(() => {
+    const act = () => journeyActions.current!;
+    const handle = createJourneyVoice({
+      now: () => act().now(),
+      locate: () => act().locate(),
+      findPlace: (name, near) => act().findPlace(name, near),
+      show: (from, to) => act().show(from, to),
+      offRoute: (acquired) => act().offRoute(acquired),
+      startLive: (fix) => act().startLive(fix),
+      startDemo: () => act().startDemo(),
+      preview: () => act().preview(),
+      askOrigin: (to) => act().askOrigin(to),
+      change: (to) => act().change(to),
+    });
+    return (text: string, language: string) => {
+      const answer = handle(text, language);
+      // Loading its own route must not close the conversation that asked for it.
+      if (answer) setVoiceCommand(true);
+      return answer?.finally(() => setVoiceCommand(false)) ?? null;
+    };
+  });
+
   const journeyStart = useMemo<SavedJourneyStart | null>(
     () => savedJourneyStart({ routeStart: activeJourney?.route?.start, state: activeJourney?.state }, end),
     [activeJourney, end],
@@ -1398,6 +1477,8 @@ export function Dashboard({
   useEffect(() => {
     setLocalAnswer((text, language) => {
       const hindi = language.startsWith("hi");
+      const journey = offeredPlace.current && !parseJourneyCommand(text) ? null : journeyVoice(text, language);
+      if (journey) return journey.then((answer) => answer.reply);
       const offer = offeredPlace.current;
       offeredPlace.current = null;
       if (offer && Date.now() < offer.until) {
@@ -1425,7 +1506,7 @@ export function Dashboard({
       }
       return null;
     });
-  }, [setLocalAnswer, rerouteTo, navProgress, end, routeHazards, drivenM, saveHere]);
+  }, [setLocalAnswer, journeyVoice, rerouteTo, navProgress, end, routeHazards, drivenM, saveHere]);
   useEffect(() => () => setLocalAnswer(null), [setLocalAnswer]);
 
   // A new route resets the demo; carry on along it.
@@ -1652,7 +1733,8 @@ export function Dashboard({
         civicStale={civic.stale}
         active={assisting}
         setActive={setAssisting}
-        blocked={safetyPriority || loading || drivePhase === "finished"}
+        blocked={safetyPriority || (loading && !voiceCommand) || drivePhase === "finished"}
+        onJourney={journeyVoice}
         map={map}
         driving={isDriving ? { top: beside ? 16 : bannerBottom + 8, bottom: beside ? 28 : panelTop + 12 } : null}
         cardRef={assistRef}
