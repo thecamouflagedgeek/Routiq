@@ -932,9 +932,6 @@ export class ConversationManager {
     t.stopSpeaking()
     this.speaking = true
     this.emit()
-    // Keep the mic listening immediately during synthesis and playback so
-    // the driver can barge in at any point (e.g. saying "English" early).
-    if (this.deps.mode() === 'live') t.ask()
 
     const fallbackToBrowser = (reason: string) => {
       if (done || seq !== this.ttsSeq) return

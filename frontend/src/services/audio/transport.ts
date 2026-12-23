@@ -341,16 +341,21 @@ export function createBrowserAudioTransport(): AudioTransport {
   const armCaptureAfterPlayback = (seq: number) => {
     if (!started || seq !== playbackSeq) return
     clearPlaybackTimers()
+    voiceDiag('tts:complete', { settlingMs })
     settlingTimer = window.setTimeout(() => {
       settlingTimer = null
       if (!started || seq !== playbackSeq) return
+      voiceDiag('tts:settling_complete', { settlingMs })
       micSuppressed = false
-      if (useSarvamStt) ensureSarvamCapture()
-      else {
+      if (useSarvamStt) {
+        ensureSarvamCapture()
+        voiceDiag('mic:reactivated', { sttSource: 'sarvam' })
+      } else {
         if (!rec) ensureRecognition()
         if (rec?.isSupported) {
           setStatus({ listening: true })
           try { rec.start() } catch { /* recognizer is already settling */ }
+          voiceDiag('mic:reactivated', { sttSource: 'browser' })
         }
       }
     }, settlingMs)
@@ -607,6 +612,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       suppressCapture()
       clearPlaybackTimers()
       const seq = ++playbackSeq
+      voiceDiag('tts:start', { kind: 'browser', chars: text.length })
       playback.enqueue({
         kind: 'browser',
         text,
@@ -630,6 +636,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       setStatus({ speaking: true })
       playbackTimeout = window.setTimeout(() => {
         if (!started || seq !== playbackSeq) return
+        voiceDiag('tts:timeout', { kind: 'browser' })
         playback.interrupt()
         setStatus({ speaking: false })
         armCaptureAfterPlayback(seq)
@@ -644,6 +651,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       suppressCapture()
       clearPlaybackTimers()
       const seq = ++playbackSeq
+      voiceDiag('tts:start', { kind: 'remote', format })
       playback.enqueue({
         kind: 'remote',
         base64,
@@ -666,6 +674,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       setStatus({ speaking: true })
       playbackTimeout = window.setTimeout(() => {
         if (!started || seq !== playbackSeq) return
+        voiceDiag('tts:timeout', { kind: 'remote' })
         playback.interrupt()
         setStatus({ speaking: false })
         armCaptureAfterPlayback(seq)

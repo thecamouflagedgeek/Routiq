@@ -4,6 +4,8 @@ import { LngLatBounds, Marker, type Map as MapLibreMap } from 'maplibre-gl'
 import { request } from '../services/api'
 import { SarvamVadCapture } from '../services/audio/sarvamCapture'
 import { AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
+import { voiceDiag } from '../services/audio/diagnostics'
+import type { SttErrorInfo } from '../services/audio/sttErrors'
 import type { RouteHazard } from '../lib/geo'
 import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCommands'
 import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '../lib/talkLanguage'
@@ -101,18 +103,21 @@ export function RoutiqAssist(props: Props) {
     if (!active || !output) return
     let disposed = false
     let finalTranscript = ''
-    // Only playback is suspended. VAD runs on its own capture context.
-    let speechCheck: Promise<void> | undefined
-    let resumePlayback: (() => void) | undefined
-    const releasePlayback = () => {
-      resumePlayback?.()
-      resumePlayback = undefined
-      speechCheck = undefined
-      if (output.state !== 'closed') void output.resume().catch(() => {})
-    }
     let turn = new AbortController()
     let source: AudioBufferSourceNode | undefined
     let browserVoice = false
+    let ttsSeq = 0
+    let settlingTimer = 0
+    let ttsTimeout = 0
+    let settlingMs = 350
+    try {
+      const configured = Number(localStorage.getItem('roadsafe.ttsSettlingMs'))
+      if (Number.isFinite(configured) && configured >= 0 && configured <= 3000) {
+        settlingMs = configured
+      }
+    } catch {
+      /* use default settling delay */
+    }
     let spokenUntil = 0
     let pending: { target: Target; expires: number; route: Journey['route'] } | undefined
     let last = ''
@@ -128,8 +133,16 @@ export function RoutiqAssist(props: Props) {
       for (const marker of markers) marker.remove()
       markers = []
     }
+    const clearTtsTimers = () => {
+      window.clearTimeout(settlingTimer)
+      window.clearTimeout(ttsTimeout)
+      settlingTimer = 0
+      ttsTimeout = 0
+    }
     const session = new AssistSession()
     const interrupt = () => {
+      ttsSeq += 1
+      clearTtsTimers()
       turn.abort()
       turn = new AbortController()
       if (source) { source.onended = null; source.stop(); source = undefined }
@@ -170,42 +183,67 @@ export function RoutiqAssist(props: Props) {
       }
     }
 
-    const listen = () => {
+    const listen = (seq = ttsSeq) => {
+      if (disposed || seq !== ttsSeq) return
+      clearTtsTimers()
       spokenUntil = Date.now()
-      setStatus('Listening')
-      resetTimer()
+      voiceDiag('tts:complete', { settlingMs })
+      settlingTimer = window.setTimeout(() => {
+        settlingTimer = 0
+        if (disposed || seq !== ttsSeq) return
+        voiceDiag('tts:settling_complete', { settlingMs })
+        mic.resume()
+        voiceDiag('mic:reactivated', { language })
+        setStatus('Listening')
+        resetTimer()
+      }, settlingMs)
     }
-    /** Say it with Routiq's voice, or the browser's when that one is unavailable. */
+    /** Say it with Routiq's voice, or the browser's when that one is unavailable.
+     *  Strict half-duplex: pause mic capture before playback and resume only
+     *  after playback completes + settlingMs. */
     const say = async (text: string, signal: AbortSignal) => {
       const { voiceVolume: volume } = preferences()
-      if (volume === 0) return listen()
+      const seq = ++ttsSeq
+      clearTtsTimers()
+      mic.pause()
+      if (volume === 0) return listen(seq)
+      voiceDiag('tts:start', { chars: text.length, language })
+      ttsTimeout = window.setTimeout(() => {
+        if (disposed || signal.aborted || seq !== ttsSeq) return
+        voiceDiag('tts:timeout', { chars: text.length })
+        if (source) { source.onended = null; try { source.stop() } catch { /* noop */ } source = undefined }
+        if (browserVoice) { browserVoice = false; stopSpeaking() }
+        listen(seq)
+      }, 20000)
       try {
         if (output.state !== 'running') throw new Error('audio locked')
         const data = await request<TTSResponse>('/assist/tts', { method: 'POST', body: JSON.stringify({ text, language }), signal }, 25000)
-        if (signal.aborted) return
+        if (signal.aborted || disposed || seq !== ttsSeq) return
         if (!data.audio_base64) throw new Error('no audio')
         const bytes = Uint8Array.from(atob(data.audio_base64), c => c.charCodeAt(0))
         const buffer = await output.decodeAudioData(bytes.buffer)
-        if (speechCheck) await speechCheck
-        if (signal.aborted) return
+        if (signal.aborted || disposed || seq !== ttsSeq) return
         source = output.createBufferSource()
         source.buffer = buffer
         const gain = output.createGain()
         gain.gain.value = volume
         source.connect(gain).connect(output.destination)
         source.onended = () => {
-          if (!signal.aborted) { source = undefined; listen() }
+          if (!signal.aborted && !disposed && seq === ttsSeq) {
+            source = undefined
+            listen(seq)
+          }
         }
         setStatus('Speaking')
         source.start()
       } catch {
-        if (signal.aborted || disposed) return
+        if (signal.aborted || disposed || seq !== ttsSeq) return
         browserVoice = true
         setStatus('Speaking')
         speak(text, { volume, lang: language, onEnd: () => {
-          if (signal.aborted || disposed) return
+          if (signal.aborted || disposed || seq !== ttsSeq) return
           browserVoice = false
-          listen()
+          listen(seq)
         } })
       }
     }
@@ -410,35 +448,49 @@ export function RoutiqAssist(props: Props) {
       onFinal: text => {
         if (disposed) return
         const speaking = source !== undefined || browserVoice || Date.now() - spokenUntil < 1500
-        const answered = choice && text.split(/\s+/).length <= 4 && !/^or\b/i.test(text) && languageAnswer(text)
-        if (text && speaking && !answered && isEcho(text, last)) {
+        voiceDiag('turn:transcript_received', {
+          chars: text.length,
+          ttsActive: speaking,
+          source: 'sarvam',
+        })
+        if (!text) {
+          voiceDiag('turn:transcript_rejected', { reason: 'empty_transcript' })
           setHeard(finalTranscript)
-          releasePlayback()
           return
         }
-        if (text) interrupt()
-        releasePlayback()
-        if (text) void respond(text)
-        else setHeard(finalTranscript)
+        const answered = choice && text.split(/\s+/).length <= 4 && !/^or\b/i.test(text) && languageAnswer(text)
+        if (speaking && !answered && isEcho(text, last)) {
+          voiceDiag('turn:transcript_rejected', { reason: 'tts_echo', chars: text.length })
+          setHeard(finalTranscript)
+          return
+        }
+        voiceDiag('turn:transcript_accepted', { chars: text.length })
+        void respond(text)
       },
-      onTranscriptionError: () => {
+      onTranscriptionError: (info?: SttErrorInfo) => {
         if (disposed) return
-        releasePlayback()
-        setHeard('Couldn’t transcribe that. Please try again.')
+        voiceDiag('turn:transcript_rejected', {
+          reason: info?.category ?? 'provider_error',
+          httpStatus: info?.httpStatus ?? 0,
+        })
+        setHeard(info?.userMessage ?? 'Speech transcription failed. Please try again.')
+        if (source === undefined && !browserVoice) {
+          mic.resume()
+          setStatus('Listening')
+          resetTimer()
+        }
       },
       onEvent(event) {
         if (disposed) return
         if (event.kind === 'speechstart') {
-          // VAD can trigger on road noise. Pause audible output immediately,
-          // but keep in-flight searches until STT confirms an interruption.
-          speechCheck = new Promise<void>(resolve => { resumePlayback = resolve })
-          if (source) void output.suspend().catch(() => {})
+          voiceDiag('turn:speech_start', { ttsActive: source !== undefined || browserVoice })
           setHeard('…')
         }
         if (event.kind === 'error') disconnect(event.error === 'not-allowed'
           ? 'Allow microphone access to talk to Routiq.' : event.error || 'Microphone unavailable.')
       },
     })
+    voiceDiag('assist:session_activated', { language, hasCommand: Boolean(opening.current) })
     resetTimer()
     void mic.start().then(ok => {
       if (disposed) return
@@ -446,12 +498,12 @@ export function RoutiqAssist(props: Props) {
       void session.connect()
       ask.current = text => {
         interrupt()
-        releasePlayback()
+        mic.resume()
         void respond(text)
       }
       choose.current = next => {
         interrupt()
-        releasePlayback()
+        mic.resume()
         talkIn(next)
       }
       const first = opening.current
@@ -471,7 +523,7 @@ export function RoutiqAssist(props: Props) {
       ask.current = () => {}
       choose.current = () => {}
       setChoosing(false)
-      resumePlayback?.()
+      clearTtsTimers()
       clearTimeout(idle)
       interrupt()
       mic.stop()
