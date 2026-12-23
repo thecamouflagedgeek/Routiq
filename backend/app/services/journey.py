@@ -51,6 +51,24 @@ ORIGINAL_MISSING_REPLY = (
     "I don't have your original destination saved, so I can't resume the original journey. "
     "Tell me where you originally wanted to go — I won't guess."
 )
+SAFE_STOP_CONFIRMATION_REQUIRED_REPLY = (
+    "Please confirm you are safely stopped before I start navigation. "
+    "Say 'I've pulled over' when you are safe."
+)
+
+
+def _medical_safety_locked(state: JourneyState) -> bool:
+    """Navigation is locked while a dizziness disclosure awaits an explicit
+    safe-stop confirmation. GPS alone never unlocks it."""
+    return bool(
+        not state.safe_stop_confirmed
+        and state.medical_safety_state
+        in (
+            "dizziness_detected",
+            "safety_instructions_issued",
+            "awaiting_safe_stop_confirmation",
+        )
+    )
 
 
 def _utcnow() -> str:
@@ -243,6 +261,26 @@ class JourneyService:
             state.active_route = fresh
 
     # --------------------------------------------------------------- selection
+    async def preview_route_to(
+        self,
+        place: PlaceResult,
+        current: Optional[Point],
+        route_calculator: Optional[RouteCalculator] = None,
+    ) -> Optional[RouteResponse]:
+        """Calculate a route preview without mutating navigation state.
+
+        Used after the driver has confirmed they are safely stopped. The
+        preview is offered for selection; it never installs a temporary stop,
+        never changes the active route and never touches the original journey.
+        """
+        calc = route_calculator or self.route_calculator
+        if current is None or place.lat is None or place.lon is None:
+            return None
+        try:
+            return await calc(current, (float(place.lat), float(place.lon)))
+        except Exception:  # noqa: BLE001 — a failed preview never invents data
+            return None
+
     async def select_place(
         self,
         state: JourneyState,
@@ -256,6 +294,13 @@ class JourneyService:
         Only the temporary block changes; the original journey is preserved.
         """
         calc = route_calculator or self.route_calculator
+        if _medical_safety_locked(state):
+            return self._response(
+                "none",
+                SAFE_STOP_CONFIRMATION_REQUIRED_REPLY,
+                state,
+                error_code="safe_stop_confirmation_required",
+            )
         if current is None:
             return self._response("none", GPS_UNAVAILABLE_REPLY, state, error_code="gps_unavailable")
         if place.lat is None or place.lon is None:

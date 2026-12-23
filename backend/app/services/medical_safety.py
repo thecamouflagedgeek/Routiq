@@ -17,6 +17,61 @@ from app.services.http import Log
 
 HOSPITAL_QUERY = "hospital emergency department"
 
+# The exact first safety instruction for a dizziness disclosure. The driver
+# must confirm they are safely stopped before any route can be activated.
+DIZZINESS_PULL_OVER_INSTRUCTION = (
+    "Please slow down carefully, pull over somewhere safe and legal, and stop driving. "
+    "I'll help you find medical assistance."
+)
+SAFE_STOP_CONFIRMATION_PROMPT = (
+    "When you are safely stopped, tell me, for example: 'I've pulled over.'"
+)
+
+_HINDI_PULL_OVER_INSTRUCTION = (
+    "कृपया रफ्तार धीरे करें, सड़क के किनारे सुरक्षित और कानूनी जगह पर गाड़ी रोकें "
+    "और गाड़ी चलाना बंद करें। मैं आपको चिकित्सा सहायता ढूँढने में मदद करूँगा।"
+)
+_HINDI_SAFE_STOP_PROMPT = (
+    "सुरक्षित रुकने के बाद मुझे बताएं, जैसे: 'मैंने गाड़ी रोक दी है।'"
+)
+
+# Explicit state machine events and states (kept in sync with models.py).
+MEDICAL_SAFETY_TRANSITIONS: dict[tuple[str, str], str] = {
+    ("none", "dizziness"): "dizziness_detected",
+    ("dizziness_detected", "instructions_issued"): "safety_instructions_issued",
+    ("safety_instructions_issued", "await_confirmation"): "awaiting_safe_stop_confirmation",
+    ("dizziness_detected", "await_confirmation"): "awaiting_safe_stop_confirmation",
+    ("awaiting_safe_stop_confirmation", "safe_stop_confirmed"): "safely_stopped",
+    ("safely_stopped", "hospital_results"): "hospital_results_available",
+    ("safely_stopped", "route_ready"): "hospital_route_ready",
+    ("hospital_results_available", "route_ready"): "hospital_route_ready",
+}
+
+
+def next_medical_safety_state(current: str, event: str) -> str:
+    """Advance the explicit medical-safety state machine.
+
+    Unknown or out-of-order events leave the current state unchanged. Emergency
+    always wins. Navigation is only unlocked by hospital_route_ready together
+    with safe_stop_confirmed.
+    """
+    if event == "emergency":
+        return "emergency_required"
+    return MEDICAL_SAFETY_TRANSITIONS.get((current, event), current)
+
+
+def medical_safety_navigation_unlocked(state: Any) -> bool:
+    """True only after explicit safe-stop confirmation and a ready preview."""
+    return bool(
+        state is not None
+        and getattr(state, "safe_stop_confirmed", False)
+        and getattr(state, "medical_safety_state", "none") == "hospital_route_ready"
+    )
+
+
+def _is_hi(language: str | None) -> bool:
+    return (language or "").lower().startswith("hi")
+
 _MEDICAL_RE = re.compile(
     r"\b(?:hospital|hospitals|medical\s+(?:college|cent(?:er|re)|institute)|"
     r"trauma\s+cent(?:er|re)|emergency\s+(?:room|department|hospital|care|services?)|"
@@ -190,18 +245,57 @@ def describe_hospital(result: PlaceResult, index: int | None = None) -> str:
 
 
 def medical_safety_base_reply(language: str | None = None) -> str:
-    if (language or "").lower().startswith("hi"):
+    if _is_hi(language):
+        return _HINDI_PULL_OVER_INSTRUCTION
+    return DIZZINESS_PULL_OVER_INSTRUCTION
+
+
+def safe_stop_confirmation_prompt(language: str | None = None) -> str:
+    if _is_hi(language):
+        return _HINDI_SAFE_STOP_PROMPT
+    return SAFE_STOP_CONFIRMATION_PROMPT
+
+
+def dizziness_safety_reply(language: str | None = None) -> str:
+    """The immediate dizziness response: pull-over instruction + confirm ask."""
+    return f"{medical_safety_base_reply(language)} {safe_stop_confirmation_prompt(language)}"
+
+
+def awaiting_safe_stop_reminder(language: str | None = None) -> str:
+    """Spoken while the gate is closed; unrelated turns cannot bypass it."""
+    if _is_hi(language):
         return (
-            "मुझे खेद है कि आपको चक्कर आ रहा है। कृपया रफ्तार धीरे करें, "
-            "सबसे नजदीकी सुरक्षित और कानूनी जगह पर गाड़ी रोकें और गाड़ी चलाना बंद करें। "
-            "सुरक्षित रुकने के बाद हैजर्ड लाइट चालू करें। मैं नजदीकी अस्पताल ढूँढने में मदद करूँगा। "
-            "अगर लक्षण बिगड़ें या आप बहुत अस्वस्थ महसूस करें, तो 112 पर कॉल करें या मुझसे आपातकालीन मदद माँगें।"
+            "कृपया पहले पुष्टि करें कि आपने गाड़ी सुरक्षित रोक दी है। "
+            "जब आप सुरक्षित हों तो कहें: 'मैंने गाड़ी रोक दी है।'"
         )
     return (
-        "I'm sorry you're feeling dizzy. Please slow down safely, pull over at the nearest safe and legal place, "
-        "and stop driving. Turn on your hazard warning lights once you are safely stopped. "
-        "I'll help you find the nearest hospital. If symptoms get worse or you feel very unwell, "
-        "call 112 or ask me for emergency help."
+        "Please confirm you are safely stopped before I start navigation or search for other places. "
+        "Say 'I've pulled over' when you are safe."
+    )
+
+
+def safe_stop_acknowledgement(language: str | None = None) -> str:
+    if _is_hi(language):
+        return (
+            "धन्यवाद कि आपने पुष्टि की कि आप सुरक्षित रूप से रुक गए हैं। "
+            "अगर आपकी गाड़ी ट्रैफिक रोक रही है, तो हैजर्ड लाइट चालू करें।"
+        )
+    return (
+        "Thank you for confirming you are safely stopped. "
+        "If your vehicle is blocking traffic, switch on your hazard warning lights."
+    )
+
+
+def passenger_assistance_offer(language: str | None = None) -> str:
+    """Never force a symptomatic driver to drive themselves."""
+    if _is_hi(language):
+        return (
+            "अगर आप खुद गाड़ी चलाने के लिए ठीक महसूस नहीं करते, तो किसी यात्री या "
+            "आसपास किसी से मदद माँगें। असुरक्षित महसूस हो तो खुद गाड़ी न चलाएँ।"
+        )
+    return (
+        "If you feel too unwell to drive yourself, ask a passenger or someone nearby to drive you "
+        "or call for help. Do not drive yourself if you feel unsafe."
     )
 
 
@@ -236,38 +330,101 @@ def hospital_summary_reply(
     route_distance_km: float | None = None,
     route_duration_min: float | None = None,
     route_failed: bool = False,
+    awaiting_safe_stop_confirmation: bool = False,
 ) -> str:
-    hi = (language or "").lower().startswith("hi")
+    """Honest summary of verified hospitals.
+
+    While the driver is still dizzy / driving (`awaiting_safe_stop_confirmation`)
+    this only presents verified hospital information: it never presents an
+    active route and never tells the driver to drive there. Once safely stopped
+    and a preview route exists, the route is offered for the driver to choose.
+    """
+    hi = _is_hi(language)
     if not results:
         return search_failure_reply(language)
     lines = [describe_hospital(result, index if index < 3 else None) for index, result in enumerate(results[:3])]
     nearest = results[0]
-    if hi:
-        parts = ["मुझे ये पुष्ट अस्पताल विकल्प मिले: " + " ".join(lines)]
-        if route_distance_km is not None and route_duration_min is not None:
-            parts.append(
-                f"आपकी मौजूदा लोकेशन से {nearest.title} तक रास्ता तैयार है: लगभग "
-                f"{route_distance_km:g} किलोमीटर, {route_duration_min:g} मिनट। "
-                "अगर आप खुद सुरक्षित महसूस करें तभी गाड़ी चलाएँ, वरना 112 पर कॉल करें।"
+    lead = "मुझे ये पुष्ट अस्पताल विकल्प मिले: " if hi else "These are the verified hospitals I found: "
+    passenger = passenger_assistance_offer(language)
+
+    if awaiting_safe_stop_confirmation:
+        if hi:
+            return " ".join(
+                [
+                    lead + " ".join(lines),
+                    "मैंने नेविगेशन शुरू नहीं किया है और जब तक आप चक्कर महसूस कर रहे हैं तब तक "
+                    "रास्ता शुरू नहीं करूँगा। पहले पुष्टि करें कि आपने गाड़ी सुरक्षित रोक दी है।",
+                    passenger,
+                    "आपका मूल गंतव्य सुरक्षित रहेगा। ज़रूरत हो तो 112 पर कॉल करें।",
+                ]
             )
-        elif route_failed:
-            parts.append(
-                f"अभी {nearest.title} तक का रास्ता नहीं बन सका, लेकिन आपका मूल गंतव्य सुरक्षित है। "
-                "जरूरत हो तो 112 पर कॉल करें।"
-            )
-        parts.append("दूसरा अस्पताल चुनने के लिए नाम या नंबर बोलें। आपका मूल गंतव्य सुरक्षित रहेगा।")
-        return " ".join(parts)
-    parts = ["These are the verified hospitals I found: " + " ".join(lines)]
+        return " ".join(
+            [
+                lead + " ".join(lines),
+                "I have not started navigation and will not start it while you are still driving and "
+                "feeling dizzy. Confirm you are safely stopped first.",
+                passenger,
+                "Your original destination stays saved. Call 112 if you need urgent help.",
+            ]
+        )
+
     if route_distance_km is not None and route_duration_min is not None:
-        parts.append(
-            f"I've prepared a route from your current location to {nearest.title}: about "
-            f"{route_distance_km:g} km, roughly {route_duration_min:g} minutes. "
-            "Only drive yourself if you feel safe; otherwise call 112."
+        if hi:
+            return " ".join(
+                [
+                    lead + " ".join(lines),
+                    f"आपकी मौजूदा लोकेशन से {nearest.title} तक रास्ता तैयार है: लगभग "
+                    f"{route_distance_km:g} किलोमीटर, {route_duration_min:g} मिनट। "
+                    "रास्ता शुरू करने के लिए अस्पताल का नाम या नंबर चुनें, या रुककर किसी से मदद माँगें।",
+                    passenger,
+                    "दूसरा अस्पताल चुनने के लिए नाम या नंबर बोलें। आपका मूल गंतव्य सुरक्षित रहेगा।",
+                ]
+            )
+        return " ".join(
+            [
+                lead + " ".join(lines),
+                f"A route from your current location to {nearest.title} is ready: about "
+                f"{route_distance_km:g} km, roughly {route_duration_min:g} minutes. "
+                "Choose the hospital by name or number to start navigation, or stay stopped and ask someone nearby for help.",
+                passenger,
+                "Say the name or number to choose another hospital. Your original destination stays saved. Call 112 if you need urgent help.",
+            ]
         )
-    elif route_failed:
-        parts.append(
-            f"I couldn't calculate the route to {nearest.title} right now, but your original journey is unchanged. "
-            "Please call 112 if you need urgent help."
+
+    if route_failed:
+        if hi:
+            return " ".join(
+                [
+                    lead + " ".join(lines),
+                    f"अभी {nearest.title} तक का रास्ता नहीं बन सका, लेकिन आपका मूल गंतव्य सुरक्षित है।",
+                    passenger,
+                    "दूसरा अस्पताल चुन सकते हैं। जरूरत हो तो 112 पर कॉल करें।",
+                ]
+            )
+        return " ".join(
+            [
+                lead + " ".join(lines),
+                f"I couldn't calculate the route to {nearest.title} right now, but your original journey is unchanged.",
+                passenger,
+                "You can choose another hospital. Call 112 if you need urgent help.",
+            ]
         )
-    parts.append("Say the name or number to choose another hospital. Your original destination stays saved.")
-    return " ".join(parts)
+
+    # Safely stopped with verified hospitals, but no valid current GPS for a route.
+    if hi:
+        return " ".join(
+            [
+                lead + " ".join(lines),
+                "रास्ता तैयार करने के लिए मेरे पास ताज़ा और भरोसेमंद GPS लोकेशन नहीं है।",
+                passenger,
+                "आपका मूल गंतव्य सुरक्षित रहेगा। ज़रूरत हो तो 112 पर कॉल करें।",
+            ]
+        )
+    return " ".join(
+        [
+            lead + " ".join(lines),
+            "I need a valid current GPS location to prepare a route.",
+            passenger,
+            "Your original destination stays saved. Call 112 if you need urgent help.",
+        ]
+    )
