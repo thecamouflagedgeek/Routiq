@@ -5,8 +5,14 @@ driver says "I think I'm falling asleep" or "I've crashed", those MUST map to
 FATIGUE_DISCLOSURE / EMERGENCY regardless of what a model proposes.
 
 Priority order (highest wins):
-    EMERGENCY > FATIGUE_DISCLOSURE > ROUTE_REQUEST > SAFETY_QUERY
-    > MUSIC_REQUEST > LANGUAGE_SWITCH > PLACE_SEARCH > GENERAL_CONVERSATION
+    EMERGENCY > MEDICAL_SAFETY > FATIGUE_DISCLOSURE > ROUTE_REQUEST > SAFETY_QUERY
+    > MUSIC_REQUEST > LANGUAGE_SWITCH > PLACE_SEARCH > COMPANIONSHIP > GENERAL_CONVERSATION
+
+Severe medical symptoms and explicit requests for emergency help are EMERGENCY.
+Dizziness or another non-severe medical concern is MEDICAL_SAFETY (hospital
+discovery, never a cafe/rest-stop search). Ordinary drowsiness stays
+FATIGUE_DISCLOSURE. Negated or hypothetical sentences ("I'm not dizzy",
+"what if I felt dizzy?") are not treated as disclosures.
 
 The Groq model proposes a semantic intent; this module overrides it when a
 deterministic safety pattern matches, and provides the fallback when the
@@ -17,19 +23,74 @@ from __future__ import annotations
 import re
 
 # ── EMERGENCY ──────────────────────────────────────────────────────────────
-EMERGENCY_PATTERNS = [
+# Highest priority: crashes, severe medical symptoms and explicit requests to
+# contact somebody / emergency services. These interrupt ordinary conversation.
+SEVERE_EMERGENCY_PATTERNS = [
     r"\bcrashe?d?\b",
     r"\baccident\b",
-    r"\bhelp\b",
-    r"\bemergency\b",
     r"\bambulance\b",
-    r"\b(bleeding|blood)\b",
+    r"\b(?:bleeding|blood)\b",
+    r"\b(?:chest\s+(?:pain|tightness|pressure)|heart\s+attack)\b",
+    r"\b(?:can'?t|cannot|can not|unable to|difficulty|trouble)\s+(?:breathe|breathing)\b",
+    r"\b(?:shortness of breath|not breathing|stopped breathing)\b",
+    r"\b(?:stroke|seizure|seizing|anaphylaxis|throat closing)\b",
+    r"\b(?:fainted|passed out|unconscious|not responding)\b",
+    r"\b(?:heavy|severe)\s+bleeding\b",
+    r"\b(?:coughing|vomiting)\s+blood\b",
+    r"\b(?:slurred speech|face drooping|numbness on one side|weakness on one side)\b",
+    r"\b(?:severe head injury|suicidal|want to die|overdose)\b",
+    r"\b(?:medical|health)\s+emergency\b",
+    r"\b(?:i(?:'m| am)?\s+having|this is|it'?s)\s+(?:a\s+)?emergency\b",
+    r"\bemergency\b",
+    r"\b(?:help|help me)\b.*\b(?:now|immediately|quick|emergency|urgent|somebody|someone|anybody)\b",
+    r"\b(?:i\s+need|need|please|call|get|send|contact)\b.*\bhelp\b",
+    r"\b(?:call|dial|phone|ring)\s+(?:112|100|108|911|999)\b",
+    r"\b(?:call|dial|phone|ring)\s+(?:for\s+help|an?\s+ambulance|the\s+ambulance|emergency)\b",
+    r"\b(?:contact|call|reach|notify|get|send)\s+(?:somebody|someone|anybody|anyone|help)\b",
+    r"\b(?:need|want|get)\s+(?:immediate|urgent|emergency)\s+(?:assistance|help)\b",
+    r"\b(?:urgent|serious)\b.*\b(?:help|problem)\b",
+    # Hindi / Hinglish
+    r"\b(?:help karo|madad karo|bachao)\b",
+    r"\b(?:accident ho gaya|accident ho gaya hai)\b",
+    r"\b(?:emergency hai|emergency help|turant madad)\b",
+    r"(?:सीने में दर्द|सांस नहीं|बेहोश|दौरा|खून बह)",
+    r"(?:आपातकालीन|इमरजेंसी).*(?:मदद|सहायता)|(?:मदद|सहायता).*(?:आपातकालीन|इमरजेंसी)",
+]
+
+# Emergency phrases that are still checked after MEDICAL_SAFETY so
+# "I'm dizzy and need a hospital now" stays a medical-safety hospital search.
+EMERGENCY_PATTERNS = [
     r"\b(medical|doctor|hospital)\b.*\b(need|now|quick)",
-    r"\b(urgent|serious)\b.*\b(help|problem)",
-    # Hindi
-    r"\b(help karo|madad karo|bachao)\b",
-    r"\b(accident ho gaya|accident ho gaya hai)\b",
-    r"\b(emergency hai)\b",
+    r"\b(?:urgent|serious)\b.*\b(?:help|problem)\b",
+    r"\b(?:emergency|ambulance)\b",
+]
+
+# ── MEDICAL_SAFETY (dizziness / non-severe medical concern) ───────────────
+MEDICAL_SAFETY_PATTERNS = [
+    r"\b(?:i(?:'m| am| feel| am feeling|'m feeling)|feeling)\s+(?:really\s+|so\s+|very\s+|a little\s+|a bit\s+|kind of\s+|quite\s+)*(?:dizzy|light-?headed|woozy|vertiginous)\b",
+    r"\b(?:i(?:'m| am)?\s*(?:having|feeling))\s+(?:a\s+)?(?:dizzy|dizziness|vertigo)\b",
+    r"\b(?:dizzy|dizziness|vertigo|light-?headed|woozy)\b",
+    r"\b(?:mujhe|mujhko)\s+(?:chakkar|chakar|dizzy)\s*(?:aa|a)?\s*(?:raha|rahi)?\b",
+    r"मुझे\s*(?:चक्कर|चकर)\s*(?:आ|आने)?\s*(?:रहा|रही)?",
+    r"(?:चक्कर|चकर)\s*आ\s*रहा",
+    r"\b(?:feeling|i feel|i am|i'm)\s+(?:very\s+)?(?:unwell|sick|ill)\b",
+]
+
+# ── COMPANIONSHIP (talk more / facts / stories / questions / topics) ──────
+COMPANIONSHIP_PATTERNS = [
+    r"\b(?:talk|chat)\b.*\b(?:to me|with me|more|a bit|a little|something|anything)\b",
+    r"\b(?:tell|share|give)\b.*\b(?:something|anything|some|a|fun)\b.*\b(?:interesting|fact|facts|story|stories|trivia|joke)\b",
+    r"\b(?:tell|share|give)\b.*\b(?:a\s+)?(?:short\s+)?(?:story|tale|kahani)\b",
+    r"\bfun\s+facts?\b",
+    r"\bask me\b.*\b(?:something|anything|a question|interesting)\b",
+    r"\b(?:let'?s|i want to|i'd like to|can we)\s+(?:talk|chat)\s+about\b",
+    r"\b(?:talk|tell me)\s+about\s+(?:space|technology|tech|science|history|animals|ocean|food|india|cricket|movies|music|travel|sports|nature|the world|anything)\b",
+    r"\b(?:tell|say)\s+(?:me\s+)?something\s+about\s+(?:space|technology|tech|science|history|animals|ocean|food|india|cricket|movies|music|travel|sports|nature|the world|anything)\b",
+    r"\bkeep me company\b",
+    r"\b(?:tell|say)\s+(?:me\s+)?something\s+(?:interesting|new|fun)\b",
+    r"\b(?:know|share)\s+(?:any\s+)?fun\s+facts?\b",
+    r"\b(?:tell|say|share|give)\s+(?:me\s+)?(?:another|one more|more)\b",
+    r"\b(?:tell me more|what else|anything else|another one|keep going)\b",
 ]
 
 # ── FATIGUE_DISCLOSURE ────────────────────────────────────────────────────
@@ -247,9 +308,41 @@ LANGUAGE_ALIASES: dict[str, str] = {
 }
 
 
+_HYPOTHETICAL_RE = re.compile(
+    r"\b(?:what if|if (?:i|you|someone|somebody|a driver|we) (?:feel|feels|were|was|am|is|get|gets|had|have)|"
+    r"suppose|supposing|imagine|hypothetically|for example)\b",
+    re.I,
+)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|without|nahi|nahin|nai|mat)\b|\b\w+n't\b|नहीं|नही|मत|बिना",
+    re.I,
+)
+_CONTRAST_RE = re.compile(r"\b(?:but|however|though|although|yet)\b", re.I)
+
+
 def _any(patterns: list[str], text: str) -> bool:
     lowered = text.lower()
     return any(re.search(p, lowered) for p in patterns)
+
+
+def _guarded_match(patterns: list[str], text: str) -> bool:
+    """Match a disclosure pattern without treating negated or hypothetical
+    sentences as real disclosures ("I'm not dizzy", "what if I felt dizzy?")."""
+    for sentence in re.split(r"[.!?।;]+", text or ""):
+        sentence = sentence.strip()
+        if not sentence or _HYPOTHETICAL_RE.search(sentence):
+            continue
+        for pattern in patterns:
+            for match in re.finditer(pattern, sentence, re.I):
+                prefix = sentence[: match.start()]
+                # Negation only applies inside the same clause; "I'm not
+                # sleepy but I crashed" is still an emergency.
+                prefix = _CONTRAST_RE.split(prefix)[-1]
+                local = " ".join(prefix.split()[-4:])
+                if _NEGATION_RE.search(local):
+                    continue
+                return True
+    return False
 
 
 def target_language_for(text: str) -> str | None:
@@ -269,18 +362,49 @@ def fatigue_severity(text: str) -> str | None:
 
     Returns "severe" for sleepy / unable to concentrate / falling asleep,
     "tired" for a milder "starting to feel tired" disclosure, and None when
-    no fatigue phrase is present.
+    no fatigue phrase is present. Negated or hypothetical sentences return None.
     """
     if not text or not text.strip():
         return None
     t = text.strip()
-    if _any(SEVERE_FATIGUE_PATTERNS, t):
+    if _guarded_match(SEVERE_FATIGUE_PATTERNS, t):
         return "severe"
-    if _any(SIGNIFICANT_FATIGUE_PATTERNS, t):
+    if _guarded_match(SIGNIFICANT_FATIGUE_PATTERNS, t):
         return "significant"
-    if _any(FATIGUE_PATTERNS, t):
+    if _guarded_match(FATIGUE_PATTERNS, t):
         return "tired"
     return None
+
+
+def is_medical_safety(text: str) -> bool:
+    """True for a dizziness / non-severe medical disclosure."""
+    if not text or not text.strip():
+        return False
+    return _guarded_match(MEDICAL_SAFETY_PATTERNS, text.strip())
+
+
+def is_severe_emergency(text: str) -> bool:
+    if not text or not text.strip():
+        return False
+    return _guarded_match(SEVERE_EMERGENCY_PATTERNS, text.strip())
+
+
+def is_hindi_emergency(text: str) -> bool:
+    return bool(
+        text
+        and re.search(
+            r"(?:आपातकालीन|इमरजेंसी).*(?:मदद|सहायता)|(?:मदद|सहायता).*(?:आपातकालीन|इमरजेंसी)",
+            text,
+        )
+    )
+
+
+def is_companionship_request(text: str) -> bool:
+    """True for an explicit request to talk more, share a fact/story or discuss
+    a topic. Ordinary chit-chat is still GENERAL_CONVERSATION."""
+    if not text or not text.strip():
+        return False
+    return _any(COMPANIONSHIP_PATTERNS, text.strip())
 
 
 def is_destination_query(text: str) -> bool:
@@ -292,16 +416,22 @@ def is_destination_query(text: str) -> bool:
 
 def classify_intent(text: str) -> str:
     """Deterministic classification — the safety backstop. Priority order:
-    EMERGENCY > FATIGUE_DISCLOSURE > ROUTE_REQUEST > SAFETY_QUERY >
-    MUSIC_REQUEST > LANGUAGE_SWITCH > RESUME_JOURNEY > CANCEL_STOP >
-    DESTINATION_CHANGE > PLACE_SELECTION > PLACE_SEARCH > DESTINATION_QUERY >
-    GENERAL_CONVERSATION."""
+    EMERGENCY > MEDICAL_SAFETY > FATIGUE_DISCLOSURE > ROUTE_REQUEST >
+    SAFETY_QUERY > MUSIC_REQUEST > LANGUAGE_SWITCH > RESUME_JOURNEY >
+    CANCEL_STOP > DESTINATION_CHANGE > PLACE_SELECTION > PLACE_SEARCH >
+    STOP_HERE > DESTINATION_QUERY > COMPANIONSHIP > GENERAL_CONVERSATION."""
     if not text or not text.strip():
         return "GENERAL_CONVERSATION"
     t = text.strip()
-    if _any(EMERGENCY_PATTERNS, t):
+    # Severe medical symptoms and explicit calls for help always win.
+    if _guarded_match(SEVERE_EMERGENCY_PATTERNS, t):
         return "EMERGENCY"
-    if _any(FATIGUE_PATTERNS, t):
+    # Dizziness is a medical-safety response, never a cafe/rest-stop search.
+    if _guarded_match(MEDICAL_SAFETY_PATTERNS, t):
+        return "MEDICAL_SAFETY"
+    if _guarded_match(EMERGENCY_PATTERNS, t):
+        return "EMERGENCY"
+    if _guarded_match(FATIGUE_PATTERNS, t):
         return "FATIGUE_DISCLOSURE"
     if _any(ROUTE_PATTERNS, t):
         return "ROUTE_REQUEST"
@@ -325,6 +455,8 @@ def classify_intent(text: str) -> str:
         return "STOP_HERE"
     if is_destination_query(t):
         return "DESTINATION_QUERY"
+    if _any(COMPANIONSHIP_PATTERNS, t):
+        return "COMPANIONSHIP"
     return "GENERAL_CONVERSATION"
 
 
@@ -383,6 +515,7 @@ def merge_intent(model_intent: str | None, text: str) -> str:
         return deterministic
     if model_intent and model_intent in {
         "EMERGENCY",
+        "MEDICAL_SAFETY",
         "FATIGUE_DISCLOSURE",
         "SAFETY_QUERY",
         "ROUTE_REQUEST",
@@ -395,6 +528,7 @@ def merge_intent(model_intent: str | None, text: str) -> str:
         "STOP_HERE",
         "DESTINATION_CHANGE",
         "DESTINATION_QUERY",
+        "COMPANIONSHIP",
         "GENERAL_CONVERSATION",
     }:
         return model_intent

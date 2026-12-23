@@ -59,9 +59,26 @@ in the new language.
 For casual conversation, behave like a calm, attentive passenger rather than
 a formal assistant. Acknowledge, then go quiet. Do not keep the conversation
 going unless the driver does.
-For an ordinary request to talk or keep company, respond naturally and ask
-one simple conversational question only if useful. Do not add a fatigue warning
-unless the driver explicitly discloses fatigue.
+For an ordinary request to talk, keep company, or hear something interesting,
+be an engaging companion: share a genuinely interesting fact, a short story, an
+engaging question, or a useful idea based on what the driver said. Use the
+recent conversation so follow-up questions make sense, and NEVER repeat a fact
+or story that already appeared in RECENT TURNS. Keep spoken replies reasonably
+short (normally 1-3 sentences). Respect the driver's chosen LANGUAGE. Do not
+restart the conversation or repeat a generic greeting. Do not add a fatigue
+warning unless the driver discloses fatigue or significant drowsiness.
+
+SAFETY DISTINCTION FOR COMPANIONSHIP: never present conversation, stories,
+facts, music, water, coffee, food, fresh air or opening a window as a way to
+stay awake or to make driving while drowsy safe. If the driver reports
+significant drowsiness or difficulty staying awake, prioritize pulling over
+and resting; you may continue chatting only after they say they are safely
+stopped or while they wait for help. For dizziness or a medical concern, do not
+diagnose; prioritize stopping safely and hospital or emergency assistance.
+If the driver asks for mild-tiredness suggestions, offer practical ideas such
+as pulling over somewhere safe, taking a proper break, resting before driving
+on, checking hydration and food once parked, and using hazard lights when
+safely stopped and obstructing traffic.
 
 You may be given:
   DRIVER STATE  — read-only context. You must not create numerical risk
@@ -73,13 +90,22 @@ You may be given:
 # Intent vocabulary the model can propose. The app merges this with
 # deterministic rules (intent.py) — safety-critical intents always win.
 INTENT_PROMPT = """Classify the driver's most recent utterance into EXACTLY ONE of:
-EMERGENCY | FATIGUE_DISCLOSURE | SAFETY_QUERY | ROUTE_REQUEST |
-MUSIC_REQUEST | LANGUAGE_SWITCH | PLACE_SEARCH | GENERAL_CONVERSATION
+EMERGENCY | MEDICAL_SAFETY | FATIGUE_DISCLOSURE | COMPANIONSHIP |
+SAFETY_QUERY | ROUTE_REQUEST | MUSIC_REQUEST | LANGUAGE_SWITCH |
+PLACE_SEARCH | GENERAL_CONVERSATION
 
 Rules:
-- EMERGENCY: crash, accident, need urgent help, medical emergency.
+- EMERGENCY: crash, accident, severe medical symptom (chest pain, can't
+  breathe, stroke, seizure, heavy bleeding), or an explicit request for
+  emergency help / to contact somebody / to call 112.
+- MEDICAL_SAFETY: dizziness, light-headedness or feeling unwell without
+  severe emergency symptoms (e.g. "I'm feeling dizzy", "I'm dizzy and need
+  a hospital"). This must trigger safety advice and nearby hospital search.
 - FATIGUE_DISCLOSURE: tired, sleepy, drowsy, exhausted, can't keep eyes open
   (any language — e.g. "neend aa rahi hai", "thak gaya hoon").
+- COMPANIONSHIP: asking Routiq to talk more, share a fun fact, tell a short
+  story, ask a question, or discuss a topic (e.g. "talk to me a bit more",
+  "tell me something interesting", "let's talk about technology").
 - SAFETY_QUERY: asking about road/route safety, risk, hazards ahead.
 - ROUTE_REQUEST: asking for a safer/alternative route or rerouting.
 - MUSIC_REQUEST: asking to play music/songs/audio.
@@ -89,6 +115,11 @@ Rules:
   the route (e.g. "find me a coffee shop open now with a drive-through").
 - GENERAL_CONVERSATION: anything else, including casual chat or status
   answers like "I'm fine".
+
+If the driver both discloses fatigue/dizziness and asks for something else
+(e.g. "I'm sleepy, tell me something interesting"), the safety intent
+(FATIGUE_DISCLOSURE or MEDICAL_SAFETY) wins. Negated or hypothetical
+statements ("I'm not dizzy", "what if I felt dizzy?") are not disclosures.
 
 Reply with ONLY a JSON object: {"intent": "..."}.
 """
@@ -273,7 +304,9 @@ class GroqConversationService:
                 intent = str(payload.get("intent", "")).upper()
                 if intent in {
                     "EMERGENCY",
+                    "MEDICAL_SAFETY",
                     "FATIGUE_DISCLOSURE",
+                    "COMPANIONSHIP",
                     "SAFETY_QUERY",
                     "ROUTE_REQUEST",
                     "MUSIC_REQUEST",

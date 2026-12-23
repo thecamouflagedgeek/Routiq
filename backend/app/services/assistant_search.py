@@ -358,7 +358,14 @@ _CATEGORY_TYPES: dict[str, set[str]] = {
     "petrol pump": {"gas station", "petrol station", "fuel station"},
     "charging station": {"electric vehicle charging station", "charging station"},
     "pharmacy": {"pharmacy", "drug store", "medical store"},
-    "hospital": {"hospital", "medical clinic"},
+    "hospital": {
+        "hospital",
+        "emergency room",
+        "emergency department",
+        "trauma center",
+        "medical center",
+        "medical clinic",
+    },
     "atm": {"atm"},
     "hotel": {"hotel", "motel", "lodging", "resort hotel"},
     "parking": {"parking lot", "parking garage"},
@@ -458,6 +465,7 @@ def rank_results(
                 route_detour_km=detour_km,
                 relevance_score=round(score, 3),
                 notes=notes,
+                emergency_confirmed=place.get("emergency_confirmed"),
             )
         )
 

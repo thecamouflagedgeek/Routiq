@@ -243,6 +243,54 @@ class JourneyService:
             state.active_route = fresh
 
     # --------------------------------------------------------------- selection
+    async def select_place(
+        self,
+        state: JourneyState,
+        place: PlaceResult,
+        current: Optional[Point],
+        route_calculator: Optional[RouteCalculator] = None,
+    ) -> JourneyUpdateResponse:
+        """Route to one already-verified place as a temporary stop.
+
+        Used by medical-safety hospital guidance and by spoken place selection.
+        Only the temporary block changes; the original journey is preserved.
+        """
+        calc = route_calculator or self.route_calculator
+        if current is None:
+            return self._response("none", GPS_UNAVAILABLE_REPLY, state, error_code="gps_unavailable")
+        if place.lat is None or place.lon is None:
+            return self._response(
+                "none",
+                "That place is missing its map coordinates, so I can't navigate there. "
+                "Please choose another place.",
+                state,
+                error_code="incomplete_coordinates",
+            )
+        route_response = await calc(current, (float(place.lat), float(place.lon)))
+        if route_response is None:
+            reply = ROUTE_FAILED_TEMP_REPLY
+            if state.temporary_destination is not None:
+                reply += (
+                    " I've kept your previous stop, "
+                    f"{short_place_name(state.temporary_destination.title)}, saved."
+                )
+            return self._response(
+                "none",
+                reply,
+                state,
+                error_code="route_calculation_failed",
+            )
+        self._install_temp(state, place, route_response)
+        state.pending_permanent_change = None
+        label = _original_label(state)
+        reply = (
+            f"Sure. I've updated your destination to "
+            f"{short_place_name(place.title)}. It's approximately "
+            f"{route_response.distance_km:g} km away. "
+            f"I've kept your original destination, {label}, saved."
+        )
+        return self._response("select_place", reply, state, route_response)
+
     async def select(
         self,
         state: JourneyState,
@@ -287,38 +335,7 @@ class JourneyService:
         outcome = resolve_place_selection(text, context)
         if outcome.status == "selected" and outcome.place is not None:
             place = PlaceResult(**outcome.place)
-            if place.lat is None or place.lon is None:
-                return self._response(
-                    "none",
-                    "That place is missing its map coordinates, so I can't navigate there. "
-                    "Please choose another place.",
-                    state,
-                    error_code="incomplete_coordinates",
-                )
-            route_response = await calc(current, (float(place.lat), float(place.lon)))
-            if route_response is None:
-                reply = ROUTE_FAILED_TEMP_REPLY
-                if state.temporary_destination is not None:
-                    reply += (
-                        " I've kept your previous stop, "
-                        f"{short_place_name(state.temporary_destination.title)}, saved."
-                    )
-                return self._response(
-                    "none",
-                    reply,
-                    state,
-                    error_code="route_calculation_failed",
-                )
-            self._install_temp(state, place, route_response)
-            state.pending_permanent_change = None
-            label = _original_label(state)
-            reply = (
-                f"Sure. I've updated your destination to "
-                f"{short_place_name(place.title)}. It's approximately "
-                f"{route_response.distance_km:g} km away. "
-                f"I've kept your original destination, {label}, saved."
-            )
-            return self._response("select_place", reply, state, route_response)
+            return await self.select_place(state, place, current, calc)
 
         if outcome.status == "incomplete_coordinates":
             return self._response("none", outcome.reply, state, error_code="incomplete_coordinates")

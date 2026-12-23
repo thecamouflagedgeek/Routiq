@@ -652,6 +652,10 @@ class PlaceResult(BaseModel):
     route_detour_km: Optional[float] = None  # approx. extra drive to stop
     relevance_score: float = 0.0
     notes: list[str] = Field(default_factory=list)
+    # Medical-safety fields. True only when the provider confirms emergency
+    # services; None means the provider did not say either way.
+    emergency_confirmed: Optional[bool] = None
+    eta_min: Optional[float] = None  # road ETA when a live matrix answered
 
 
 class AssistantSearchResponse(BaseModel):

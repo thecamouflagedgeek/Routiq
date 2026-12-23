@@ -95,9 +95,21 @@ from app.services.place_selection import (
     short_place_name,
 )
 from app.services.assistant_search import place_query_text, run_assistant_search
+from app.services.companion import (
+    companionship_fallback,
+    companionship_safety_reminder,
+    recent_unresolved_fatigue,
+)
+from app.services.medical_safety import (
+    hospital_summary_reply,
+    medical_safety_base_reply,
+    no_location_reply,
+    search_nearby_hospitals,
+)
 from app.services.intent import (
     classify_intent,
     fatigue_severity,
+    is_companionship_request,
     is_location_identification_request,
     is_place_search,
     is_cancel_stop,
@@ -625,6 +637,138 @@ def _journey_for_request(req: FatigueChatRequest) -> Optional[JourneyState]:
     return journeys.create(req.session_id)
 
 
+def _emergency_chat_response(
+    req: FatigueChatRequest,
+    intent: str,
+    language: str,
+    journey_state: Optional[JourneyState] = None,
+) -> FatigueChatResponse:
+    """Immediate emergency hand-off. The frontend owns the demo call state;
+    the backend never contacts emergency services itself."""
+    if (language or "").lower().startswith("hi"):
+        reply = "मैं समझ रहा हूँ। आपातकालीन सहायता शुरू कर रहा हूँ।"
+    else:
+        reply = "I understand. Activating emergency assistance."
+    return FatigueChatResponse(
+        reply=reply,
+        source="scripted",
+        intent=intent,
+        language=language,
+        action={
+            "type": "emergency",
+            "simulated_call": True,
+            "emergency_number": "112",
+        },
+        journey=journey_state,
+        journey_action="none",
+    )
+
+
+async def _medical_safety_chat(
+    req: FatigueChatRequest,
+    intent: str,
+    language: str,
+    driver_text: str,
+    journey_state: Optional[JourneyState],
+    current: Optional[tuple[float, float]],
+) -> FatigueChatResponse:
+    """Dizziness / non-severe medical disclosure.
+
+    Always gives immediate pull-over advice. Uses live GPS to find verified
+    hospitals through the existing SerpApi provider (never cafes/rest stops),
+    and routes to the nearest one as a temporary stop while preserving the
+    original journey. Without a valid GPS fix it asks for a location instead
+    of inventing hospitals.
+    """
+    base = medical_safety_base_reply(language)
+    action: dict = {"type": "medical_safety", "severity": "dizzy"}
+    if current is None:
+        action["search"] = {
+            "query": "hospitals",
+            "results": [],
+            "error_code": "location_unavailable",
+        }
+        return FatigueChatResponse(
+            reply=f"{base} {no_location_reply(language)}",
+            source="scripted",
+            intent=intent,
+            language=language,
+            action=action,
+            journey=journey_state,
+            journey_action="none",
+        )
+
+    try:
+        results, error_code = await search_nearby_hospitals(
+            current, language=language, limit=3
+        )
+    except Exception as exc:  # noqa: BLE001 — safety flow must never crash
+        Log.warn("medical_safety", f"hospital search error ({type(exc).__name__})")
+        results, error_code = [], "provider_error"
+    if not results:
+        action["search"] = {
+            "query": "hospitals",
+            "results": [],
+            "error_code": error_code or "no_results",
+        }
+        return FatigueChatResponse(
+            reply=f"{base} {hospital_summary_reply([], language=language)}",
+            source="scripted",
+            intent=intent,
+            language=language,
+            action=action,
+            journey=journey_state,
+            journey_action="none",
+        )
+
+    route_response: Optional[RouteResponse] = None
+    route_failed = False
+    journey_action = "none"
+    if journey_state is not None:
+        journey_state = journeys.apply_search(journey_state, results, "nearby hospitals")
+        nearest = results[0]
+        result = await journeys.select_place(journey_state, nearest, current)
+        journey_state = result.state
+        route_response = result.route_response
+        if route_response is not None:
+            journey_action = "select_place"
+        else:
+            route_failed = True
+        journeys.save(journey_state)
+
+    reply = " ".join(
+        part
+        for part in (
+            base,
+            hospital_summary_reply(
+                results,
+                language=language,
+                route_distance_km=route_response.distance_km if route_response else None,
+                route_duration_min=route_response.duration_min if route_response else None,
+                route_failed=route_failed,
+            ),
+        )
+        if part
+    )
+    action["search"] = {
+        "query": "hospitals",
+        "results": [r.model_dump() for r in results],
+        "nearest_hospital": results[0].model_dump(),
+        "error_code": None,
+    }
+    action["hospitals"] = [r.model_dump() for r in results]
+    return FatigueChatResponse(
+        reply=reply,
+        source="scripted",
+        intent=intent,
+        language=language,
+        action=action,
+        journey=journey_state,
+        journey_action=journey_action,
+        journey_route=route_response,
+    )
+
+
 def _journey_chat_response(
     result: JourneyUpdateResponse,
     req: FatigueChatRequest,
@@ -894,6 +1038,14 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                 arrival_notice = notice
                 journey_action = "arrival"
 
+        # Safety hand-offs interrupt ordinary journey/place processing.
+        if driver_text and intent == "EMERGENCY":
+            return _emergency_chat_response(req, intent, language, journey_state)
+        if driver_text and intent == "MEDICAL_SAFETY":
+            return await _medical_safety_chat(
+                req, intent, language, driver_text, journey_state, current
+            )
+
         if driver_text and journey_state is not None:
             pending_stop = journey_state.pending_stop_candidate
             if pending_stop is not None:
@@ -1048,6 +1200,14 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                 journeys.save(result.state)
                 return _journey_chat_response(result, req, intent, language)
 
+    # Safety hand-offs also work without a journey session.
+    if driver_text and intent == "EMERGENCY":
+        return _emergency_chat_response(req, intent, language, journey_state)
+    if driver_text and intent == "MEDICAL_SAFETY":
+        return await _medical_safety_chat(
+            req, intent, language, driver_text, journey_state, current
+        )
+
     history = req.messages[-12:] or []
     action: dict | None = None
 
@@ -1077,12 +1237,30 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             # and a search failure still gets a place-specific message.
             reply = ""
             source = "scripted"
+        elif intent == "COMPANIONSHIP" or (
+            intent == "GENERAL_CONVERSATION" and is_companionship_request(driver_text)
+        ):
+            # Engaging companionship: LLM first, deterministic facts/stories
+            # when unavailable. Recent unresolved drowsiness always wins.
+            if recent_unresolved_fatigue(history):
+                reply = companionship_safety_reminder(language)
+                source = "scripted"
+            else:
+                reply = await groq_service.generate_response(
+                    history, driver_state, req.road_context, language, "COMPANIONSHIP"
+                )
+                source = "groq" if reply else "scripted"
+                reply = reply or companionship_fallback(driver_text, history, language)
         else:
             reply = await groq_service.generate_response(
                 history, driver_state, req.road_context, language, intent
             )
             source = "groq" if reply else "scripted"
             reply = reply or scripted
+        # Never let ordinary chat override an earlier unresolved drowsiness.
+        if intent == "GENERAL_CONVERSATION" and recent_unresolved_fatigue(history):
+            reply = companionship_safety_reminder(language)
+            source = "scripted"
     else:
         reply, source = None, "scripted"
         reply = "I'm here when you need me."
@@ -1106,7 +1284,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
     severe_fatigue = intent == "FATIGUE_DISCLOSURE" and severity == "severe"
     place_request = (
         bool(driver_text)
-        and intent not in ("EMERGENCY", "DESTINATION_QUERY")
+        and intent not in ("EMERGENCY", "MEDICAL_SAFETY", "DESTINATION_QUERY", "COMPANIONSHIP")
         and not severe_fatigue
         and (explicit_place or fatigue_rest_lookup)
     )
@@ -1284,16 +1462,23 @@ def _fatigue_reply(severity: str) -> str:
         return (
             "You sound very sleepy or unable to concentrate. Please pull over "
             "at the nearest safe place as soon as you can and stop driving. "
-            "Do not keep driving — take a break and rest."
+            "Do not keep driving — take a break and rest. Do not rely on coffee, "
+            "water, music or conversation to stay awake. If you still feel unwell "
+            "or it gets worse, call 112."
         )
     if severity == "significant":
         return (
             "You sound quite drowsy. Continuing to drive can be dangerous, "
-            "so please find a safe place to pull over and rest."
+            "so please find a safe place to pull over and rest. Do not rely on "
+            "coffee, water, music or conversation to keep driving."
         )
     return (
         "Thanks for telling me. Please plan a break soon and pull over "
-        "somewhere safe to rest."
+        "somewhere safe. Take a proper break and rest before you drive on. "
+        "Once you are parked, have some water and check whether you have eaten "
+        "or had enough to drink. If your vehicle is obstructing traffic when "
+        "stopped, switch on your hazard warning lights. If you still feel "
+        "unwell or need help, ask for assistance."
     )
 
 
@@ -1383,7 +1568,11 @@ def _scripted_for(intent: str, session, driver_text: str) -> str:
     if intent == "PROACTIVE_CHECKIN":
         return fatigue.next_prompt(session)
     if intent == "EMERGENCY":
-        return "Okay, I'm getting you help. Emergency services will be contacted — stay on the line with me if you can."
+        return "I understand. Activating emergency assistance."
+    if intent == "MEDICAL_SAFETY":
+        return medical_safety_base_reply("en-IN")
+    if intent == "COMPANIONSHIP":
+        return companionship_fallback(driver_text, [], "en-IN")
     if intent == "FATIGUE_DISCLOSURE":
         return _fatigue_reply(fatigue_severity(driver_text) or "tired")
     if intent == "DESTINATION_QUERY":
@@ -1410,6 +1599,8 @@ def _action_for(intent: str, driver_text: str = "") -> dict | None:
     (frontend policy layer) decides whether/how to execute it."""
     if intent == "EMERGENCY":
         return {"type": "emergency"}
+    if intent == "MEDICAL_SAFETY":
+        return {"type": "medical_safety", "severity": "dizzy"}
     if intent == "FATIGUE_DISCLOSURE":
         return {
             "type": "fatigue_check",

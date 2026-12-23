@@ -79,6 +79,36 @@ def _open_state(raw: dict[str, Any]) -> bool | None:
     return None
 
 
+def _emergency_state(raw: dict[str, Any]) -> bool | None:
+    """True only when the provider explicitly lists emergency services.
+
+    None means the provider did not state it; callers must not claim the
+    facility has no emergency care.
+    """
+    for field in ("emergency_confirmed", "emergency_services", "emergency_room"):
+        value = raw.get(field)
+        if isinstance(value, bool):
+            return value
+    texts: list[str] = []
+    for field in ("type", "types", "service_options", "extensions", "highlights"):
+        value = raw.get(field)
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, list):
+            texts.extend(str(v) for v in value)
+    joined = " ".join(texts).lower()
+    if (
+        "emergency room" in joined
+        or "emergency department" in joined
+        or "emergency care" in joined
+        or "trauma center" in joined
+        or "trauma centre" in joined
+        or "casualty" in joined
+    ):
+        return True
+    return None
+
+
 def parse_local_results(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize SerpApi google_maps local_results into a flat list."""
     raw_results = data.get("local_results")
@@ -116,6 +146,7 @@ def parse_local_results(data: dict[str, Any]) -> list[dict[str, Any]]:
                 "phone": raw.get("phone") or "",
                 "website": raw.get("website") or "",
                 "place_id": raw.get("place_id") or "",
+                "emergency_confirmed": _emergency_state(raw),
             }
         )
     return places
