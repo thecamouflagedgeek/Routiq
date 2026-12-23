@@ -201,6 +201,21 @@ test('Sleep Drive handles sleepiness locally, does not restart, and preserves th
   assert.match(sleepDisclosureReply(dizzyTrigger), /112/)
 })
 
+test('sleepiness without a wake word still starts Sleep Drive while Routiq is listening', async () => {
+  const { transport } = makeMockTransport()
+  let chatCalls = 0
+  api.fatigueChat = async () => { chatCalls += 1; return { reply: 'All good.', source: 'scripted', intent: 'GENERAL_CONVERSATION', language: 'en-IN', action: null } }
+  const { manager, getState } = makeManager(transport)
+  await reachQuiet(transport, manager)
+  chatCalls = 0
+  // The wake word is absent, so the whole utterance is the driver's reply.
+  transport.emitSpeech({ kind: 'result', finalText: "I'm feeling sleepy" })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(chatCalls, 0, 'detected locally without an LLM call')
+  assert.equal(getState().lastIntent, 'FATIGUE_DISCLOSURE')
+  assert.equal(getState().lastAction?.type, 'fatigue_check')
+})
+
 test('starting Sleep Drive from voice speaks the pull-over notice before the language question', async () => {
   const { transport } = makeMockTransport()
   const { manager, getState } = makeManager(transport)
