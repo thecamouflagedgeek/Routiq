@@ -39,6 +39,7 @@ function app({ gps = 'good', chosen = false, mode = null, source = 'live', off =
     now: () => now,
     locate: async () => {
       calls.push('locate')
+      if (gps === 'last') return { position: { ...fix, timestamp: Date.now() - 300_000 }, lastKnown: true, status: 'timeout', error: null, pending: false }
       return gps === 'none'
         ? { position: null, status: 'denied', error: null, pending: false }
         : { position: fix, status: 'available', error: null, pending: false }
@@ -164,7 +165,7 @@ test('"start navigation" with no destination asks for one and uses the answer', 
   assert.equal(await other.ask('find petrol nearby'), null, 'another request is not taken as a place')
 })
 
-test('without GPS nothing is made up: the driver picks the starting point', async () => {
+test('never located, nothing is made up: the driver picks the starting point', async () => {
   for (const text of ['Begin my journey from my location to Bandra West', 'Take me to Bandra West', 'Preview the route from here to Bandra West', 'Demo drive from here to Bandra West']) {
     const said = await app({ gps: 'none' }).ask(text)
     assert.equal(said.started, false, text)
@@ -173,13 +174,7 @@ test('without GPS nothing is made up: the driver picks the starting point', asyn
   }
 })
 
-test('a rough fix, a doubtful place and a made-up route are not started silently', async () => {
-  const rough = app({ gps: 'rough' })
-  const first = await rough.ask('Take me to Bandra West')
-  assert.equal(first.started, false)
-  assert.match(first.reply, /only approximate/)
-  assert.equal((await rough.ask('yes please')).started, true)
-
+test('a doubtful place and a made-up route are not started silently', async () => {
   const doubt = app()
   assert.match((await doubt.ask('Take me to Dholakpur')).reply, /Kolkata Airport\. Is that the place/)
   assert.match((await doubt.ask('no')).reply, /say the place again/)
@@ -214,4 +209,34 @@ test('during a drive nothing is replaced without a yes, and stops stay with the 
   await ask('Start navigation to Powai')
   assert.deepEqual((await ask('no')).calls, [])
   assert.equal(await ask('yes'), null, 'an old question is not answered twice')
+})
+
+test('an old or rough location starts the journey at once, and says so', async () => {
+  const said = await app({ gps: 'last', chosen: true }).ask('Begin from my location please.')
+  assert.deepEqual(said.calls, ['locate', 'show Current location > Sample end', `live ${HERE.lat}`])
+  assert.equal(said.started, true)
+  assert.match(said.reply, /^Using your last known location, from 5 minutes ago\. Starting navigation/)
+  assert.equal((await app({ gps: 'rough' }).ask('Take me to Bandra West')).started, true, 'no question first')
+  const demo = await app({ gps: 'last' }).ask('Demo drive to Bandra West')
+  assert.deepEqual(demo.calls, ['locate', 'find Bandra West', 'show Current location > Bandra West', 'demo'])
+  assert.match(demo.reply, /last known location/)
+})
+
+test('with no location at all, the start chosen on screen is used and named', async () => {
+  const said = await app({ gps: 'none', chosen: true }).ask('Start navigation')
+  assert.equal(said.started, true)
+  assert.match(said.reply, /can’t see your location, so this starts from Sample start/)
+})
+
+test('looser and misheard wordings are understood', () => {
+  for (const text of ['Begin from my location please.', 'Start', "Let's start", 'okay begin now', 'Start from here', 'go from my location', 'start directions', 'शुरू करो']) {
+    assert.equal(parseJourneyCommand(text)?.action, 'START_NAVIGATION', text)
+  }
+  assert.equal(parseJourneyCommand('Begin from my location to Bandra West')?.destination, 'Bandra West')
+  for (const text of ['Demo drive', 'demo mode', 'Dimo drive', 'them o drive', 'memo drive', 'demo dry', 'test drive please', 'डेमो ड्राइव']) {
+    assert.equal(parseJourneyCommand(text)?.action, 'DEMO_DRIVE', text)
+  }
+  for (const text of ['Start music', 'go', 'begin the story', 'start talking to me', 'the more I drive the more tired I get', 'my drive', 'option A', 'start navigation to option A']) {
+    assert.equal(parseJourneyCommand(text), null, text)
+  }
 })

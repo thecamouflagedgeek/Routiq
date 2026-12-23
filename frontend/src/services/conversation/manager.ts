@@ -2021,6 +2021,8 @@ export class ConversationManager {
       const say = action === 'journey_command' ? res.action?.say : null
       const carried = typeof say === 'string' ? this.deps.localAnswer?.(say, this.language) : null
       let reply = carried ? await carried.catch(() => res.reply) : res.reply
+      if (!carried && this.deps.roadContext()?.gps_status === 'last_known' && reply && (res.journey_route || res.action?.type === 'place_search'))
+        reply = `${this.language.startsWith('hi') ? 'आपकी पिछली लोकेशन से।' : 'Using your last known location.'} ${reply}`
       if (carried && (sess !== this.sessionSeq || turn !== this.turnSeq || !this.deps.isActive())) return
       if (!reply) {
         const companionHistory = this.companionHistory()

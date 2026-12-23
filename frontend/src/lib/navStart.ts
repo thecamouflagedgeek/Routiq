@@ -1,6 +1,7 @@
 import type { RouteResponse } from '../types.ts'
 import {
   assessFix,
+  LAST_KNOWN_LIMITS,
   geoFailureMessage,
   validCoordinates,
   type GeoAcquireResult,
@@ -43,7 +44,7 @@ export function evaluateDriveStart({
   now?: number
 }): DriveStartDecision {
   const fix = acquired.position
-  const check = fix ? assessFix(fix, now) : null
+  const check = fix ? assessFix(fix, now, acquired.lastKnown ? LAST_KNOWN_LIMITS : {}) : null
   if (!fix || !check || !check.usable) {
     const stale = check?.reason === 'stale'
     const invalid = check?.reason === 'invalid-coordinates'

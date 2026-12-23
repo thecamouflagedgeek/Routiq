@@ -19,6 +19,8 @@ export interface JourneyCommand {
   explicit: boolean
 }
 
+/** Speech recognition rarely gets "demo drive" right the first time. */
+const DEMO_HEARD = /\b(?:d[aeiou]*h?m+[aeiou]+|demmo|devo|memo|nemo|them ?o|the mo(?:re)?|test|practi[cs]e|trial)\s+(?:drives?|drive mode|dry|dri|ride|mode|dive)\b/iu
 const DEMO = /\b(?:demo|demonstration|simulated|simulation|simulate)\b|\bhow (?:does )?(?:the |this |your )?navigation (?:work|works|looks)\b|डेमो/iu
 const PREVIEW = [
   /\bpreview\b|प्रीव्यू/iu,
@@ -29,7 +31,9 @@ const PREVIEW = [
 ]
 /** Questions about the route, the past, or one other route: not a preview. */
 const NOT_PREVIEW = /\b(?:traffic|hazards?|risks?|risky|safe|safer|safety|danger\w*|weather|potholes?|history|memor\w+|photos?|different|better|another|(?:alternative|other) route)\b/i
-const START = /\b(?:start|begin|commence|launch|activate)\s+(?:(?:the|my|our|a|this|live|real)\s+)*(?:navigation|navigating|journey|trip|drive|driving|ride|route|guidance)\b|(?:नेविगेशन|सफ़?र|यात्रा|जर्नी|ट्रिप)\s*(?:शुरू|चालू|स्टार्ट)|\b(?:navigation|safar|yatra)\s+(?:shuru|chalu)\b/iu
+const START = /\b(?:start|begin|commence|launch|activate)\s+(?:(?:the|my|our|a|this|live|real)\s+)*(?:navigation|navigating|navigate|journey|trip|drive|driving|ride|route|guidance|directions|travel)\b|(?:नेविगेशन|सफ़?र|यात्रा|जर्नी|ट्रिप)\s*(?:शुरू|चालू|स्टार्ट)|\b(?:navigation|safar|yatra)\s+(?:shuru|chalu)\b/iu
+/** "Begin from my location please", "let's start": the trip on screen is meant. */
+const BEGIN = /^(?:(?:please|okay|ok|now|so|yes|alright|just|can you|could you|will you|let'?s|let us|i want to|i'd like to)\s+)*(?:start|begin|commence|go)(?:\s+(?:it|now|please|moving|going|driving|travelling|traveling|off|right away))*(?=$|\s+(?:from|to|towards)\b)|^(?:चलो\s+)?(?:शुरू|स्टार्ट|shuru|start)\s+(?:करो|करें|करिए|कीजिए|कर\s*दो|karo|kar\s*do|kijiye)$/iu
 const GO = /\b(?:take|drive|bring|get|guide)\s+(?:me|us)\s+(?=to\b|from\b|home\b)|\bnavigate\b|\bdirections\s+(?=to\b|from\b)|\b(?:(?:want|need|like|have)\s+to|wanna|let'?s|let us)\s+(?:go|get|travel|drive)\s+(?=to\b|from\b|home\b)|^(?:go|drive|head)\s+(?=to\b|from\b|home\b)/i
 const HINDI_GO = /^(?:(?:मुझे|मुझको|हमें|mujhe|mujhko|hume|hame)\s+)?(?:(.+?)\s+(?:से|se)\s+)?(.+?)(?:\s+(?:तक|tak|को|ko))?\s+(?:ले\s*च\S*|le\s*chal\S*|जाना\s+(?:है|चाहत\S*(?:\s+\S+)?)|ja+na\s+(?:hai|chaht\S*(?:\s+\S+)?))$/iu
 const HINDI_TO = /^(?:(?:मुझे|mujhe)\s+)?(?:(.+?)\s+(?:से|se)\s+)?(.+?)\s+(?:तक|tak|का|की|के लिए|ka|ki|ke liye)\s+/iu
@@ -73,7 +77,7 @@ export function parseJourneyCommand(text: string): JourneyCommand | null {
   let action: JourneyAction
   let match: RegExpExecArray | null
   let explicit = true
-  if ((match = DEMO.exec(said))) {
+  if ((match = DEMO.exec(said) ?? DEMO_HEARD.exec(said))) {
     if (/\b(?:emergency|accident|sleep|alarm)\b/i.test(said)) return null
     action = 'DEMO_DRIVE'
   } else if (!NOT_PREVIEW.test(said) && (match = PREVIEW.map(p => p.exec(said)).find(Boolean) ?? null)) {
@@ -81,7 +85,9 @@ export function parseJourneyCommand(text: string): JourneyCommand | null {
   } else {
     if (ASKING.test(said)) return null
     action = 'START_NAVIGATION'
-    match = START.exec(said)
+    match = START.exec(said) ?? BEGIN.exec(said)
+    // "Go to Bandra" on a drive may be a stop, and "go" alone says too little.
+    if (match && /\bgo$/i.test(match[0]) && !/\bfrom\b/i.test(said)) match = null
     if (!match) {
       explicit = false
       match = GO.exec(said)

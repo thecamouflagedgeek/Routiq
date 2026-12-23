@@ -91,15 +91,14 @@ test('Ask Routiq receives fresh validated location context', () => {
   assert.equal(result.journey.destinationName, 'Office')
 })
 
-test('stale or invalid position is not sent to Ask Routiq as current location', () => {
+test('an old position is sent as last known, never as current, and an invalid one not at all', () => {
   const stale = snapshot(journey({
-    position: { lat: 19.001, lon: 72.8, accuracy_m: 12, timestamp: Date.now() - 60_000 },
+    position: { lat: 19.001, lon: 72.8, accuracy_m: 12, timestamp: Date.now() - 600_000 },
   }))
-  assert.equal(stale.gps, null)
-  assert.equal(stale.gps_status, 'stale')
-  assert.equal('lat' in stale.road_context, false)
-  assert.equal('lon' in stale.road_context, false)
-  assert.equal(stale.road_context.gps_status, 'stale')
+  assert.deepEqual(stale.gps, [19.001, 72.8])
+  assert.equal(stale.gps_status, 'last_known')
+  assert.equal(stale.road_context.gps_status, 'last_known')
+  assert.equal(stale.journey.onRoute, false, 'where they were is not where they are')
   assert.deepEqual(stale.road_context.route_start, [19, 72.8])
 
   const invalid = snapshot(journey({
@@ -135,10 +134,11 @@ test('journey and destination state stay intact in the assistant snapshot', () =
   assert.equal(result.destination_name, 'Office')
 })
 
-test('assistant location helper enforces the existing 45 second freshness rule', () => {
+test('assistant location helper accepts old and rough fixes, never impossible ones', () => {
   const fresh = { lat: 19, lon: 72.8, timestamp: Date.now() - 5000 }
   assert.deepEqual(fix(fresh), [19, 72.8])
-  assert.equal(fix({ ...fresh, timestamp: Date.now() - 60_000 }), null)
+  assert.deepEqual(fix({ ...fresh, timestamp: Date.now() - 3_600_000 }), [19, 72.8])
+  assert.deepEqual(fix({ ...fresh, accuracy_m: 3000 }), [19, 72.8])
   assert.equal(fix({ lat: 999, lon: 72.8, timestamp: Date.now() - 1000 }), null)
   assert.equal(fix({ lat: 19, lon: 72.8, timestamp: Date.now() + 10 * 60_000 }), null)
   assert.equal(fix(null), null)

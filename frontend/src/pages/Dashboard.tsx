@@ -54,7 +54,7 @@ import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories"
 import { headingAlong, type NavFix } from "../lib/navigation";
 import { hazardsAnswer, localCommand, timeAnswer } from "../lib/assistCommands";
 import { parseJourneyCommand } from "../lib/journeyCommand";
-import { createJourneyVoice, type JourneyActions } from "../lib/journeyVoice";
+import { createJourneyVoice, locationNote, type JourneyActions } from "../lib/journeyVoice";
 import { savedPlace } from "../lib/savedPlace";
 import { supportRequest, withYou } from "../lib/supportTalk";
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
@@ -120,7 +120,6 @@ const NAV_ZOOM = { live: 16.8, demo: 15.4 } as const;
 
 type StartIssue =
   | { kind: "no-gps"; text: string; status: GeoStatus; pending: boolean; stale: boolean; error?: string | null }
-  | { kind: "approx"; fix: GeoPosition; accuracy_m: number | null; age_ms: number; error?: string | null }
   | { kind: "far"; distance: number; fix: GeoPosition; approximate: boolean; error?: string | null };
 
 type RouteOrigin = "default" | "selected" | "saved" | "current" | "manual" | "journey";
@@ -173,7 +172,6 @@ function pointPlace(point: [number, number] | RouteResponse["start"], label: str
 
 function issueTitle(issue: StartIssue): string {
   if (issue.kind === "far") return "You are not at the start";
-  if (issue.kind === "approx") return "Your location is approximate";
   return issue.pending ? "Allow location access" : "Your location is off";
 }
 
@@ -181,11 +179,6 @@ function issueSubtitle(issue: StartIssue): string {
   if (issue.kind === "far") {
     const origin = issue.approximate ? "approximate location" : "current location";
     return `This route is ${formatDistance(issue.distance)} away from your ${origin}. Routiq can guide you from where you are now.`;
-  }
-  if (issue.kind === "approx") {
-    const age = Math.max(0, Math.round(issue.age_ms / 1000));
-    const accuracy = issue.accuracy_m != null ? `, about ±${Math.round(issue.accuracy_m)} m` : "";
-    return `Your last location may be approximate (${age} s old${accuracy}). Use it, try GPS again, or enter a starting point.`;
   }
   return issue.text;
 }
@@ -289,7 +282,9 @@ export function Dashboard({
     permission: geoPermission,
     recoveredAt: geoRecoveredAt,
     getPosition,
-    acquire,
+    locate,
+    known: knownPosition,
+    cached: savedPosition,
   } = geo;
 
   const fatigue = useFatigue(onOpenEmergency, () => setSleepOn(false));
@@ -379,11 +374,13 @@ export function Dashboard({
 
   const liveNavFix = useMemo<NavFix | null>(() => {
     // The fix that started the drive is used until the watcher reports newer data.
-    if (liveFix && (liveFix.timestamp ?? 0) > (watcherFix?.timestamp ?? 0) && assessFix(liveFix).usable) {
+    // Without any, a last known or rough one holds the start of the route.
+    if (liveFix && (liveFix.timestamp ?? 0) > (watcherFix?.timestamp ?? 0)
+      && (assessFix(liveFix).usable || (savedPosition?.timestamp ?? 0) <= (liveFix.timestamp ?? 0))) {
       return { ...liveFix, timestamp: liveFix.timestamp ?? Date.now() };
     }
     return watcherFix;
-  }, [watcherFix, liveFix]);
+  }, [watcherFix, liveFix, savedPosition]);
 
   const fix = useMemo<NavFix | null>(() => {
     if (navMode === "demo") {
@@ -633,14 +630,14 @@ export function Dashboard({
 
   const refreshAssistLocation = useCallback((): Promise<GeoPosition | null> => {
     if (assistLocationRequest.current) return assistLocationRequest.current;
-    const request = acquire().then((result) => result.position);
+    const request = locate().then((result) => result.position);
     assistLocationRequest.current = request;
     const clear = () => {
       if (assistLocationRequest.current === request) assistLocationRequest.current = null;
     };
     void request.then(clear, clear);
     return request;
-  }, [acquire]);
+  }, [locate]);
 
   useEffect(() => {
     if (!assisting) return;
@@ -783,11 +780,11 @@ export function Dashboard({
       return;
     }
     const progress = driveShare;
-    const current = geo.position && assessFix(geo.position).usable ? geo.position : null;
+    const current = knownPosition;
     const currentCheck = current ? assessFix(current) : null;
     // Never send a route start as if it were the driver's present position.
     const gpsStatus = current
-      ? currentCheck?.approximate ? "stale" : "available"
+      ? !currentCheck?.usable ? "last_known" : currentCheck.approximate ? "approximate" : "available"
       : geoLiveness === "cached" || geoLiveness === "stale"
         ? "stale"
         : geo.status === "available" ? "stale" : geo.status !== "unknown" ? geo.status : "unknown";
@@ -823,7 +820,7 @@ export function Dashboard({
     }
   }, [
     route,
-    geo.position,
+    knownPosition,
     geo.status,
     geoLiveness,
     navProgress,
@@ -881,7 +878,9 @@ export function Dashboard({
     display(set.route);
   }, [display]);
 
-  const applyAssistantRoute = useCallback((next: RouteResponse, target: { name: string; lat: number; lon: number; route?: RouteResponse | null }) => {
+  /** A place was picked: directions start as soon as its route is on screen. */
+  const [driveAsked, setDriveAsked] = useState(false);
+  const applyAssistantRoute = useCallback((next: RouteResponse, target: { name: string; lat: number; lon: number; route?: RouteResponse | null }, begin = false): boolean => {
     requestRef.current++;
     navRequest.current++;
     setRerouting(false);
@@ -897,6 +896,12 @@ export function Dashboard({
     if (!target.route) setEnd(pointPlace(next.end, target.name));
     setRoute(next);
     setHazards(next.hazards.filter((h) => h.source !== "demo"));
+    // The request this replaces will not finish loading.
+    setLoading(false);
+    // A made-up line is fine to look at, never to drive.
+    const drive = begin && !navMode && next.source === "live";
+    if (drive) setDriveAsked(true);
+    return drive;
   }, [navMode, simReset, clearOffRoute, newTrip]);
 
   // A hospital route becomes available ONLY after the driver explicitly
@@ -924,7 +929,7 @@ export function Dashboard({
     } catch {
       /* storage unavailable — in-memory journey still works */
     }
-    applyAssistantRoute(next, { name: target.title, lat: target.lat, lon: target.lon });
+    applyAssistantRoute(next, { name: target.title, lat: target.lat, lon: target.lon }, Boolean(selected) && !state.safe_stop_confirmed);
   }, [fatigue.journeyRoute, fatigue.journey, applyAssistantRoute]);
 
   /** Routes picked by live traffic. False when there are none to show. */
@@ -1271,7 +1276,7 @@ export function Dashboard({
     ensureAudio();
     setStartIssue(null);
     setStarting(true);
-    const acquired = await acquire();
+    const acquired = await locate();
     setStarting(false);
     const decision = evaluateDriveStart({ acquired, route, cumulative });
     if (decision.action === "no-fix") {
@@ -1302,18 +1307,11 @@ export function Dashboard({
       });
       return;
     }
-    if (decision.action === "confirm-approximate") {
-      setStartIssue({
-        kind: "approx",
-        fix: decision.fix,
-        accuracy_m: decision.accuracyM,
-        age_ms: decision.ageMs,
-      });
-      return;
-    }
+    // Roughly known is enough to set off; live fixes take over as they arrive.
     locationDiag("start_confirmed", { origin: "current", accuracy_m: acquired.accuracyM });
     beginDrive("live", decision.fix);
-  }, [route, starting, ensureAudio, acquire, cumulative, beginDrive]);
+    if (acquired.lastKnown) setNotice(locationNote(decision.fix, false));
+  }, [route, starting, ensureAudio, locate, cumulative, beginDrive]);
 
   /** Build a route from a known current fix, then start live guidance. */
   const startFromFix = useCallback(
@@ -1352,11 +1350,17 @@ export function Dashboard({
     setDemoAsked(false);
     startDemo();
   }, [demoAsked, route, loading, startDemo]);
+  useEffect(() => {
+    if (!driveAsked || !route || loading) return;
+    setDriveAsked(false);
+    ensureAudio();
+    beginDrive("live", knownPosition ?? { lat: route.start[0], lon: route.start[1], timestamp: Date.now() });
+  }, [driveAsked, route, loading, ensureAudio, beginDrive, knownPosition]);
   const journeyActions = useRef<JourneyActions | null>(null);
   useEffect(() => {
     journeyActions.current = {
       now: () => ({ mode: navMode, start, end, route, chosen: start !== DEFAULT_START || end !== DEFAULT_END }),
-      locate: acquire,
+      locate,
       findPlace: async (name, near) => {
         const saved = savedPlace(name);
         if (saved) return saved === "unset" ? saved : toPlace(saved);
@@ -1650,7 +1654,7 @@ export function Dashboard({
       gpsError={geo.error}
       gpsPosition={geoPosition && assessFix(geoPosition).usable ? [geoPosition.lat, geoPosition.lon] : null}
       getCurrentLocation={async () => {
-        const fix = await getPosition();
+        const fix = (await locate()).position;
         return fix ? placeAt(fix.lat, fix.lon, "Current location") : null;
       }}
       onStartChange={(place) => setDraft((d) => ({ ...d, start: place }))}
@@ -1758,7 +1762,7 @@ export function Dashboard({
         }}
         journey={{
           route,
-          position: geoPosition && assessFix(geoPosition).usable ? geoPosition : null,
+          position: knownPosition,
           geoStatus: geo.status,
           journeyState: activeJourney?.state ?? null,
           refreshLocation: refreshAssistLocation,
@@ -2035,19 +2039,13 @@ export function Dashboard({
                 {starting ? "Finding a route…" : "Navigate from my location"}
               </Button>
             )}
-            {startIssue.kind === "approx" && (
-              <Button className="w-full" disabled={starting} onClick={() => void startFromFix(startIssue.fix, startIssue)}>
-                {starting ? "Finding a route…" : "Use approximate location"}
-              </Button>
-            )}
             {startIssue.kind !== "far" && (
               <Button
-                variant={startIssue.kind === "approx" ? "outline" : undefined}
                 className="w-full"
                 disabled={starting}
                 onClick={() => void startDrive()}
               >
-                {starting ? "Finding you…" : startIssue.kind === "approx" ? "Try GPS again" : "Try again"}
+                {starting ? "Finding you…" : "Try again"}
               </Button>
             )}
             {startIssue.kind === "no-gps" && journeyStart && (

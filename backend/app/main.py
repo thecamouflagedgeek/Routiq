@@ -582,13 +582,19 @@ def _current_position(req: FatigueChatRequest) -> Optional[tuple[float, float]]:
     gps = (req.gps_status or ctx.get("gps_status") or "").strip().lower()
     if gps in _GPS_FAILURE_STATUSES:
         return None
-    if req.location_timestamp is not None:
-        age_ms = time.time() * 1000 - req.location_timestamp
-        if age_ms < 0 or age_ms > 45000:
-            return None
+    # An older fix is used too: a parked phone or a laptop reports rarely, and
+    # the client says when it is only the last known place.
     lat = req.lat if req.lat is not None else ctx.get("lat")
     lon = req.lon if req.lon is not None else ctx.get("lon")
     return _coord_pair((lat, lon))
+
+
+def _is_live_position(req: FatigueChatRequest) -> bool:
+    """Whether the position says where the driver is now, not where they last were."""
+    gps = (req.gps_status or (req.road_context or {}).get("gps_status") or "").strip().lower()
+    return gps not in {"last_known", "approximate"} and (
+        req.location_timestamp is None or time.time() * 1000 - req.location_timestamp <= 45000
+    )
 
 
 def _has_original_state(state: JourneyState) -> bool:
@@ -1279,6 +1285,12 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
     else:
         intent = "GENERAL_CONVERSATION"
 
+    # "Start navigation to the second one" picks from the list just read out.
+    if intent == "START_NAVIGATION" and req.journey and req.journey.search_context:
+        picked = resolve_place_selection(driver_text, {"results": [p.model_dump() for p in req.journey.search_context]})
+        if picked.status == "selected":
+            intent = "PLACE_SELECTION"
+
     # -------------------------------------------------- language switching
     # Natural switching mid-session — never restarts the session.
     new_language = None
@@ -1360,7 +1372,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             captured = _capture_original_from_context(req)
             if captured is not None:
                 journey_state = journeys.capture_original(journey_state, *captured)
-        if journey_state is not None and current is not None:
+        if journey_state is not None and current is not None and _is_live_position(req):
             newly_arrived, notice = journeys.check_arrival(journey_state, current)
             if newly_arrived:
                 journeys.save(journey_state)
@@ -1749,7 +1761,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             reply = (
                 "ताज़ा GPS लोकेशन नहीं मिली। कृपया जगह का नाम या क्षेत्र बताएं।"
                 if language.startswith("hi")
-                else "I don't have a fresh GPS fix to identify this place. Tell me its name or area."
+                else "I don't have your location to identify this place. Tell me its name or area."
             )
         else:
             try:
@@ -1770,6 +1782,12 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                     "GPS से इस जगह की पहचान की पुष्टि नहीं हो सकी।"
                     if language.startswith("hi")
                     else "I couldn't identify the exact place from GPS alone."
+                )
+            if not _is_live_position(req):
+                reply = (
+                    f"आपकी पिछली लोकेशन के हिसाब से: {reply}"
+                    if language.startswith("hi")
+                    else f"Going by your last known location: {reply}"
                 )
             if req.location_accuracy_m is not None:
                 accuracy = round(req.location_accuracy_m)

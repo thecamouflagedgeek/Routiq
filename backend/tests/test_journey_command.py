@@ -4,13 +4,17 @@ Everything is mocked; no external calls are made.
 """
 from __future__ import annotations
 
+import json
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from app.main import fatigue_chat
-from app.models import FatigueChatRequest
+from app.models import FatigueChatRequest, JourneyState, PlaceResult
+from app.services.assist import Turn, recommend
 from app.services.companion import supportive_opening, supportive_reply
 from app.services.intent import classify_intent, is_place_search, merge_intent
+from app.services.place_selection import resolve_place_selection
 
 
 class JourneyIntentTests(unittest.TestCase):
@@ -77,6 +81,64 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(supportive_opening("Tell me a fun fact", severe, "en-IN"), "I'm here with you.")
         self.assertIn("understandable", supportive_opening("I'm getting a little nervous", [], "en-IN"))
         self.assertIn("सुरक्षित", supportive_reply("मुझसे बात करो", [], "hi-IN"))
+
+
+class PickAndLocationTests(unittest.IsolatedAsyncioTestCase):
+    PLACES = [
+        {"title": "Third Wave Coffee", "lat": 19.11, "lon": 72.85},
+        {"title": "Blue Tokai", "lat": 19.12, "lon": 72.86},
+        {"title": "Subko", "lat": 19.13, "lon": 72.87},
+    ]
+
+    def test_letters_pick_from_the_list(self):
+        for text, title in {
+            "Option A": "Third Wave Coffee", "option b please": "Blue Tokai", "I'll take option see": "Subko",
+            "B": "Blue Tokai", "Start navigation to option A": "Third Wave Coffee", "option 2": "Blue Tokai",
+        }.items():
+            with self.subTest(text=text):
+                out = resolve_place_selection(text, {"results": self.PLACES})
+                self.assertEqual((out.status, (out.place or {}).get("title")), ("selected", title))
+        self.assertEqual(resolve_place_selection("option E", {"results": self.PLACES}).status, "not_found")
+        self.assertEqual(classify_intent("option A"), "PLACE_SELECTION")
+        self.assertNotEqual(classify_intent("is there an option a bit closer"), "PLACE_SELECTION")
+
+    def test_a_full_list_of_places_can_be_sent_back_with_the_pick(self):
+        places = [{"name": f"Cafe {n}", "lat": 19.1, "lon": 72.8} for n in range(10)]
+        self.assertEqual(len(Turn(text="Option A", journey={}, previous=places).previous), 10)
+
+    async def test_an_old_location_is_not_relabelled_as_live(self):
+        chat = AsyncMock(side_effect=RuntimeError("seen"))
+        turn = dict(text="Suggest me some cafes nearby", journey={}, session_id="s", gps=(19.1, 72.8))
+        for given, sent in (("last_known", "last_known"), ("unknown", "available")):
+            with patch("app.main.fatigue_chat", chat), self.assertRaises(RuntimeError):
+                await recommend(Turn(gps_status=given, **turn))
+            self.assertEqual(chat.await_args.args[0].gps_status, sent)
+
+    async def test_a_pick_is_routed_from_the_last_known_location(self):
+        for text in ("Option A", "Start navigation to option A"):
+            calc = AsyncMock(return_value=None)
+            state = JourneyState(session_id=f"pick-{text}", search_context=[PlaceResult(**p) for p in self.PLACES])
+            with patch("app.main.journeys.route_calculator", calc):
+                await fatigue_chat(FatigueChatRequest(
+                    session_id=state.session_id, intent="driver_initiated", driver_text=text, language="en-IN",
+                    journey=state, lat=19.1, lon=72.8, gps_status="last_known",
+                    location_timestamp=(time.time() - 3600) * 1000))
+            with self.subTest(text=text):
+                calc.assert_awaited_once_with((19.1, 72.8), (19.11, 72.85))
+
+    async def test_the_model_can_name_a_journey_wish_but_not_invent_one(self):
+        def picks(command):
+            return AsyncMock(return_value={"tool_calls": [{"function": {
+                "name": "journey", "arguments": json.dumps({"command": command})}}]})
+        turn = {"language": "en-IN", "journey": {}, "history": [], "previous": []}
+        with patch("app.services.assist.groq_service.completion", picks("DEMO_DRIVE")):
+            res = await recommend(Turn(text="could we go for a pretend one", **turn))
+        self.assertEqual(res["action"]["say"], "start a demo drive")
+        with patch("app.services.assist.groq_service.completion", picks("START_NAVIGATION")), patch(
+            "app.services.assist.groq_service._chat", AsyncMock(return_value="Fine.")
+        ):
+            res = await recommend(Turn(text="what is the weather", **turn))
+        self.assertNotIn("action", res)
 
 
 if __name__ == "__main__":

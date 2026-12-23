@@ -670,8 +670,8 @@ async def run_assistant_search(req: PlaceSearchRequest) -> AssistantSearchRespon
     if gps_status in _GPS_FAILURE_STATUSES:
         current = None
     if current is not None and req.location_timestamp is not None:
-        age_ms = time.time() * 1000 - req.location_timestamp
-        if age_ms < 0 or age_ms > 45000:
+        # An older fix still says which area to search; one from the future says nothing.
+        if req.location_timestamp > time.time() * 1000 + 60_000:
             current = None
             if not location_label:
                 gps_status = "stale"
@@ -777,7 +777,10 @@ async def run_assistant_search(req: PlaceSearchRequest) -> AssistantSearchRespon
         if req.exact_place and not results
         else build_recommendation(results, req_params)
     )
-    if current is not None and reference == current and req.location_accuracy_m is not None:
+    if (
+        current is not None and reference == current and req.location_accuracy_m is not None
+        and gps_status != "last_known"  # said of where the driver is, not where they were
+    ):
         accuracy = round(req.location_accuracy_m)
         recommendation = f"Your GPS reports about {accuracy} m accuracy. {recommendation}"
         notes.append(f"Current location accuracy is about {accuracy} m.")

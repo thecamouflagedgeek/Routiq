@@ -4,7 +4,7 @@ import { LngLatBounds, Marker, type Map as MapLibreMap } from 'maplibre-gl'
 import { api, request } from '../services/api'
 import { AssistMic } from '../services/audio/assistMic'
 import { directionsDone, sharesVoice } from '../services/audio/directions'
-import { type CivicDraft, AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
+import { type CivicDraft, AssistSession, snapshot, fix, isLive, type Journey, type Target } from '../services/audio/assistSession'
 import { voiceDiag } from '../services/audio/diagnostics'
 import type { SttErrorInfo } from '../services/audio/sttErrors'
 import type { RouteHazard } from '../lib/geo'
@@ -13,7 +13,7 @@ import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '
 import { savedPlace } from '../lib/savedPlace'
 import { withoutName } from '../lib/wakePhrase'
 import { parseJourneyCommand } from '../lib/journeyCommand'
-import { soundsRight, type JourneyAnswer } from '../lib/journeyVoice'
+import { locationNote, soundsRight, type JourneyAnswer } from '../lib/journeyVoice'
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from '../lib/voiceVocabulary'
 import { emergencyReply, languageEnglishName } from '../services/conversation/phrases'
 import type { WakeState } from '../services/audio/wakeWord'
@@ -27,6 +27,8 @@ const QUICK = [
   { ask: 'How much time is left', hindi: 'कितना समय बाकी है' },
 ]
 const WHICH_LANGUAGE = 'Which language should I speak: English, Hindi, or another Indian language?'
+
+const started = (hindi: boolean) => hindi ? 'नेविगेशन शुरू।' : 'Starting navigation.'
 
 interface Props {
   journey: Journey
@@ -52,7 +54,8 @@ interface Props {
   blocked: boolean
   active: boolean
   setActive: (active: boolean) => void
-  apply: (route: RouteResponse, target: Target) => void
+  /** Shows the route; with `begin` it also starts directions, and says whether it did. */
+  apply: (route: RouteResponse, target: Target, begin?: boolean) => boolean
   syncJourney: (state: JourneyState, route: RouteResponse | null) => void
   /** While driving, Ask Routiq is Sleep Drive: it starts, or listens at once when already on. */
   onAskWhileDriving: () => void
@@ -350,19 +353,20 @@ export function RoutiqAssist(props: Props) {
       // A "yes" to this conversation's own question is not for the journey.
       const wish = parseJourneyCommand(text)
       // Picks from the places just listed, and hospitals found after a safe stop, are the server's.
-      const listed = wish?.destination && !wish.explicit
+      const listed = wish?.destination && wish.action === 'START_NAVIGATION'
         && previous.some(p => soundsRight(wish.destination!, { label: p.name, sublabel: '', lat: p.lat, lon: p.lon, city: '' }))
       const hospital = journeyState.current?.safe_stop_confirmed && journeyState.current.medical_safety_hospitals?.length
       const planned = ((pending || civicDraft) && !wish) || (wish && (listed || hospital)) ? null : latest.current.onJourney(text, language)
-      if (planned) {
+      const carryOut = async (doing: Promise<JourneyAnswer>) => {
         previous = []
         history = []
         clearMarkers()
-        const done = await planned.catch(() => null)
+        const done = await doing.catch(() => null)
         if (signal.aborted) return
         leaving = done?.started ?? false
-        return tell(done?.reply ?? (language === 'hi-IN' ? 'यह नहीं हो पाया। फिर से कोशिश कीजिए।' : 'That did not work. Please try again.'))
+        tell(done?.reply ?? (language === 'hi-IN' ? 'यह नहीं हो पाया। फिर से कोशिश कीजिए।' : 'That did not work. Please try again.'))
       }
+      if (planned) return carryOut(planned)
       const repeat = /^(repeat( that)?|say that again|दोहराओ|फिर से बोलो)$/.test(command)
       const hindi = language === 'hi-IN'
       const journey = latest.current.journey
@@ -398,7 +402,7 @@ export function RoutiqAssist(props: Props) {
         else if (confirm && offer) {
           const gps = fix(journey.position)
           if (!gps || offer.route?.geometry !== journey.route?.geometry || Date.now() > offer.expires) {
-            answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'No current confirmation or GPS fix. Route unchanged.'
+            answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'That offer has expired, so your route is unchanged. Please ask again.'
           } else {
             const target = offer.target
             const query = new URLSearchParams({start_lat: String(gps[0]), start_lon: String(gps[1]),
@@ -407,11 +411,12 @@ export function RoutiqAssist(props: Props) {
             if (signal.aborted) return
             if (route.source !== 'live' || latest.current.journey.route?.geometry !== journey.route?.geometry || latest.current.blocked)
               throw new Error()
-            latest.current.apply(route, target)
+            // Another road for the same trip is only shown; a new place is somewhere to go.
+            leaving = latest.current.apply(route, target, !target.route)
             clearMarkers()
             previous = []
             history = []
-            answer = hindi ? 'रास्ता अपडेट हो गया।' : 'Route updated.'
+            answer = leaving ? started(hindi) : hindi ? 'रास्ता अपडेट हो गया।' : 'Route updated.'
           }
         } else if (local?.kind === 'time') {
           answer = timeAnswer(latest.current.trip, journey.destination.split(',')[0], hindi)
@@ -437,9 +442,10 @@ export function RoutiqAssist(props: Props) {
             clearMarkers()
           }
           // Being tired is about stopping, so look for somewhere to do that.
-          const question = local?.kind === 'tired' ? 'Find a rest stop for a break nearby' : text
+          const question = local?.kind === 'tired' ? 'Find a rest stop for a break nearby'
+            : listed && wish.explicit ? `Take me to ${wish.destination}` : text
           let context = { ...latest.current.journey, journeyState: journeyState.current }
-          if (!fix(context.position)) {
+          if (!isLive(context.position)) {
             const refreshed = await latest.current.journey.refreshLocation()
             if (refreshed) context = { ...context, position: refreshed }
           }
@@ -456,6 +462,10 @@ export function RoutiqAssist(props: Props) {
             if (!signal.aborted) setStatus('Listening')
             return
           }
+          // Asked in words this phone did not know; the server did.
+          const say = result.action?.type === 'journey_command' ? result.action.say : null
+          const asked = say ? latest.current.onJourney(say, language) : null
+          if (asked) return await carryOut(asked)
           civicDraft = result.civic ?? undefined
           if (result.action?.type === 'emergency') {
             const message = result.reply || emergencyReply(language)
@@ -466,6 +476,8 @@ export function RoutiqAssist(props: Props) {
             return
           }
           answer = local?.kind === 'tired' ? `${hindi ? 'पहले सुरक्षित जगह पर रुकें।' : 'Please stop somewhere safe before you drive on.'} ${result.reply}` : result.reply
+          if (context.position && !isLive(context.position) && (result.journey_route || result.places.length))
+            answer = `${locationNote(context.position, hindi)} ${answer}`
           if (result.journey) {
             journeyState.current = result.journey
             latest.current.syncJourney(result.journey, result.journey_route ?? null)
@@ -480,7 +492,10 @@ export function RoutiqAssist(props: Props) {
                   lat: original?.[0] ?? result.journey_route.end[0],
                   lon: original?.[1] ?? result.journey_route.end[1],
                 }
-            latest.current.apply(result.journey_route, target)
+            // After a medical stop the driver decides when to move again.
+            leaving = latest.current.apply(result.journey_route, target,
+              Boolean(result.journey_action) && !result.journey?.safe_stop_confirmed)
+            if (leaving) answer = `${answer} ${started(hindi)}`
             previous = []
             clearMarkers()
           }

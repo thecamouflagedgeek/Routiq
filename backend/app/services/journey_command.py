@@ -19,6 +19,8 @@ JOURNEY_COMMANDS = (START_NAVIGATION, ROUTE_PREVIEW, DEMO_DRIVE)
 
 _NOUN = r"(?:routes?|journey|trip|way|directions)"
 _DEMO = re.compile(
+    r"\b(?:d[aeiou]*h?m+[aeiou]+|demmo|devo|memo|nemo|them ?o|the mo(?:re)?|test|practi[cs]e|trial)"
+    r"\s+(?:drives?|dry|dri|ride|mode|dive)\b|"
     r"\b(?:demo|demonstration|simulated|simulation|simulate)\b"
     r"|\bhow (?:does )?(?:the |this |your )?navigation (?:work|works|looks)\b|डेमो", re.I)
 _PREVIEW = re.compile(
@@ -31,7 +33,9 @@ _NOT_PREVIEW = re.compile(
     r"|different|better|another|(?:alternative|other) route)\b", re.I)
 _START = re.compile(
     r"\b(?:start|begin|commence|launch|activate)\s+(?:(?:the|my|our|a|this|live|real)\s+)*"
-    r"(?:navigation|navigating|journey|trip|drive|driving|ride|route|guidance)\b"
+    r"(?:navigation|navigating|navigate|journey|trip|drive|driving|ride|route|guidance|directions|travel)\b"
+    r"|^(?:(?:please|okay|ok|now|so|yes|alright|just|can you|could you|let'?s|i want to)\s+)*(?:start|begin|commence)"
+    r"(?:\s+(?:it|now|please|moving|going|driving|off|right away))*(?=\W*$|\s+(?:from|to|towards)\b)"
     r"|(?:नेविगेशन|सफ़?र|यात्रा)\s*(?:शुरू|चालू)", re.I)
 _REFUSED = re.compile(
     r"^(?:(?:please|can you|could you)\s+)*(?:stop|end|cancel|exit|quit|pause|close|resume|continue|report)\b"

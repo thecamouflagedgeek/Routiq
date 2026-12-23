@@ -6,6 +6,7 @@ import {
   LOCATION_MESSAGES,
   LOCATION_STORAGE_KEY,
   assessFix,
+  bestKnown,
   locationStatusMessage,
 } from '../src/lib/geolocation.ts'
 import { buildRouteQuery } from '../src/lib/routeQuery.ts'
@@ -350,4 +351,43 @@ test('dashboard status messages always name cached and blocked states plainly', 
   // The stale threshold is driven by the shared limits, never a local copy.
   assert.equal(assessFix({ lat: 19, lon: 72, accuracy_m: 10, timestamp: NOW - GEO_LIMITS.freshMs }, NOW).fresh, true)
   assert.equal(assessFix({ lat: 19, lon: 72, accuracy_m: 10, timestamp: NOW - GEO_LIMITS.freshMs - 1 }, NOW).fresh, false)
+})
+
+test('locate() falls back to the last known place, however old, and says it is not live', async () => {
+  const storage = makeStorage({ [LOCATION_STORAGE_KEY]: JSON.stringify({ lat: 19.07, lon: 72.87, accuracy_m: 15, timestamp: NOW - 3 * 3_600_000 }) })
+  const m = makeEnv()
+  const acq = new GeoAcquirer(m.env, { timeoutMs: 200, storage })
+  acq.start()
+  const result = await acq.locate(10)
+  assert.deepEqual([result.position.lat, result.position.lon], [19.07, 72.87])
+  assert.equal(result.lastKnown, true)
+  assert.equal(acq.getSnapshot().position, null, 'still not shown as live')
+  const route = { geometry: [[19.07, 72.87], [19.08, 72.87]], segments: [] }
+  const decision = evaluateDriveStart({ acquired: result, route, cumulative: cumulativeM(route.geometry), now: NOW })
+  assert.equal(decision.action, 'confirm-approximate')
+  m.watcher().success(rawAt(NOW, { lat: 19.2 }))
+  const live = await acq.locate(10)
+  assert.equal(live.position.lat, 19.2)
+  assert.ok(!live.lastKnown)
+  acq.stop()
+})
+
+test('a rough reading is better than an old one, and nothing is made up without either', async () => {
+  const storage = makeStorage({ [LOCATION_STORAGE_KEY]: JSON.stringify({ lat: 18.5, lon: 73.8, accuracy_m: 15, timestamp: NOW - 86_400_000 }) })
+  const m = makeEnv()
+  const acq = new GeoAcquirer(m.env, { timeoutMs: 40, storage })
+  acq.start()
+  await tick()
+  m.watcher().success(rawAt(NOW, { accuracy: 1800 }))
+  const result = await acq.locate(5)
+  assert.equal(result.position.lat, 19.07)
+  assert.equal(result.lastKnown, true)
+  assert.equal(result.position.heading, null)
+  m.watcher().success(rawAt(NOW, { lat: 1, accuracy: 60_000 }))
+  assert.equal(bestKnown(acq.getSnapshot(), NOW).lat, 19.07, 'a reading that only says which country is ignored')
+  acq.stop()
+
+  const none = new GeoAcquirer(makeEnv().env, { timeoutMs: 20, storage: makeStorage() })
+  assert.equal((await none.locate(5)).position, null)
+  none.stop()
 })

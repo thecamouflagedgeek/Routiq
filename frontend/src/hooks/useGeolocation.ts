@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  bestKnown,
   type GeoAcquireResult,
   type GeoPosition,
   type GeoSnapshot,
@@ -25,15 +26,23 @@ export function useGeolocation() {
   }, [service])
 
   const acquire = useCallback((): Promise<GeoAcquireResult> => service.acquire(), [service])
+  const locate = useCallback((): Promise<GeoAcquireResult> => service.locate(), [service])
   const getPosition = useCallback(
     async (): Promise<GeoPosition | null> => (await service.acquire()).position,
     [service],
+  )
+  // Read again on every update, and recomputed only when one of the readings changes.
+  const known = useMemo(
+    () => bestKnown({ position: snap.position, cached: snap.cached, rough: snap.rough }),
+    [snap.position, snap.cached, snap.rough],
   )
   const revalidate = useCallback(() => service.handleForeground(), [service])
 
   return {
     position: snap.position,
     cached: snap.cached,
+    /** Live, else rough or last known. Check it with assessFix before calling it live. */
+    known,
     liveness: snap.liveness,
     tracking: snap.tracking,
     error: snap.error,
@@ -46,6 +55,7 @@ export function useGeolocation() {
     recoveredAt: snap.recoveredAt,
     getPosition,
     acquire,
+    locate,
     revalidate,
   }
 }

@@ -275,6 +275,7 @@ PLACE_SELECTION_PATTERNS = [
     # latest search results with context instead of guessing.
     rf"\b(?:let'?s|let us|go|take me|drive me|navigate|head|select|choose)\b.*\b(?:{_POSITION_WORD}|one|two|three|four|five)(?:\s+(?:one|place|option|cafe|restaurant|stop))?\b",
     rf"\b(?:option|number|choice)\s*(?:#|number)?\s*(?:{_POSITION_WORD}|one|two|three|four|five)\b",
+    r"\b(?:option|choice)\s+(?:ay|eh|be|bee|see|sea|dee|[a-e])(?=\s*(?:$|[.,!?]|please\b|now\b))",
     rf"^\s*(?:the\s+)?(?:{_POSITION_WORD}|one|two|three|four|five)(?:\s+(?:one|place|option|cafe|restaurant|stop))?\s*[.!?]*\s*$",
     r"\b(?:go there|take me there|let'?s go there|head there|navigate there)\b",
     r"\b(?:that|this)\s+(?:one|place|cafe|restaurant|stop|shop)\b",

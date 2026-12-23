@@ -1,12 +1,13 @@
 /**
  * Carries out spoken journey requests with the actions the app already has:
  * its GPS, place search, route loading, navigation start and demo drive. It
- * decides what may start and what to say, and never guesses where someone is.
+ * decides what may start and what to say. Without a live fix it uses the last
+ * known position, or the start on screen, and says that it did.
  */
 import type { Place, RouteResponse } from '../types.ts'
 import { formatDistance, formatMinutes } from './geo.ts'
 import type { GeoAcquireResult, GeoPosition } from './geolocation.ts'
-import { assessFix, geoFailureMessage } from './geolocation.ts'
+import { assessFix, geoFailureMessage, LAST_KNOWN_LIMITS } from './geolocation.ts'
 import { parseJourneyCommand, spokenPlace, type JourneyCommand } from './journeyCommand.ts'
 import { sound } from './soundsLike.ts'
 
@@ -50,6 +51,15 @@ const NO = /^(?:no|nope|cancel|no thanks|never ?mind|नहीं|रहने �
 const nameOf = (place: Place | null) => (place?.name || place?.label || '').split(',')[0]
 const say = (reply: string, started = false): JourneyAnswer => ({ reply, started })
 
+/** "Using your last known location, from 5 minutes ago." */
+export function locationNote(position: GeoPosition, hi: boolean, now = Date.now()): string {
+  const minutes = Math.round((now - (position.timestamp ?? now)) / 60_000)
+  if (minutes < 2) return hi ? 'आपकी अनुमानित लोकेशन से।' : 'Using your approximate location.'
+  const [n, en, hindi] = minutes < 60 ? [minutes, 'minute', 'मिनट'] : minutes < 2880
+    ? [Math.round(minutes / 60), 'hour', 'घंटे'] : [Math.round(minutes / 1440), 'day', 'दिन']
+  return hi ? `${n} ${hindi} पहले की लोकेशन से।` : `Using your last known location, from ${n} ${en}${n === 1 ? '' : 's'} ago.`
+}
+
 /** Whether the place found plausibly is the one that was said. */
 export function soundsRight(said: string, place: Place): boolean {
   const words = said.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? []
@@ -77,7 +87,11 @@ export function createJourneyVoice(actions: JourneyActions, clock: () => number 
     waiting = { kind: 'where', command, until: clock() + WAIT_MS }
     return say(hi ? 'आप कहाँ जाना चाहते हैं?' : 'Where would you like to go?')
   }
-  const usable = (acquired: GeoAcquireResult) => acquired.position && assessFix(acquired.position, clock()).usable ? acquired.position : null
+  const usable = (acquired: GeoAcquireResult) => acquired.position
+    && assessFix(acquired.position, clock(), acquired.lastKnown ? LAST_KNOWN_LIMITS : {}).usable ? acquired.position : null
+  /** Says so when the position is not a live one. */
+  const note = (acquired: GeoAcquireResult | null, hi: boolean) => acquired?.position && acquired.lastKnown
+    ? `${locationNote(acquired.position, hi, clock())} ` : ''
   const hereOf = (fix: GeoPosition, hi: boolean): Place => {
     const name = hi ? 'आपकी लोकेशन' : 'Current location'
     return { label: name, name, sublabel: '', lat: fix.lat, lon: fix.lon, city: '' }
@@ -103,29 +117,19 @@ export function createJourneyVoice(actions: JourneyActions, clock: () => number 
     return { place, doubt: !soundsRight(name, place) }
   }
 
-  async function goLive(fix: GeoPosition, to: Place, hi: boolean): Promise<JourneyAnswer> {
-    const shown = await actions.show(hereOf(fix, hi), to)
+  async function goLive(fix: GeoPosition, to: Place, hi: boolean, before = '', from = hereOf(fix, hi)): Promise<JourneyAnswer> {
+    const shown = await actions.show(from, to)
     if (!shown.ok || !shown.route) return say(shown.error ?? (hi ? 'रास्ता नहीं मिला। फिर से कोशिश कीजिए।' : 'I could not find a route there. Please try again.'))
     // A made-up line is fine for a demo, never for a real driver.
     if (shown.route.source !== 'live') return say(hi
       ? 'अभी असली रास्ता नहीं मिल रहा, इसलिए नेविगेशन शुरू नहीं किया।'
       : 'I can’t get a real route right now, so I haven’t started navigation. Please try again in a moment.')
     actions.startLive(fix)
-    return started(to, shown.route, hi)
+    return started(to, shown.route, hi, before)
   }
-  const started = (to: Place | null, route: RouteResponse, hi: boolean) => say(hi
+  const started = (to: Place | null, route: RouteResponse, hi: boolean, before = '') => say(before + (hi
     ? `${nameOf(to)} के लिए नेविगेशन शुरू। ${describe(route, true)}।`
-    : `Starting navigation to ${nameOf(to)}. ${describe(route, false)}.`, true)
-
-  /** Start from the fix, asking first when it is only roughly known. */
-  function fromHere(fix: GeoPosition, to: Place, hi: boolean) {
-    const check = assessFix(fix, clock())
-    if (!check.approximate) return goLive(fix, to, hi)
-    const off = check.accuracyM != null ? (hi ? `, करीब ${Math.round(check.accuracyM)} मीटर तक` : `, within about ${Math.round(check.accuracyM)} metres`) : ''
-    return confirm(
-      hi ? `आपकी लोकेशन पक्की नहीं है${off}। यहीं से ${nameOf(to)} के लिए शुरू करूँ?` : `Your location is only approximate${off}. Start to ${nameOf(to)} from there anyway?`,
-      () => goLive(fix, to, hi), hi ? 'ठीक है, शुरू नहीं किया।' : 'Okay, I haven’t started.')
-  }
+    : `Starting navigation to ${nameOf(to)}. ${describe(route, false)}.`), true)
 
   async function start(command: JourneyCommand, hi: boolean, checked?: Place): Promise<JourneyAnswer> {
     const { end, route, chosen, start: from } = actions.now()
@@ -153,7 +157,13 @@ export function createJourneyVoice(actions: JourneyActions, clock: () => number 
         `${text} ${hi ? 'नेविगेशन वहीं से चलता है जहाँ आप हैं। आपकी लोकेशन से शुरू करूँ?' : 'Navigation has to begin where you are. Start from your location instead?'}`,
         () => goLive(fix, to, hi), hi ? 'ठीक है, रास्ता स्क्रीन पर है।' : 'Okay, the route stays on the screen.')
     }
-    if (!fix) return noLocation(acquired, to, hi)
+    if (!fix) {
+      // Never located on this device: the start the driver chose is the next best thing.
+      if (!from || !chosen || command.fromHere) return noLocation(acquired, to, hi)
+      return goLive({ lat: from.lat, lon: from.lon, accuracy: null, speed: null, heading: null, timestamp: clock() }, to, hi, hi
+        ? `आपकी लोकेशन नहीं मिली, इसलिए ${nameOf(from)} से शुरू कर रहा हूँ। `
+        : `I can’t see your location, so this starts from ${nameOf(from)}. `, from)
+    }
     // The route already chosen on screen is kept when the driver is standing on it.
     if (!command.destination && !command.fromHere && route?.source === 'live' && !assessFix(fix, clock()).approximate) {
       const off = actions.offRoute(acquired)
@@ -165,7 +175,7 @@ export function createJourneyVoice(actions: JourneyActions, clock: () => number 
         hi ? `आप इस रास्ते से ${formatDistance(off)} दूर हैं। जहाँ आप हैं वहीं से शुरू करूँ?` : `You are ${formatDistance(off)} from this route. Shall I start from where you are now?`,
         () => goLive(fix, to, hi), hi ? 'ठीक है, शुरू नहीं किया।' : 'Okay, I haven’t started.')
     }
-    return fromHere(fix, to, hi)
+    return goLive(fix, to, hi, note(acquired, hi))
   }
 
   const didYouMean = (place: Place, yes: () => Promise<JourneyAnswer>, hi: boolean) => confirm(
@@ -173,7 +183,7 @@ export function createJourneyVoice(actions: JourneyActions, clock: () => number 
     yes, hi ? 'ठीक है। जगह का नाम फिर से बताइए।' : 'Okay. Please say the place again.')
 
   /** Load what was asked for onto the map. Null when the route on screen is already the one. */
-  async function lookAt(command: JourneyCommand, hi: boolean, checked?: Place): Promise<{ answer: JourneyAnswer } | { from: Place | null; to: Place | null; route: RouteResponse }> {
+  async function lookAt(command: JourneyCommand, hi: boolean, checked?: Place): Promise<{ answer: JourneyAnswer } | { from: Place | null; to: Place | null; route: RouteResponse; before?: string }> {
     const { start: planned, end, route, chosen } = actions.now()
     const named = command.destination || command.origin || command.fromHere
     if (!named && !checked) return route ? { from: planned, to: end, route } : { answer: askWhere(command, hi) }
@@ -201,26 +211,26 @@ export function createJourneyVoice(actions: JourneyActions, clock: () => number 
     else return { answer: noLocation(acquired!, to, hi) }
     const shown = await actions.show(from, to)
     if (!shown.ok || !shown.route) return { answer: say(shown.error ?? (hi ? 'रास्ता नहीं मिला। फिर से कोशिश कीजिए।' : 'I could not find a route there. Please try again.')) }
-    return { from, to, route: shown.route }
+    return { from, to, route: shown.route, before: command.origin || !fix ? '' : note(acquired, hi) }
   }
 
   async function preview(command: JourneyCommand, hi: boolean, checked?: Place): Promise<JourneyAnswer> {
     const seen = await lookAt(command, hi, checked)
     if ('answer' in seen) return seen.answer
     actions.preview()
-    const { from, to, route } = seen
-    return say(hi
+    const { from, to, route, before = '' } = seen
+    return say(before + (hi
       ? `${nameOf(from)} से ${nameOf(to)} का रास्ता: ${describe(route, true)}। तैयार हों तो कहिए, नेविगेशन शुरू करो।`
-      : `Here is the route from ${nameOf(from)} to ${nameOf(to)}: ${describe(route, false)}. Say “start navigation” when you are ready.`)
+      : `Here is the route from ${nameOf(from)} to ${nameOf(to)}: ${describe(route, false)}. Say “start navigation” when you are ready.`))
   }
 
   async function demo(command: JourneyCommand, hi: boolean, checked?: Place): Promise<JourneyAnswer> {
     const seen = await lookAt(command, hi, checked)
     if ('answer' in seen) return seen.answer
     actions.startDemo()
-    return say(hi
+    return say((seen.before ?? '') + (hi
       ? `${nameOf(seen.from)} से ${nameOf(seen.to)} की डेमो ड्राइव शुरू। यह असली नेविगेशन नहीं है।`
-      : `Starting a demo drive from ${nameOf(seen.from)} to ${nameOf(seen.to)}. This is a simulation, not real navigation.`, true)
+      : `Starting a demo drive from ${nameOf(seen.from)} to ${nameOf(seen.to)}. This is a simulation, not real navigation.`), true)
   }
 
   /** Requests made while a drive is running. Null: the server knows stops and changes of destination. */

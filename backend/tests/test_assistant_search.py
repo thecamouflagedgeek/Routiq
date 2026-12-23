@@ -193,7 +193,7 @@ class AssistantSearchMockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(serp.await_args.kwargs["lat"], 19.06)
         self.assertEqual(serp.await_args.kwargs["lon"], 72.83)
 
-    async def test_stale_gps_does_not_fall_back_to_route_origin(self):
+    async def test_old_gps_is_searched_around_never_the_route_origin(self):
         serp = AsyncMock(return_value=[])
         with patch.object(settings, "serpapi_api_key", "test-key"), \
              patch("app.services.assistant_search.groq_service.extract_place_search", return_value=None), \
@@ -209,8 +209,9 @@ class AssistantSearchMockTests(unittest.IsolatedAsyncioTestCase):
                     route_end=[18.5, 73.8],
                 )
             )
-        self.assertEqual(result.error_code, "location_stale")
-        serp.assert_not_awaited()
+        self.assertNotEqual(result.error_code, "location_stale")
+        self.assertIn("19.1", str(serp.await_args))
+        self.assertNotIn("72.8,", str(serp.await_args))
 
     async def test_near_destination_uses_destination_not_current_gps(self):
         serp = AsyncMock(return_value=[])

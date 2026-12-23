@@ -68,6 +68,16 @@ export const GEO_LIMITS: GeoLimits = {
   maxAccuracyM: 500,
 }
 
+/** For a position the driver has agreed to: old or rough, but the best there is. */
+export const LAST_KNOWN_LIMITS: Partial<GeoLimits> = {
+  recentMs: Number.POSITIVE_INFINITY,
+  maxAccuracyM: Number.POSITIVE_INFINITY,
+}
+/** A reading vaguer than this says which city, not which road. */
+const ROUGHEST_M = 10_000
+/** How long to wait for a new fix when an earlier one can be used instead. */
+const LAST_KNOWN_WAIT_MS = 4_000
+
 export type FixQuality = 'fresh' | 'approximate' | 'stale' | 'invalid' | 'none'
 export type FixReason =
   | 'ok'
@@ -122,6 +132,8 @@ export interface GeoAcquireResult {
   liveness: LocationLiveness
   tracking: boolean
   source: 'watcher' | 'request' | 'none'
+  /** `position` is an earlier or rough one, because no good fix came in time. */
+  lastKnown?: boolean
 }
 
 export interface GeoSnapshot {
@@ -129,6 +141,8 @@ export interface GeoSnapshot {
   position: GeoPosition | null
   /** Latest saved valid fix, restored on startup as cached (never live). */
   cached: GeoPosition | null
+  /** Latest reading too vague to be a live fix, such as a laptop's Wi-Fi position. */
+  rough?: GeoPosition | null
   status: GeoStatus
   error: string | null
   lastError: string | null
@@ -289,6 +303,22 @@ export function assessFix(
     accuracyM,
     reason: 'ok',
   }
+}
+
+/** The best idea of where the driver is: a live fix, else a rough reading from now, else the last saved one. */
+export function bestKnown(
+  snapshot: Pick<GeoSnapshot, 'position' | 'cached' | 'rough'>,
+  now = Date.now(),
+): GeoPosition | null {
+  const { position, cached, rough } = snapshot
+  if (position && assessFix(position, now).usable) return position
+  const saved = position && (!cached || (position.timestamp ?? 0) >= (cached.timestamp ?? 0)) ? position : cached
+  if (saved && assessFix(saved, now).usable) return saved
+  // Speed and heading describe a moment that has passed.
+  const still = (p: GeoPosition): GeoPosition => ({ ...p, speed: null, heading: null })
+  if (rough && assessFix(rough, now).recent) return still(rough)
+  if (saved && assessFix(saved, now, LAST_KNOWN_LIMITS).usable) return still(saved)
+  return rough ? still(rough) : null
 }
 
 /**
@@ -698,6 +728,40 @@ export class GeoAcquirer {
     return task
   }
 
+  /**
+   * Like acquire(), but never empty-handed when the driver has been located
+   * before: after a short wait the last known or a rough position is returned,
+   * marked lastKnown. The search for a live fix goes on in the background.
+   */
+  async locate(waitMs = LAST_KNOWN_WAIT_MS): Promise<GeoAcquireResult> {
+    const live = this.acquire()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let unsubscribe = () => {}
+    const patience = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        const settle = () => { if (bestKnown(this.snapshot, this.now())) resolve(null) }
+        unsubscribe = this.subscribe(settle)
+        settle()
+      }, waitMs)
+    })
+    const result = await Promise.race([live, patience])
+    clearTimeout(timer)
+    unsubscribe()
+    if (result?.position) return result
+    const position = bestKnown(this.snapshot, this.now())
+    if (!position) return result ?? live
+    const check = assessFix(position, this.now(), LAST_KNOWN_LIMITS)
+    return {
+      ...(result ?? this.resultFromState()),
+      position,
+      approximate: check.approximate,
+      ageMs: check.ageMs,
+      accuracyM: check.accuracyM,
+      quality: check.quality,
+      lastKnown: !assessFix(position, this.now()).usable,
+    }
+  }
+
   private async refreshPermission(): Promise<GeoPermission> {
     if (!this.env.queryPermission) return this.snapshot.permission
     try {
@@ -754,6 +818,7 @@ export class GeoAcquirer {
         accuracy_m: check.accuracyM,
         age_ms: check.ageMs,
       })
+      if (check.reason === 'low-accuracy' && (check.accuracyM ?? Infinity) <= ROUGHEST_M) this.snapshot = { ...this.snapshot, rough: pos }
       const existing = this.snapshot.position ? assessFix(this.snapshot.position, now) : null
       if (existing?.usable) {
         // One poor reading must not throw away a good live fix.

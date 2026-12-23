@@ -1,7 +1,7 @@
 import { Room, RoomEvent, ConnectionState } from 'livekit-client'
 import { request } from '../api'
 import type { RouteResponse, LatLng, Hazard, DriverState, Segment, JourneyState } from '../../types'
-import { assessFix, type GeoPosition, type GeoStatus } from '../../lib/geolocation.ts'
+import { assessFix, LAST_KNOWN_LIMITS, type GeoPosition, type GeoStatus } from '../../lib/geolocation.ts'
 
 export interface Target {
   name: string
@@ -31,7 +31,7 @@ interface Answer {
   journey?: JourneyState | null
   journey_action?: string | null
   journey_route?: RouteResponse | null
-  action?: { type: string; search?: Record<string, unknown> } | null
+  action?: { type: string; say?: string; search?: Record<string, unknown> } | null
 }
 export interface Journey {
   route: RouteResponse | null
@@ -48,17 +48,14 @@ export interface Journey {
 
 export function fix(position: GeoPosition | null): LatLng | null {
   if (!position) return null
-  // The assistant keeps its existing 45 s freshness rule. Coordinates are
-  // validated the same way as the rest of the app.
-  const check = assessFix(position, Date.now(), {
-    freshMs: 45_000,
-    recentMs: 45_000,
-    accurateM: Number.POSITIVE_INFINITY,
-    maxAccuracyM: Number.POSITIVE_INFINITY,
-  })
-  if (!check.usable) return null
+  // Coordinates are validated the same way as the rest of the app. Old or rough
+  // ones are used too, and told apart by gps_status.
+  if (!assessFix(position, Date.now(), LAST_KNOWN_LIMITS).usable) return null
   return [position.lat, position.lon]
 }
+
+/** Whether the position can be called where the driver is now. */
+export const isLive = (position: GeoPosition | null) => assessFix(position).usable
 
 function segmentInfo(s: Segment) {
   return { id: s.id, name: s.name, score: s.safety_score, risk: s.risk_level === "SAFE" ? "lower estimate" : s.risk_level,
@@ -69,7 +66,8 @@ function segmentInfo(s: Segment) {
 export function snapshot(j: Journey) {
   const { route, position, driver } = j
   const gps = fix(position)
-  const gpsStatus = gps ? 'available' : position?.timestamp != null ? 'stale' : j.geoStatus
+  const now = gps && isLive(position)
+  const gpsStatus = now ? 'available' : gps ? 'last_known' : position?.timestamp != null ? 'stale' : j.geoStatus
   let distance = Infinity
   let index = 0
   if (route && gps) {
@@ -81,7 +79,7 @@ export function snapshot(j: Journey) {
       }
     })
   }
-  const onRoute = distance < 250
+  const onRoute = Boolean(now) && distance < 250
   if (!onRoute) index = 0
   const live = route?.source === 'live'
   const step = route ? Math.max(1, Math.ceil(route.geometry.length / 120)) : 1

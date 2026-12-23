@@ -147,8 +147,17 @@ def _title_tokens(title: str) -> set[str]:
 _ORDINAL = r"(?:first|1st|one|1|second|2nd|two|2|third|3rd|three|3|fourth|4th|four|4|fifth|5th|five|5|last|\d+)"
 
 
+_LETTERS = {"a": 0, "ay": 0, "eh": 0, "b": 1, "be": 1, "bee": 1, "c": 2, "see": 2, "sea": 2, "d": 3, "dee": 3, "e": 4}
+_LETTER = re.compile(
+    r"\b(?:option|choice|number)\s+(ay|eh|be|bee|see|sea|dee|[a-e])(?=\s*(?:$|[.,!?]|please\b|now\b))"
+    r"|^\s*(?:(?:pick|choose|select|go with|take me to)\s+)?([a-e])\s*[.!?]*$")
+
+
 def _position_index(text: str, total: int) -> tuple[bool, int | None]:
     t = _norm(text)
+    letter = _LETTER.search(t)
+    if letter:
+        return True, _LETTERS[letter.group(1) or letter.group(2)]
     patterns = [
         rf"\b(?:number|option|place|choice)\s*(?:#|number)?\s*{_ORDINAL}(?=\s*(?:$|[.,!?]|one\b|place\b|option\b|cafe\b|restaurant\b|stop\b|please\b|now\b))",
         rf"\b(?:the|go with|choose|select|take me to|let'?s go to|let us go to)\s+{_ORDINAL}(?:\s+(?:one|place|option|cafe|restaurant|stop))?(?=\s*(?:$|[.,!?]|please\b|now\b))",

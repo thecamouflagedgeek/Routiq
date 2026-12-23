@@ -23,6 +23,7 @@ from app.services.intent import (
     is_place_selection,
     is_resume_journey,
 )
+from app.services.journey_command import JOURNEY_COMMANDS, command_action, journey_command, journey_reply
 from app.services.place_selection import extract_named_destination, resolve_place_selection
 
 Point = tuple[Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=-180, le=180)]]
@@ -47,7 +48,7 @@ class Turn(BaseModel):
     journey_state: JourneyState | None = None
     journey: dict
     history: list[str] = Field(default_factory=list, max_length=8)
-    previous: list[dict] = Field(default_factory=list, max_length=3)
+    previous: list[dict] = Field(default_factory=list, max_length=10)  # as many as one search returns
 
 
 CATEGORIES = {
@@ -64,20 +65,27 @@ DESCRIPTIONS = {
     "conditions": "Weather, visibility or current route traffic",
     "alternatives": "Compare routes for a less demanding journey",
     "nearby": "Find facilities including food, breaks, hospitals or emergency departments",
+    "journey": "ONLY when the driver asks to start or begin the trip, preview its route, or run the demo drive",
     "previous": "Compare earlier results or request directions to one of them",
 }
+
+
+JOURNEY_WORDS = re.compile(
+    r"\b(?:start|begin|go|drive|demo|simulat\w*|preview|navigat\w*|journey|trip|shuru|chalo|chalu)\b|शुरू|चल|डेमो", re.I)
 
 
 def schema(name):
     fields = {}
     if name == "nearby":
         fields["category"] = {"type": "string", "enum": list(CATEGORIES)}
+    if name == "journey":
+        fields["command"] = {"type": "string", "enum": list(JOURNEY_COMMANDS)}
     if name == "previous":
         fields["index"] = {"type": "integer", "minimum": 0, "maximum": 2}
     return {"type": "function", "function": {
         "name": name, "description": DESCRIPTIONS[name],
         "parameters": {"type": "object", "properties": fields,
-                       "required": ["category"] if name == "nearby" else []}}}
+                       "required": {"nearby": ["category"], "journey": ["command"]}.get(name, [])}}}
 
 
 async def nearby(point, category):
@@ -106,7 +114,7 @@ async def nearby(point, category):
 
 async def conditions(turn):
     if not turn.gps:
-        return {"error": "No fresh GPS fix"}
+        return {"error": "No location"}
     weather = await get_weather(turn.gps) if settings.has_weather else None
     if weather and (weather.get("source") != "live" or time.time() - (weather.get("observed_at") or 0) > 3600):
         weather = None
@@ -225,6 +233,15 @@ async def _recommend_existing(turn: Turn):
             args = json.loads(fn["arguments"])
             if not isinstance(args, dict):
                 raise ValueError("Invalid tool arguments")
+            if name == "journey":
+                command = args.get("command")
+                # The model may only name a wish the driver's own words can carry.
+                if command not in JOURNEY_COMMANDS or not JOURNEY_WORDS.search(turn.text):
+                    if len(calls) == 1:
+                        evidence["road"] = turn.journey
+                    continue
+                return {"reply": journey_reply(command, turn.language), "places": [], "proposal": None,
+                        "tools": ["journey"], "action": command_action(command, turn.text)}
             if name == "road":
                 evidence[name] = turn.journey
             elif name == "conditions":
@@ -286,7 +303,7 @@ async def _recommend_existing(turn: Turn):
         reply = place_reply(places, hi, evidence.get("nearby", {}).get("category"))
     elif ("nearby" in evidence or "previous" in evidence) and not places:
         if not turn.gps:
-            reply = "ताज़ा GPS लोकेशन नहीं मिली।" if hi else "I need a fresh GPS fix to find nearby places."
+            reply = "आपकी GPS लोकेशन नहीं मिली।" if hi else "I need your GPS location to find nearby places."
         else:
             reply = "पास की जगह की पुष्टि नहीं हुई।" if hi else "I couldn't verify a matching place nearby."
     elif "alternatives" in evidence and len(evidence["alternatives"]) < 2:
@@ -313,11 +330,10 @@ def _uses_shared_chat(turn: Turn) -> bool:
     if re.search(r"\bemergency\s+(?:department|room)\b", turn.text, re.I):
         return False
     state = turn.journey_state
-    if state and state.search_context:
-        outcome = resolve_place_selection(
-            turn.text,
-            {"results": [place.model_dump() for place in state.search_context]},
-        )
+    listed = [place.model_dump() for place in state.search_context] if state and state.search_context else [
+        {**place, "title": place.get("name")} for place in turn.previous]
+    if listed:
+        outcome = resolve_place_selection(turn.text, {"results": listed})
         if outcome.status in ("selected", "ambiguous", "incomplete_coordinates"):
             return True
     if state and (state.pending_stop_candidate or state.pending_permanent_change):
@@ -325,6 +341,7 @@ def _uses_shared_chat(turn: Turn) -> bool:
             return True
     return bool(
         is_location_identification_request(turn.text)
+        or journey_command(turn.text)
         or is_place_search(turn.text)
         or extract_named_destination(turn.text)
         or is_place_selection(turn.text)
@@ -364,7 +381,7 @@ async def _recommend_with_shared_chat(turn: Turn) -> dict:
     if turn.gps is None:
         road_context.pop("lat", None)
         road_context.pop("lon", None)
-    gps_status = "available" if turn.gps else turn.gps_status
+    gps_status = "available" if turn.gps and turn.gps_status != "last_known" else turn.gps_status
     if gps_status == "unknown":
         gps_status = str(road_context.get("gps_status") or "unknown")
     messages = [
