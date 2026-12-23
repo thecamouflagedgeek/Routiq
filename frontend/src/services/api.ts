@@ -21,6 +21,7 @@ import type {
   TTSResponse,
 } from '../types'
 import { buildRouteQuery } from '../lib/routeQuery.ts'
+import { SttHttpError, classifySttStatus } from './audio/sttErrors.ts'
 
 const API_BASE_URL = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
 
@@ -216,14 +217,15 @@ export const api = {
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       })
       if (!res.ok) {
-        const body = await res.text().catch(() => '')
-        throw new Error(`API ${res.status}: ${body.slice(0, 200)}`)
+        const category = classifySttStatus(res.status)
+        throw new SttHttpError(res.status, category, `API ${res.status}: ${category}`)
       }
       const data = (await res.json()) as TranscribeResponse
       return {
         ...data,
         provider: data.provider ?? 'sarvam',
         fallback: Boolean(data.fallback),
+        http_status: typeof data.http_status === 'number' ? data.http_status : res.status,
       }
     } finally {
       window.clearTimeout(timer)

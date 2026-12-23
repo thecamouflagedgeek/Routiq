@@ -1904,21 +1904,32 @@ async def fatigue_transcribe(
     file: UploadFile = File(...),
     language_hint: str = Form("auto"),
 ) -> TranscribeResponse:
-    """Sarvam Saaras v3 STT. Any failure returns source="error" so the
-    frontend falls back to browser STT — and NEVER raises fatigue risk."""
+    """Sarvam Saaras v3 STT. Any failure returns source="browser" with a
+    sanitized error_code/http_status so the frontend can diagnose or fall back
+    to browser STT — and NEVER raises fatigue risk."""
     audio = await file.read()
     if not audio:
-        return TranscribeResponse(error="empty audio")
+        return TranscribeResponse(
+            error="Empty audio payload",
+            error_code="invalid_audio",
+            fallback_reason="INVALID_AUDIO",
+        )
     result = await sarvam_service.transcribe(audio, language_hint=language_hint)
     if not result:
+        err = getattr(sarvam_service, "last_stt_error", None) or {}
+        code = err.get("error_code") or "provider_error"
+        http_status = err.get("http_status")
+        message = err.get("message") or "Sarvam STT unavailable — falling back to browser speech recognition"
         return TranscribeResponse(
             transcript=None,
             language_code=language_hint if language_hint and language_hint != "auto" else "auto",
             source="browser",
             provider="browser",
             fallback=True,
-            fallback_reason="SARVAM_API_ERROR",
-            error="Sarvam STT unavailable — falling back to browser speech recognition",
+            fallback_reason=f"SARVAM_{code.upper()}",
+            error=message,
+            error_code=code,
+            http_status=http_status,
         )
     return TranscribeResponse(
         transcript=result.get("transcript"),

@@ -16,8 +16,34 @@ import time
 from collections import OrderedDict
 from typing import Any
 
+import httpx
+
 from app.config import settings
 from app.services.http import Log, request_with_retry, safe_exc
+
+
+def classify_stt_error(exc: BaseException | None, status_code: int | None = None) -> tuple[str, int | None, str]:
+    """Map an upstream STT failure into a sanitized (code, http_status, message)."""
+    if status_code is None and exc is not None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    if isinstance(exc, httpx.TimeoutException):
+        return ("timeout", status_code, "Sarvam STT request timed out")
+    if isinstance(exc, (httpx.NetworkError, httpx.ConnectError, httpx.ReadError)):
+        return ("network_error", status_code, "Could not reach Sarvam STT provider")
+    if status_code == 400:
+        return ("invalid_request", 400, "Sarvam STT rejected the audio payload (HTTP 400)")
+    if status_code in (401, 403):
+        return ("auth_error", status_code, f"Sarvam STT authentication failed (HTTP {status_code})")
+    if status_code == 404:
+        return ("not_found", 404, "Sarvam STT endpoint or model was not found (HTTP 404)")
+    if status_code == 429:
+        return ("rate_limited", 429, "Sarvam STT rate limit reached (HTTP 429)")
+    if status_code is not None and status_code >= 500:
+        return ("provider_error", status_code, f"Sarvam STT server error (HTTP {status_code})")
+    if status_code is not None:
+        return ("http_error", status_code, f"Sarvam STT failed (HTTP {status_code})")
+    return ("provider_error", None, "Sarvam STT unavailable")
 
 # Deterministic TTS phrases are cached to cut latency + API spend. Only
 # short, fixed utterances qualify (personalized replies never are). The
@@ -57,6 +83,7 @@ class SarvamService:
         self.tts_model = settings.sarvam_tts_model
         self.tts_voice = settings.sarvam_tts_voice
         self.timeout = settings.sarvam_timeout
+        self.last_stt_error: dict[str, Any] | None = None
 
     @property
     def available(self) -> bool:
@@ -75,8 +102,23 @@ class SarvamService:
         """Transcribe audio via Saaras v3. Returns None on any failure.
 
         Response shape (Sarvam): {request_id, transcript, language_code}.
+        Error classification is recorded on ``self.last_stt_error`` without
+        exposing API keys or raw upstream response bodies.
         """
-        if not self.available or not audio_bytes:
+        self.last_stt_error = None
+        if not self.available:
+            self.last_stt_error = {
+                "error_code": "auth_error",
+                "http_status": None,
+                "message": "Sarvam STT API key is not configured",
+            }
+            return None
+        if not audio_bytes:
+            self.last_stt_error = {
+                "error_code": "invalid_audio",
+                "http_status": None,
+                "message": "Empty audio payload",
+            }
             return None
         try:
             files = {
@@ -94,7 +136,15 @@ class SarvamService:
                 timeout=self.timeout,
                 tag="sarvam",
             )
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                code, status_code, message = classify_stt_error(None, resp.status_code)
+                self.last_stt_error = {
+                    "error_code": code,
+                    "http_status": status_code,
+                    "message": message,
+                }
+                Log.warn("sarvam", f"stt failed ({code}, HTTP {status_code}) — browser STT fallback")
+                return None
             data = resp.json()
             transcript = (data.get("transcript") or "").strip()
             # A successful silent clip is distinct from a provider failure.
@@ -105,7 +155,13 @@ class SarvamService:
                 "provider": "sarvam",
             }
         except Exception as exc:  # noqa: BLE001 — fail soft
-            Log.warn("sarvam", f"stt failed ({safe_exc(exc)}) — browser STT fallback")
+            code, status_code, message = classify_stt_error(exc)
+            self.last_stt_error = {
+                "error_code": code,
+                "http_status": status_code,
+                "message": message,
+            }
+            Log.warn("sarvam", f"stt failed ({code}, {safe_exc(exc)}) — browser STT fallback")
             return None
 
     # ------------------------------------------------------------------ TTS

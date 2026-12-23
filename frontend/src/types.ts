@@ -550,6 +550,8 @@ export interface TranscribeResponse {
   fallback: boolean
   fallback_reason?: string | null
   error: string
+  error_code?: string | null
+  http_status?: number | null
 }
 
 export interface GeocodeResult {

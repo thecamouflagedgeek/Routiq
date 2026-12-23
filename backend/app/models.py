@@ -737,6 +737,8 @@ class TranscribeResponse(BaseModel):
     fallback: bool = True
     fallback_reason: Optional[str] = None
     error: str = ""
+    error_code: Optional[str] = None
+    http_status: Optional[int] = None
 
 
 class ConfigResponse(BaseModel):
