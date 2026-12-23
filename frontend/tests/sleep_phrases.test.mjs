@@ -21,7 +21,6 @@ const { afterWakePhrase } = await import('../src/lib/wakePhrase.ts')
 const { detectSleepTrigger, sleepTriggerNotice } = await import('../src/lib/voiceVocabulary.ts')
 const {
   detectSleepDisclosure,
-  sleepDisclosureReply,
   classifyIntentClient,
 } = await import('../src/services/conversation/phrases.ts')
 
