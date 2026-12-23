@@ -7,6 +7,14 @@
  * normal parameters" — they say "Good to hear."
  */
 import type { DriverRiskState, RoadContext } from '../../types'
+import { distance } from '../../lib/soundsLike.ts'
+import {
+  LANGUAGE_ANSWERS,
+  normalizeVoiceText,
+  sleepTriggerNotice,
+  detectSleepTrigger,
+  type SleepTrigger,
+} from '../../lib/voiceVocabulary.ts'
 
 export const INTRO =
   "Hi, I'm Routiq, your driving companion. I'll check in with you from time to time during the drive. If you start feeling tired, just tell me."
@@ -137,8 +145,8 @@ export function languageEnglishName(code: string): string {
 /** Recognizable names per language — English names plus native script, so
  *  "Hindi", "हिंदी", "தமிழ்" or "English please" all resolve. */
 const LANG_DETECT: Record<string, string[]> = {
-  'en-IN': ['english'],
-  'hi-IN': ['hindi', 'hindhi', 'हिंदी', 'हिन्दी'],
+  'en-IN': [...LANGUAGE_ANSWERS['en-IN']],
+  'hi-IN': [...LANGUAGE_ANSWERS['hi-IN']],
   'ta-IN': ['tamil', 'தமிழ்'],
   'te-IN': ['telugu', 'తెలుగు'],
   'kn-IN': ['kannada', 'ಕನ್ನಡ'],
@@ -153,14 +161,42 @@ const LANG_DETECT: Record<string, string[]> = {
 /** Extract the language a driver named in their reply. Returns the BCP-47
  *  code, or null when no language name is present. */
 export function detectLanguage(text: string): string | null {
-  const t = (text || '').toLowerCase().trim()
+  const t = normalizeVoiceText(text)
   if (!t) return null
+  const words = t.match(/[\p{L}\p{M}]+/gu) ?? []
+  const found = new Set<string>()
   for (const [code, names] of Object.entries(LANG_DETECT)) {
     for (const name of names) {
-      if (t.includes(name)) return code
+      if (t.includes(name.toLowerCase())) found.add(code)
     }
   }
-  return null
+  if (found.size > 0) {
+    const matches = [...found]
+    return matches.length === 1 ? matches[0] : null
+  }
+  // A slightly misheard language name still counts when it is unambiguous.
+  for (const word of words) {
+    if (word.length < 4) continue
+    for (const [code, names] of Object.entries(LANG_DETECT)) {
+      if (names.some((name) => distance(word, name.toLowerCase()) <= (name.length > 6 ? 2 : 1))) {
+        found.add(code)
+      }
+    }
+  }
+  const matches = [...found]
+  return matches.length === 1 ? matches[0] : null
+}
+
+/** Local, LLM-free reply for sleepiness or dizziness. Never changes the journey. */
+export function sleepDisclosureReply(trigger: SleepTrigger, language = 'en-IN'): string {
+  const notice = sleepTriggerNotice(trigger, language)
+  if (trigger.kind === 'dizzy' || trigger.severity === 'severe') return notice
+  return fatigueReply('significant')
+}
+
+/** True when the utterance is a local sleepiness/dizziness statement. */
+export function detectSleepDisclosure(text: string): SleepTrigger | null {
+  return detectSleepTrigger(text)
 }
 
 /** Short acknowledgements after a healthy response. Then: silence.
@@ -338,6 +374,8 @@ const SIGNIFICANT_FATIGUE_RE =
 export function fatigueSeverityClient(text: string): 'tired' | 'significant' | 'severe' | null {
   const t = (text || '').trim().toLowerCase()
   if (!t) return null
+  const trigger = detectSleepTrigger(t)
+  if (trigger) return trigger.severity === 'severe' ? 'severe' : 'significant'
   if (SEVERE_FATIGUE_RE.test(t)) return 'severe'
   if (SIGNIFICANT_FATIGUE_RE.test(t)) return 'significant'
   if (FATIGUE_RE.test(t)) return 'tired'

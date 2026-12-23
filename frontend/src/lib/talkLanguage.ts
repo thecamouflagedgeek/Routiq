@@ -1,12 +1,12 @@
 import { distance } from './soundsLike.ts'
+import { LANGUAGE_ANSWERS } from './voiceVocabulary.ts'
 
 /** The languages Ask Routiq can hold a whole conversation in. */
 export type TalkLanguage = 'en-IN' | 'hi-IN'
 
-const NAMES: Record<string, TalkLanguage> = {
-  english: 'en-IN', inglish: 'en-IN', angrezi: 'en-IN', angreji: 'en-IN',
-  'इंग्लिश': 'en-IN', 'इंगलिश': 'en-IN', 'अंग्रेजी': 'en-IN', 'अंग्रेज\u093cी': 'en-IN',
-  hindi: 'hi-IN', 'हिंदी': 'hi-IN', 'हिन्दी': 'hi-IN', 'हिंदि': 'hi-IN',
+const NAMES: Record<string, TalkLanguage> = {}
+for (const [code, words] of Object.entries(LANGUAGE_ANSWERS) as [TalkLanguage, readonly string[]][]) {
+  for (const word of words) NAMES[word.toLowerCase()] = code
 }
 const tokens = (text: string) => text.toLowerCase().match(/[\p{L}\p{M}]+/gu) ?? []
 
