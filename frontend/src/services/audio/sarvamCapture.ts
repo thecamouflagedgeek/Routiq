@@ -393,6 +393,8 @@ export class SarvamVadCapture {
         rawSamples: rawPcm.length,
       })
       this.setPhase('listening')
+      // Speech was announced, so say that nothing came of it.
+      this.handlers.onFinal?.('', null)
       return
     }
     const durationMs = (pcm.length / 16000) * 1000

@@ -6,13 +6,21 @@ import { SarvamVadCapture } from '../services/audio/sarvamCapture'
 import { AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
 import type { RouteHazard } from '../lib/geo'
 import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCommands'
+import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '../lib/talkLanguage'
+import { closest, sound } from '../lib/soundsLike'
+import { withoutName } from '../lib/wakePhrase'
 import type { WakeState } from '../services/audio/wakeWord'
 import { memories } from '../services/memoryStore'
-import { preferences, setPreference } from '../services/preferences'
+import { preferences, setPreference, usePreferences } from '../services/preferences'
 import { speak, stopSpeaking } from '../services/speech'
 import type { JourneyState, RouteResponse, TTSResponse } from '../types'
 
-const QUICK = ['Hazards ahead', 'Find petrol nearby', 'How much time is left']
+const QUICK = [
+  { ask: 'Hazards ahead', hindi: 'आगे के खतरे' },
+  { ask: 'Find petrol nearby', hindi: 'पास का पेट्रोल पंप' },
+  { ask: 'How much time is left', hindi: 'कितना समय बाकी है' },
+]
+const WHICH_LANGUAGE = 'Which language do you want to talk in, English or Hindi?'
 
 interface Props {
   journey: Journey
@@ -51,11 +59,14 @@ export function RoutiqAssist(props: Props) {
   const [reply, setReply] = useState('')
   const [open, setOpen] = useState(false)
   const [level, setLevel] = useState(0)
+  const [choosing, setChoosing] = useState(false)
+  const hindiButtons = usePreferences().language === 'hi-IN'
   const audio = useRef<AudioContext | null>(null)
   const { active, blocked, setActive, wake } = props
   /** What to do first in a new conversation: a request already spoken, or a greeting. */
   const opening = useRef<string | null>(null)
   const ask = useRef<(text: string) => void>(() => {})
+  const choose = useRef<(language: TalkLanguage) => void>(() => {})
 
   function start(command = '') {
     if (blocked) return
@@ -102,7 +113,9 @@ export function RoutiqAssist(props: Props) {
     let history: string[] = []
     let previous: Target[] = []
     let previousAt = 0
-    let language = 'en-IN'
+    let language: TalkLanguage = preferences().language || 'en-IN'
+    /** Set while Routiq waits to hear which language to use, with what to answer afterwards. */
+    let choice: { held: string; tries: number } | null = null
     let idle = 0
     let markers: Marker[] = []
     const clearMarkers = () => {
@@ -191,40 +204,78 @@ export function RoutiqAssist(props: Props) {
       }
     }
 
-    async function respond(text: string, detected: string | null) {
+    const tell = (text: string) => {
+      last = text
+      setReply(text)
+      void say(text, turn.signal)
+    }
+    const askLanguage = (held: string) => {
+      choice = { held, tries: 0 }
+      setChoosing(true)
+      // Either answer has to be understood, so the engine may not assume one.
+      mic.setLanguage('auto')
+      tell(WHICH_LANGUAGE)
+    }
+    const talkIn = (next: TalkLanguage) => {
+      const held = choice?.held
+      choice = null
+      setChoosing(false)
+      language = next
+      setPreference('language', next)
+      mic.setLanguage(next)
+      if (held) void respond(held)
+      else tell(next === 'hi-IN' ? 'ठीक है, हिंदी में बात करते हैं। बताइए, क्या मदद चाहिए?' : 'Okay, English it is. What do you need?')
+    }
+
+    async function respond(said: string) {
       const signal = turn.signal
-      finalTranscript = text
+      const text = withoutName(said)
+      finalTranscript = said
       const command = text.toLowerCase().replace(/[.,!?।]/g, '').trim()
       const local = localCommand(text)
+      if (choice && local?.kind !== 'end') {
+        setHeard(said)
+        resetTimer()
+        const picked = languageAnswer(text)
+        if (picked) return talkIn(picked)
+        if (choice.tries++ === 0) return tell('Sorry, I missed that. English or Hindi?')
+        // Never hold a driver up: answer in what they are speaking and ask again next time.
+        language = languageOf(text)
+        mic.setLanguage(language)
+        choice = null
+        setChoosing(false)
+      }
       if (local?.kind === 'end' || /^(please )?(stop listening|stop routiq|सुनना बंद करो|सुनना बंद कर दो|बंद करो)$/.test(command)) {
         setActive(false)
         setOpen(false)
         return
       }
-      setHeard(text)
+      setHeard(said)
+      if (!text) return tell(language === 'hi-IN' ? 'जी, बताइए।' : 'Yes? I’m listening.')
+      const change = languageRequest(text)
+      if (change === 'ask') return askLanguage('')
+      if (change) return talkIn(change)
       setStatus('Thinking')
       resetTimer()
       const repeat = /^(repeat( that)?|say that again|दोहराओ|फिर से बोलो)$/.test(command)
-      if (!repeat && detected) language = detected.startsWith('hi') ? 'hi-IN' : 'en-IN'
-      if (detected && detected !== 'auto') mic.setLanguage(language)
       const hindi = language === 'hi-IN'
       const journey = latest.current.journey
       const confirm = /^(yes( please| go ahead| take me there)?|confirm|go ahead|हाँ|हां|हाँ चलो|जी हाँ|haan)$/.test(command)
       const cancel = /^(no|cancel|no thanks|नहीं|रद्द करो)$/.test(command)
-      const choice = pending
+      const offer = pending
       const kept = local?.kind === 'go' ? savedPlace(local.name) : null
       if (!repeat) pending = undefined
       let proposal: Target | null = null
       let answer = ''
       try {
         if (repeat) answer = last || (hindi ? 'अभी कोई जवाब नहीं है।' : 'Nothing to repeat yet.')
-        else if (cancel && choice) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
-        else if (confirm && choice) {
+        else if (cancel && offer) answer = hindi ? 'रास्ता नहीं बदला।' : 'Route unchanged.'
+        else if (confirm && offer) {
           const gps = fix(journey.position)
-          if (!choice || !gps || choice.route !== journey.route || Date.now() > choice.expires) {
+          if (!gps || offer.route !== journey.route || Date.now() > offer.expires) {
             answer = hindi ? 'रास्ता नहीं बदला। फिर से पूछें।' : 'No current confirmation or GPS fix. Route unchanged.'
           } else {
-            const target = choice.target
+            const target = offer.target
             const query = new URLSearchParams({start_lat: String(gps[0]), start_lon: String(gps[1]),
               end_lat: String(target.lat), end_lon: String(target.lon)})
             const route = target.route ?? await request<RouteResponse>('/route?' + query, {signal})
@@ -245,7 +296,7 @@ export function RoutiqAssist(props: Props) {
           answer = await latest.current.onSavePlace(signal)
           if (signal.aborted) return
         } else if (kept === 'unset') {
-          answer = 'You have not set that place yet. You can add it in Settings.'
+          answer = hindi ? 'आपने यह जगह अभी सेट नहीं की है। इसे सेटिंग्स में जोड़ सकते हैं।' : 'You have not set that place yet. You can add it in Settings.'
         } else if (kept) {
           proposal = kept
           answer = hindi ? `${kept.name} का रास्ता लगाऊँ? हाँ या नहीं बोलें।` : `Change your route to ${kept.name}? Say yes or no.`
@@ -318,16 +369,18 @@ export function RoutiqAssist(props: Props) {
     const mic = new SarvamVadCapture({
       onLevel: rms => setLevel(Math.min(1, rms * 14)),
       onPartial: setHeard,
-      onFinal: (text, lang) => {
+      onFinal: text => {
         if (disposed) return
         const speaking = source !== undefined || browserVoice || Date.now() - spokenUntil < 1500
-        if (text && speaking && isEcho(text, last)) {
+        const answered = choice && text.split(/\s+/).length <= 4 && !/^or\b/i.test(text) && languageAnswer(text)
+        if (text && speaking && !answered && isEcho(text, last)) {
+          setHeard(finalTranscript)
           releasePlayback()
           return
         }
         if (text) interrupt()
         releasePlayback()
-        if (text) void respond(text, lang)
+        if (text) void respond(text)
         else setHeard(finalTranscript)
       },
       onTranscriptionError: () => {
@@ -356,15 +409,20 @@ export function RoutiqAssist(props: Props) {
       ask.current = text => {
         interrupt()
         releasePlayback()
-        void respond(text, null)
+        void respond(text)
+      }
+      choose.current = next => {
+        interrupt()
+        releasePlayback()
+        talkIn(next)
       }
       const first = opening.current
       opening.current = null
-      if (first) void respond(first, null)
+      if (!preferences().language) askLanguage(first ?? '')
       else {
-        last = 'I’m listening. What’s up?'
-        setReply(last)
-        void say(last, turn.signal)
+        mic.setLanguage(language)
+        if (first) void respond(first)
+        else tell(language === 'hi-IN' ? 'जी, बताइए। क्या मदद चाहिए?' : 'I’m listening. What’s up?')
       }
     }).catch(() => disconnect('Microphone unavailable.'))
     document.addEventListener('visibilitychange', background)
@@ -373,6 +431,8 @@ export function RoutiqAssist(props: Props) {
     return () => {
       disposed = true
       ask.current = () => {}
+      choose.current = () => {}
+      setChoosing(false)
       resumePlayback?.()
       clearTimeout(idle)
       interrupt()
@@ -434,9 +494,16 @@ export function RoutiqAssist(props: Props) {
         </div>
         {heard && <p className="mt-1 line-clamp-2 text-blue-200">{heard}</p>}
         {reply && <p className="mt-1 max-h-24 overflow-auto" aria-live="polite">{reply}</p>}
-        {active && status !== 'Connecting' && !heard && (
+        {active && choosing && (
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            {([['en-IN', 'English'], ['hi-IN', 'हिंदी']] as const).map(([code, label]) => (
+              <button key={code} lang={code} onClick={() => choose.current(code)} className="min-h-[48px] cursor-pointer rounded-xl bg-white/10 px-3 font-semibold hover:bg-white/20">{label}</button>
+            ))}
+          </div>
+        )}
+        {active && !choosing && status !== 'Connecting' && !heard && (
           <div className="scrollbar-hide -mx-3 mt-2 flex gap-2 overflow-x-auto px-3">
-            {QUICK.map(text => <button key={text} onClick={() => ask.current(text)} className="min-h-[44px] shrink-0 cursor-pointer rounded-xl bg-white/10 px-3 font-medium hover:bg-white/20">{text}</button>)}
+            {QUICK.map(item => <button key={item.ask} onClick={() => ask.current(item.ask)} className="min-h-[44px] shrink-0 cursor-pointer rounded-xl bg-white/10 px-3 font-medium hover:bg-white/20">{hindiButtons ? item.hindi : item.ask}</button>)}
           </div>
         )}
         {!fix(props.journey.position) && <p className="mt-1 text-xs text-amber-300">No GPS. Answers use your planned route.</p>}
@@ -451,7 +518,14 @@ const LABEL: Record<string, string> = { Connecting: 'Opening the microphone', Th
 function savedPlace(name: string): Target | 'unset' | null {
   const wanted = name.toLowerCase().replace(/[.,!?]/g, '').replace(/^(the|my) /, '').replace(/ (please|now)$/, '').trim()
   const { places } = memories()
-  const found = places.find(p => (wanted === 'home' || wanted === 'work') ? p.category === wanted : p.name.toLowerCase() === wanted)
+  const isHome = wanted === 'home' || wanted === 'work'
+  let found = places.find(p => isHome ? p.category === wanted : p.name.toLowerCase() === wanted)
+  if (!found && !isHome) {
+    // A name can be misheard. The driver is asked before the route changes, so a near match is safe.
+    const near = closest(wanted, places.map(p => p.name.toLowerCase()))
+    const alike = places.filter(p => sound(wanted).length >= 3 && sound(p.name) === sound(wanted))
+    found = near ? places.find(p => p.name.toLowerCase() === near) : alike.length === 1 ? alike[0] : undefined
+  }
   if (found) return { name: found.name, lat: found.lat, lon: found.lon }
   return wanted === 'home' || wanted === 'work' ? 'unset' : null
 }

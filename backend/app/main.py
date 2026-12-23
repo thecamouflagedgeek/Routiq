@@ -3,7 +3,6 @@
 Endpoints:
     GET  /api/health
     GET  /api/config
-    POST /api/config
     GET  /api/route
     POST /api/safety-score
     GET  /api/hazards
@@ -14,8 +13,8 @@ Endpoints:
     POST /api/emergency/activate
     GET  /api/emergency/route
 
-No API keys are required to run — every provider has a demo fallback and the
-response always declares whether data is LIVE or DEMO.
+No API keys are required to run — what a missing provider would have supplied
+is left out or treated as neutral, never made up.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import RISK_LEVELS, SUPPORTED_LANGUAGES, SafetyWeights, settings
+from app.config import RISK_LEVELS, SUPPORTED_LANGUAGES, settings
 from app.models import (
     ConfigResponse,
     EmergencyActivateRequest,
@@ -55,6 +54,10 @@ from app.models import (
     RouteResponse,
     RouteSnapshot,
     SafetyScoreRequest,
+    TrafficRequest,
+    TrafficResponse,
+    TrafficRoutesRequest,
+    TrafficRoutesResponse,
     TranscribeResponse,
     TTSRequest,
     TTSResponse,
@@ -105,6 +108,7 @@ from app.services.intent import (
 from app.services.assist import Turn, recommend
 from app.services.livekit_agent import recommendation_room
 from app.services.livekit import livekit_service
+from app.services.live_traffic import live_traffic, traffic_routes
 from app.services.rate_limit import RateLimiter
 from app.services.safety_engine import SafetyEngine, overall_score
 from app.services.sarvam import sarvam_service
@@ -133,6 +137,7 @@ _event_limiter = RateLimiter(120, 60, "events")
 _emergency_limiter = RateLimiter(5, 60, "emergency")
 _token_limiter = RateLimiter(10, 60, "elevenlabs")
 _search_limiter = RateLimiter(20, 60, "assistant_search")
+_traffic_limiter = RateLimiter(10, 60, "traffic")
 
 
 def _limiter_for(path: str) -> RateLimiter | None:
@@ -144,6 +149,8 @@ def _limiter_for(path: str) -> RateLimiter | None:
         return _tts_limiter
     if path == "/api/elevenlabs/token":
         return _token_limiter
+    if path in ("/api/route/traffic", "/api/route/traffic/routes"):
+        return _traffic_limiter
     if path == "/api/assistant/search":
         return _search_limiter
     if path == "/api/emergency/activate":
@@ -211,7 +218,12 @@ async def build_route_response(
     instead of fabricating a fallback route.
     """
     try:
-        return await score_route(await get_route(start, end, via), start, end)
+        found = await get_route(start, end, via)
+        if found["source"] != "live":
+            # The invented fallback line is not a road anyone can drive.
+            Log.warn("routing", "no live routing provider answered")
+            return None
+        return await score_route(found, start, end)
     except Exception as exc:  # noqa: BLE001 — a failed route must not crash chat
         Log.warn("routing", f"route calculation failed: {type(exc).__name__}")
         return None
@@ -240,7 +252,7 @@ async def score_route(found: dict, start, end) -> Optional[RouteResponse]:
         overall_score=score,
         overall_risk=risk,
         overall_color=color,
-        hazards=hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40),
+        hazards=hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40, include_demo=False),
         weather=weather,
         traffic_source=found.get("traffic_source", "none"),
     )
@@ -288,11 +300,11 @@ async def health() -> dict:
 @app.get("/api/config", response_model=ConfigResponse)
 async def get_config() -> ConfigResponse:
     providers = {
-        "routing": "tomtom" if settings.has_routing else "osrm + demo fallback",
+        "routing": "tomtom" if settings.has_routing else "geoapify" if settings.has_geoapify else "osrm",
         "hospitals": "openstreetmap (overpass)",
-        "hazards": "demo layer + user reports",
-        "traffic": "tomtom (live flow)" if settings.has_traffic else "demo (deterministic)",
-        "weather": "openweather" if settings.has_weather else "demo (deterministic)",
+        "hazards": "accident records + user reports",
+        "traffic": "tomtom (live flow)" if settings.has_traffic else "unavailable",
+        "weather": "openweather" if settings.has_weather else "unavailable",
         "ai": "gemini" if settings.has_ai else "scripted",
         "groq": settings.groq_chat_model if settings.has_groq else "unavailable",
         "sarvam_stt": settings.sarvam_stt_model if settings.has_sarvam else "unavailable",
@@ -332,15 +344,6 @@ async def get_config() -> ConfigResponse:
     )
 
 
-@app.post("/api/config")
-async def update_config(weights: dict[str, float]) -> ConfigResponse:
-    current = settings.safety_weights.as_dict()
-    current.update({k: v for k, v in weights.items() if k in current})
-    settings.safety_weights = SafetyWeights(**current)
-    settings.safety_weights.validate()
-    return await get_config()
-
-
 # --------------------------------------------------------------------------
 # Routes & safety scores
 # --------------------------------------------------------------------------
@@ -375,6 +378,28 @@ async def route_options(
     return [route for route in scored if route]
 
 
+@app.post("/api/route/traffic", response_model=TrafficResponse)
+async def route_traffic(req: TrafficRequest) -> TrafficResponse:
+    """Current travel time and traffic level for routes already on screen."""
+    answer = await live_traffic([[list(p) for p in line] for line in req.routes], req.start, req.end)
+    if answer is None:
+        raise HTTPException(status_code=503, detail="Live traffic is unavailable")
+    return answer
+
+
+@app.post("/api/route/traffic/routes", response_model=TrafficRoutesResponse)
+async def route_traffic_routes(req: TrafficRoutesRequest) -> TrafficRoutesResponse:
+    """The quickest routes right now, chosen by live traffic instead of safety."""
+    answer = await traffic_routes(req.start, req.end, [[list(p) for p in line] for line in req.shown])
+    if answer is None:
+        raise HTTPException(status_code=503, detail="Live traffic is unavailable")
+    source, checked_at, options, shown = answer
+    scored = [(await score_route(found, req.start, req.end), reading) for found, reading in options]
+    kept = [(route, reading) for route, reading in scored if route]
+    return TrafficRoutesResponse(source=source, checked_at=checked_at, routes=[r for r, _ in kept],
+                                 traffic=[t for _, t in kept], shown=shown)
+
+
 @app.get("/api/route/alternatives", response_model=list[RouteAlternative])
 async def route_alternatives(
     start_lat: float = Query(ge=-90, le=90),
@@ -397,13 +422,9 @@ async def scored_alternatives(start, end, *, live_only=False) -> list[RouteAlter
             continue
         segments_geo = segment_route(geometry)
         weather = await get_weather(geometry[len(geometry) // 2])
-        if live_only and weather and weather.get("source") != "live":
-            weather = None
         segments = await safety.score_route_async(geometry, segments_geo, weather=weather)
         score, risk, color = overall_score(segments)
-        hazards = hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40)
-        if live_only:
-            hazards = [h for h in hazards if h.source != "demo"]
+        hazards = hazards_svc.all_hazards(start, settings.hazard_radius_m * 3, limit=40, include_demo=False)
         out.append(RouteAlternative(
             id=f"alt-{i}",
             name="Fastest Route" if i == 0 else f"Alt Route {i}",

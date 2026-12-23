@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { listenForWakePhrase, type WakeState } from '../services/audio/wakeWord'
 
 /** Listens for "Hey Routiq" while enabled and this tab is in front. */
-export function useWakeWord(enabled: boolean, onWake: (command: string) => void): WakeState {
+export function useWakeWord(enabled: boolean, language: string, onWake: (command: string) => void): WakeState {
   const [state, setState] = useState<WakeState>('off')
   const [visible, setVisible] = useState(() => !document.hidden)
   const wake = useRef(onWake)
@@ -15,11 +15,11 @@ export function useWakeWord(enabled: boolean, onWake: (command: string) => void)
   const on = enabled && visible
   useEffect(() => {
     if (!on) return
-    const stop = listenForWakePhrase(command => wake.current(command), setState)
+    const stop = listenForWakePhrase(command => wake.current(command), setState, language)
     return () => {
       stop()
       setState('off')
     }
-  }, [on])
+  }, [on, language])
   return state
 }

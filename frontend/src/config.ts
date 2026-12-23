@@ -9,11 +9,12 @@ export function safetyLabel(level: RiskLevel): string {
   return RISK_META[level]?.label ?? level
 }
 
+/** Safety has its own scale: on a map, green, yellow and red are read as traffic. */
 export const RISK_META: Record<RiskLevel, { color: string; ink: string; label: string }> = {
-  SAFE: { color: '#22c55e', ink: 'var(--ink-safe)', label: 'Safe' },
-  MODERATE: { color: '#facc15', ink: 'var(--ink-moderate)', label: 'Moderate' },
-  HIGH: { color: '#f97316', ink: 'var(--ink-high)', label: 'High' },
-  CRITICAL: { color: '#ef4444', ink: 'var(--ink-critical)', label: 'Critical' },
+  SAFE: { color: '#5ad0f7', ink: 'var(--safety-safe)', label: 'Safe' },
+  MODERATE: { color: '#8f7cf5', ink: 'var(--safety-moderate)', label: 'Moderate' },
+  HIGH: { color: '#c23fe0', ink: 'var(--safety-high)', label: 'High' },
+  CRITICAL: { color: '#ff1f96', ink: 'var(--safety-critical)', label: 'Critical' },
 }
 
 // ---------------------------------------------------------------------------

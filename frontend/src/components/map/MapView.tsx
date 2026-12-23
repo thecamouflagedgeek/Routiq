@@ -15,6 +15,7 @@ import { MemoryMarkers, type MemoryLayer } from './MemoryMarkers'
 import { RouteLayers, type Track } from './RouteLayers'
 import { WarningMarker } from './WarningMarker'
 import { groupWarnings } from '../../lib/warnings'
+import type { MapMode, TrafficReadings } from '../../lib/traffic'
 import type { MapItem } from '../memories/mapItem'
 
 // The bundler moves files, so the map has to be told where its worker is.
@@ -30,6 +31,8 @@ interface MapViewProps {
   /** Every route the driver can choose from, the chosen one included. */
   options?: RouteResponse[]
   onSelectOption?: (route: RouteResponse) => void
+  mode?: MapMode
+  traffic?: TrafficReadings
   hazards?: Hazard[] | null
   hospitals?: Hospital[] | null
   showHospitals?: boolean
@@ -63,10 +66,14 @@ interface MapViewProps {
   onHold?: (lat: number, lon: number) => void
 }
 
+const NO_TRAFFIC: TrafficReadings = new Map()
+
 export function MapView({
   route = null,
   options = NO_OPTIONS,
   onSelectOption,
+  mode = 'safety',
+  traffic = NO_TRAFFIC,
   hazards,
   hospitals,
   showHospitals = false,
@@ -235,6 +242,8 @@ export function MapView({
             dark={dark}
             route={route}
             options={driving ? NO_OPTIONS : options}
+            mode={mode}
+            traffic={traffic}
             selectedId={selectedSegment?.id ?? null}
             currentId={navigation?.progress.segment?.id ?? null}
             path={navigation?.path ?? null}

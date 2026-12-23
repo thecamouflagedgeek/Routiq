@@ -13,7 +13,10 @@ import type {
   JourneyState,
   JourneyUpdateResponse,
   LogEntry,
+  LatLng,
   RouteResponse,
+  TrafficResponse,
+  TrafficRoutesResponse,
   TranscribeResponse,
   TTSResponse,
 } from '../types'
@@ -79,6 +82,18 @@ export const api = {
   /** The same route as getRoute first, then any different ones. */
   async getRouteOptions(start: [number, number], end: [number, number]): Promise<RouteResponse[]> {
     return request<RouteResponse[]>(`/route/options?${buildRouteQuery(start, end)}`, undefined, 25000)
+  },
+
+  getTraffic({ geometry, start, end }: RouteResponse): Promise<TrafficResponse> {
+    return request<TrafficResponse>('/route/traffic', { method: 'POST', body: JSON.stringify({ routes: [geometry], start, end }) }, 30000)
+  },
+
+  /** The quickest routes now. `shown` are the safety routes, which it will not simply repeat. */
+  getTrafficRoutes(start: LatLng, end: LatLng, shown: RouteResponse[]): Promise<TrafficRoutesResponse> {
+    return request<TrafficRoutesResponse>('/route/traffic/routes', {
+      method: 'POST',
+      body: JSON.stringify({ start, end, shown: shown.slice(0, 3).map(r => r.geometry) }),
+    }, 45000)
   },
 
   getHazards(lat: number, lon: number, radiusM = 5000, limit = 60): Promise<Hazard[]> {

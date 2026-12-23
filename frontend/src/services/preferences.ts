@@ -1,6 +1,9 @@
 import { useSyncExternalStore } from 'react'
+import type { TalkLanguage } from '../lib/talkLanguage'
 
 export interface Preferences {
+  /** What Ask Routiq listens and answers in. Empty until the driver has chosen; Routiq asks first. */
+  language: '' | TalkLanguage
   /** wake: "Hey Routiq" is listened for while the map is open. manual: the microphone opens only on a tap. */
   voiceMode: 'wake' | 'manual'
   /** Off: nothing listens during navigation unless the driver taps Ask Routiq. */
@@ -23,6 +26,7 @@ export interface Preferences {
 }
 
 const DEFAULTS: Preferences = {
+  language: '',
   // Nothing listens, follows or records until the driver asks for it.
   voiceMode: 'manual',
   drivingAssistant: true,

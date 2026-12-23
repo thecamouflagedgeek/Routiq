@@ -18,6 +18,39 @@ export function RiskBadge({ level, className = '' }: { level: RiskLevel; classNa
   )
 }
 
+/** Names what the route colours mean, so they are not taken for traffic. */
+export function SafetyLegend({ className = '' }: { className?: string }) {
+  return (
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs font-medium ${className}`}>
+      <p className="font-semibold">Road safety</p>
+      <ul aria-label="Road safety colours" className="flex flex-wrap gap-x-3 gap-y-1.5">
+        {(Object.keys(RISK_META) as RiskLevel[]).map(level => (
+          <li key={level} className="flex items-center gap-1.5" style={{ color: 'var(--text-2)' }}>
+            <span className="h-2 w-4 rounded-full" style={{ background: RISK_META[level].color }} />
+            {level === 'SAFE' ? 'Safe' : `${RISK_META[level].label} risk`}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+/** The same key on one line, for small screens. */
+export function SafetyScale({ className = '' }: { className?: string }) {
+  return (
+    <p className={`flex items-center gap-2 text-xs font-medium ${className}`} style={{ color: 'var(--text-3)' }}>
+      <span className="mr-auto font-semibold" style={{ color: 'var(--text-2)' }}>Road safety</span>
+      Safe
+      <span aria-hidden className="flex gap-0.5">
+        {(Object.keys(RISK_META) as RiskLevel[]).map(level => (
+          <span key={level} className="h-2 w-5 first:rounded-l-full last:rounded-r-full" style={{ background: RISK_META[level].color }} />
+        ))}
+      </span>
+      Critical risk
+    </p>
+  )
+}
+
 export function SectionLabel({ children }: { children: ReactNode }) {
   return <h3 className="text-sm font-semibold" style={{ color: 'var(--text-2)' }}>{children}</h3>
 }

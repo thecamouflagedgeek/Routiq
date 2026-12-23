@@ -497,6 +497,10 @@ export class GeoAcquirer {
     this.lastErrorCode = code
     locationDiag('error', { code, status, permission: this.snapshot.permission })
     if (status === 'denied') {
+      // Browsers end a watch when access is refused. Drop it, so that trying
+      // again after location is allowed starts a new one.
+      if (this.watchId !== null) this.env.clearWatch?.(this.watchId)
+      this.watchId = null
       this.emit({ status, error: geoFailureMessage('denied'), permission: 'denied' })
       this.resolveWaiter(this.resultFromState({ status: 'denied', position: null, pending: false }))
       return
@@ -594,16 +598,21 @@ export class GeoAcquirer {
       this.emit({ status: 'denied', error: geoFailureMessage('denied') })
       return this.logResult(this.resultFromState({ status: 'denied', position: null, pending: false }))
     }
-    // Reuse the shared watcher's latest valid fix. A recent one is returned
-    // with approximate=true so the caller can ask the driver first.
+    // Reuse the shared watcher's latest fix while it is fresh.
     const existing = this.resultFromState()
-    if (existing.position) return this.logResult(existing)
+    if (existing.position && (existing.ageMs ?? Infinity) <= GEO_LIMITS.freshMs) return this.logResult(existing)
     this.emit({ loading: true })
     let result: GeoAcquireResult
     if (this.snapshot.permission === 'prompt') locationDiag('permission_prompt_pending', {})
     if (this.env.watchPosition) {
+      const watching = this.watchId !== null
       this.startWatcher()
-      result = await this.waitForFix()
+      const waiting = this.waitForFix()
+      // A watcher only reports movement, so standing still its fix grows old.
+      // Ask once for the present position; without an answer the older fix is
+      // returned with approximate=true so the caller can ask the driver first.
+      if (watching) this.refreshOnce()
+      result = await waiting
     } else {
       result = await this.requestOnce()
     }
@@ -640,6 +649,23 @@ export class GeoAcquirer {
       }, this.timeoutMs)
       this.waiter = { resolve, timer }
     })
+  }
+
+  private refreshOnce(): void {
+    try {
+      this.env.getCurrentPosition?.(
+        (raw) => this.onRawSuccess(raw, 'request'),
+        (err) => {
+          this.onError(err)
+          // An older fix that still counts is better than waiting any longer.
+          const result = this.resultFromState()
+          if (result.position) this.resolveWaiter(result)
+        },
+        { enableHighAccuracy: true, timeout: this.timeoutMs, maximumAge: 0 },
+      )
+    } catch {
+      /* the watcher may still answer */
+    }
   }
 
   private requestOnce(): Promise<GeoAcquireResult> {

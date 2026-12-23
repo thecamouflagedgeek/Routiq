@@ -40,7 +40,12 @@
   /* Turn instructions: the one surface that must win at a glance */
   --nav: #1d4ed8;
   --nav-2: #1e40af;
-  /* Risk as readable text (the fills in RISK_META are too light on white) */
+  /* Road safety as readable text (the fills in RISK_META are too light on white) */
+  --safety-safe: #0369a1;
+  --safety-moderate: #6d28d9;
+  --safety-high: #9a1fc0;
+  --safety-critical: #be0f6e;
+  /* Status and warning text */
   --ink-safe: #15803d;
   --ink-moderate: #92600a;
   --ink-high: #c2410c;
@@ -78,6 +83,10 @@
   --on-quiet: #b0eefa;
   --nav: #025e63;
   --nav-2: #024a4e;
+  --safety-safe: #7dd3fc;
+  --safety-moderate: #b9a7ff;
+  --safety-high: #ec7bf5;
+  --safety-critical: #ff7ac0;
   --ink-safe: #4ade80;
   --ink-moderate: #facc15;
   --ink-high: #fb923c;
@@ -354,10 +363,10 @@ h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; }
 }
 
 /* risk colors as CSS vars */
-.risk-safe { --risk-c: #22c55e; }
-.risk-moderate { --risk-c: #eab308; }
-.risk-high { --risk-c: #f97316; }
-.risk-critical { --risk-c: #ef4444; }
+.risk-safe { --risk-c: #5ad0f7; }
+.risk-moderate { --risk-c: #8f7cf5; }
+.risk-high { --risk-c: #c23fe0; }
+.risk-critical { --risk-c: #ff1f96; }
 
 /* hud card base */
 .hud-card {

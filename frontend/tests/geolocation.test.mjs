@@ -349,3 +349,40 @@ test('retry after a GPS failure succeeds when a new fix arrives', async () => {
   assert.equal(second.status, 'available')
   assert.equal(second.position.lat, 19.07)
 })
+
+test('blocked while asked, then allowed: trying again starts a new watcher', async () => {
+  const m = makeEnv({ permission: 'prompt' })
+  const acq = new GeoAcquirer(m.env, { timeoutMs: 50 })
+  acq.start()
+  await tick()
+  const first = acq.acquire()
+  await tick()
+  m.watcher().error({ code: 1, message: 'denied' })
+  assert.equal((await first).status, 'denied')
+  assert.deepEqual(m.calls.cleared, [7])
+
+  m.setPermission('granted')
+  const second = acq.acquire()
+  await tick()
+  assert.equal(m.calls.watch, 2)
+  m.watcher().success(rawAt(m.now()))
+  assert.equal((await second).status, 'available')
+})
+
+test('standing still: an ageing fix is refreshed without waiting for movement', async () => {
+  const m = makeEnv({ permission: 'granted' })
+  const acq = new GeoAcquirer(m.env, { timeoutMs: 1000 })
+  acq.start()
+  await tick()
+  m.watcher().success(rawAt(m.now()))
+  for (const later of [35_000, 300_000]) {
+    m.setNow(NOW + later)
+    m.onOnce((success) => success(rawAt(m.now())))
+    const result = await acq.acquire()
+    assert.equal(result.status, 'available')
+    assert.equal(result.approximate, false)
+    assert.equal(result.ageMs, 500)
+  }
+  assert.equal(m.calls.current, 2)
+  assert.equal(m.calls.watch, 1)
+})
