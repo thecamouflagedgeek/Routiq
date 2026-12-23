@@ -28,7 +28,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from app.providers.civic import road_photo
+from app.providers.civic import road_photo, valid_fix
 
 from app.config import RISK_LEVELS, SUPPORTED_LANGUAGES, settings
 from app.models import (
@@ -1067,15 +1067,37 @@ def create_hazard(hazard: HazardIn, request: Request) -> Hazard:
 @app.post("/api/hazards/photos", response_model=Hazard, status_code=201)
 def report_with_photos(request: Request, type: str = Form(), severity: str = Form(),
                        lat: float = Form(), lon: float = Form(), description: str = Form(""),
+                       road_segment_id: str | None = Form(None),
                        photos: list[UploadFile] = File()):
     actor = civic_actor(request)
     if not 1 <= len(photos) <= 3:
         raise HTTPException(422, "Attach one to three photos")
     try:
-        report = HazardIn(type=type, severity=severity, lat=lat, lon=lon, description=description)
+        report = HazardIn(type=type, severity=severity, lat=lat, lon=lon,
+                          description=description, road_segment_id=road_segment_id)
     except ValueError as exc:
         raise HTTPException(422, "Invalid hazard details") from exc
     return hazards_svc.civic.submit(report, actor, [road_photo(photo) for photo in photos])
+
+
+@app.post("/api/hazards/{report_id}/evidence", response_model=Hazard)
+def add_hazard_evidence(report_id: str, request: Request,
+                        description: str = Form(""), lat: float = Form(),
+                        lon: float = Form(), accuracy_m: float = Form(),
+                        location_timestamp: float = Form(),
+                        photos: list[UploadFile] = File(default=[])):
+    actor = civic_actor(request)
+    if len(photos) > 3:
+        raise HTTPException(422, "Attach up to three photos")
+    if not valid_fix(location_timestamp, accuracy_m):
+        raise HTTPException(422, "Fresh, accurate GPS required")
+    try:
+        point = HazardIn(type="other", lat=lat, lon=lon)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid GPS coordinates") from exc
+    return hazards_svc.civic.evidence(
+        report_id, actor, description, [road_photo(photo) for photo in photos],
+        (point.lat, point.lon), location_timestamp, accuracy_m)
 
 
 @app.get("/api/hazards/photos/{photo_id}")

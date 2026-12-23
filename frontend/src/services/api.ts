@@ -80,17 +80,25 @@ async function enroll(): Promise<string> {
 }
 
 async function civicWrite(path: string, body: object, signal?: AbortSignal): Promise<Hazard> {
-  try {
-    const token = await (participant ??= enroll())
-    if (body instanceof FormData) return await request<Hazard>(path, {
-      method: 'POST', signal, body, headers: { Authorization: 'Bearer ' + token },
-    }, 60000)
-    return await request<Hazard>(path, { method: 'POST', signal, body: JSON.stringify(body),
-      headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token} })
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('API 401:')) localStorage.removeItem('routiq.civic.credential')
-    participant = undefined
-    throw error
+  let retriedCredential = false
+  while (true) {
+    try {
+      const token = await (participant ??= enroll())
+      if (body instanceof FormData) return await request<Hazard>(path, {
+        method: 'POST', signal, body, headers: { Authorization: 'Bearer ' + token },
+      }, 60000)
+      return await request<Hazard>(path, { method: 'POST', signal, body: JSON.stringify(body),
+        headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token} })
+    } catch (error) {
+      const unauthorized = error instanceof Error && error.message.startsWith('API 401:')
+      if (unauthorized) localStorage.removeItem('routiq.civic.credential')
+      participant = undefined
+      if (unauthorized && !retriedCredential) {
+        retriedCredential = true
+        continue
+      }
+      throw error
+    }
   }
 }
 
@@ -135,14 +143,30 @@ export const api = {
     lat: number
     lon: number
     description: string
+    road_segment_id?: string | null
+    accuracy_m?: number
+    location_timestamp?: number
   }, photos: File[] = []): Promise<Hazard> {
     if (photos.length) {
       const form = new FormData()
-      for (const [key, value] of Object.entries(h)) form.append(key, String(value))
+      for (const [key, value] of Object.entries(h))
+        if (value != null) form.append(key, String(value))
       for (const photo of photos) form.append('photos', photo)
       return civicWrite('/hazards/photos', form)
     }
     return civicWrite('/hazards', h)
+  },
+
+  addHazardEvidence(id: string, description: string, photos: File[],
+                    fix: { lat: number; lon: number; accuracy_m: number; location_timestamp: number }): Promise<Hazard> {
+    const form = new FormData()
+    form.append('description', description)
+    form.append('lat', String(fix.lat))
+    form.append('lon', String(fix.lon))
+    form.append('accuracy_m', String(fix.accuracy_m))
+    form.append('location_timestamp', String(fix.location_timestamp))
+    for (const photo of photos) form.append('photos', photo)
+    return civicWrite('/hazards/' + encodeURIComponent(id) + '/evidence', form)
   },
 
   civicSubmit(draft: import('./audio/assistSession').CivicDraft, signal?: AbortSignal) {

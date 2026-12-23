@@ -8,7 +8,8 @@ import { Button, Modal } from './ui'
 interface Props {
   /** Hidden while the driver picks a spot on the map; answers are kept. */
   hidden: boolean
-  location: { lat: number; lon: number } | null
+  location: { lat: number; lon: number; accuracy_m?: number; location_timestamp?: number } | null
+  roadSegmentId?: string | null
   onClose: () => void
   onPickFromMap: () => void
   /** Resolves false when no GPS fix could be obtained. */
@@ -18,7 +19,7 @@ interface Props {
 
 const chip = 'min-h-[44px] cursor-pointer rounded-xl border px-3 text-sm font-medium active:scale-[0.98]'
 
-export function HazardForm({ hidden, location, onClose, onPickFromMap, onUseMyLocation, onSubmitted }: Props) {
+export function HazardForm({ hidden, location, roadSegmentId, onClose, onPickFromMap, onUseMyLocation, onSubmitted }: Props) {
   const [type, setType] = useState<HazardType>('pothole')
   const [severity, setSeverity] = useState<HazardSeverity>('medium')
   const [photos, setPhotos] = useState<File[]>([])
@@ -51,7 +52,9 @@ export function HazardForm({ hidden, location, onClose, onPickFromMap, onUseMyLo
     setBusy('submit')
     setError('')
     try {
-      onSubmitted(await api.submitHazard({ type, severity, ...location, description: description.trim() }, photos))
+      onSubmitted(await api.submitHazard({
+        type, severity, ...location, description: description.trim(), road_segment_id: roadSegmentId,
+      }, photos))
       setDone(true)
     } catch (e) {
       const message = e instanceof Error ? e.message : ''

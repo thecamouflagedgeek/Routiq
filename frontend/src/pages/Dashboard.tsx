@@ -26,7 +26,7 @@ import { PlanningContent } from "../components/PlanningContent";
 import { RouteBreakdown, SegmentPanel } from "../components/SegmentPanel";
 import { RoutiqAssist } from "../components/RoutiqAssist";
 import { Button, Modal, SafetyLegend } from "../components/ui";
-import { DEFAULT_END, DEFAULT_START } from "../config";
+import { CIVIC_ALERT_METERS, DEFAULT_END, DEFAULT_START } from "../config";
 import { useEdges } from "../hooks/useEdges";
 import { useFatigue, type EmergencyActivationOptions } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
@@ -48,7 +48,7 @@ import { useWakeWord } from "../hooks/useWakeWord";
 import { loadAvatar, saveAvatar } from "../lib/avatars";
 import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../lib/geo";
 import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
-import type { NavFix } from "../lib/navigation";
+import { headingAlong, type NavFix } from "../lib/navigation";
 import { afterWakePhrase } from "../lib/wakePhrase";
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
 import { emergencyReply } from "../services/conversation/phrases";
@@ -101,7 +101,7 @@ function readStoredJourney(): StoredJourney | null {
 }
 
 /** Announce a hazard once the vehicle is this close to it. */
-const HAZARD_PROXIMITY_M = 500;
+const HAZARD_PROXIMITY_M = CIVIC_ALERT_METERS;
 const ALERT_MS = 7000;
 /** Resting height of the planning sheet on phones, as a share of the screen. */
 const SHEET_HALF = 0.56;
@@ -125,6 +125,24 @@ function fetchRouteHazards(route: RouteResponse): Promise<Hazard[]> {
   const corner = box.getNorthEast();
   const radius = distanceM([center.lat, center.lng], [corner.lat, corner.lng]) + 400;
   return api.getHazards(center.lat, center.lng, Math.ceil(Math.min(radius, 50000)), 60);
+}
+
+function civicGpsFix(fix: GeoPosition | null): {
+  lat: number; lon: number; accuracy_m: number; location_timestamp: number
+} {
+  const check = assessFix(fix)
+  if (!fix || !check.usable) throw new Error('Get a usable GPS fix before updating this report.')
+  if (!check.fresh || check.accuracyM == null) {
+    throw new Error(check.accuracyM != null && check.accuracyM > 100
+      ? 'GPS accuracy must be within 100 metres. Try again outdoors.'
+      : 'A fresh GPS fix is needed. Wait for location to update, then retry.')
+  }
+  return {
+    lat: fix.lat,
+    lon: fix.lon,
+    accuracy_m: check.accuracyM,
+    location_timestamp: fix.timestamp ?? Date.now(),
+  }
 }
 
 /** A named place for coordinates; the coordinates stay usable without a name. */
@@ -211,7 +229,9 @@ export function Dashboard({
   const [fromBreakdown, setFromBreakdown] = useState(false);
   const [showBreakdown, setShowBreakdown] = useState(false);
   const [pickMode, setPickMode] = useState<PickMode>(null);
-  const [reportLocation, setReportLocation] = useState<{ lat: number; lon: number } | null>(null);
+  const [reportLocation, setReportLocation] = useState<{
+    lat: number; lon: number; accuracy_m?: number; location_timestamp?: number
+  } | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [riskAlert, setRiskAlert] = useState<Segment | null>(null);
   const [hazardAlert, setHazardAlert] = useState<HazardAhead | null>(null);
@@ -271,6 +291,10 @@ export function Dashboard({
   const options = useMemo(() => baseOptions.map(r => civic.scores.get(r) ?? r), [baseOptions, civic.scores]);
   const hazards = useMemo(() => [...roadRecords.filter(h => h.source !== "user"), ...civic.reports],
     [roadRecords, civic.reports]);
+  useEffect(() => {
+    alertedHazardIdsRef.current.clear()
+    setHazardAlert(null)
+  }, [route?.geometry])
 
   // last segment's risk level, to detect route colour changes mid-drive
   const prevRiskRef = useRef<RiskLevel | null>(null);
@@ -326,6 +350,9 @@ export function Dashboard({
     },
     [route, hazards, cumulative],
   );
+  useEffect(() => {
+    if (hazardAlert && !routeHazards.some(h => h.id === hazardAlert.hazard.id)) setHazardAlert(null)
+  }, [hazardAlert, routeHazards])
   // A driver's own report stays visible even when it is off this route.
   const mapHazards = useMemo(() => {
     const onRoute = new Set(routeHazards.map((h) => h.id));
@@ -408,10 +435,16 @@ export function Dashboard({
 
   /** Nearest hazard still in front of the vehicle. */
   const nextHazard = useMemo<HazardAhead | null>(() => {
-    if (!isDriving) return null;
-    const hazard = routeHazards.find((h) => h.along_m > drivenM);
+    const path = trip.path
+    if (!isDriving || !navProgress || !path || trip.offRoute) return null;
+    const hazard = routeHazards.find((h) => {
+      if (h.along_m <= drivenM) return false
+      const bearing = headingAlong(path, h.along_m)
+      const difference = Math.abs(((navProgress.heading - bearing + 540) % 360) - 180)
+      return difference <= 100
+    });
     return hazard ? { hazard, distance_m: hazard.along_m - drivenM } : null;
-  }, [isDriving, routeHazards, drivenM]);
+  }, [isDriving, navProgress, trip.path, trip.offRoute, routeHazards, drivenM]);
 
   // Ping when the road's risk level changes mid-drive.
   useEffect(() => {
@@ -437,13 +470,13 @@ export function Dashboard({
 
   // Announce each hazard once, as the vehicle approaches it.
   useEffect(() => {
-    if (!nextHazard || nextHazard.distance_m > HAZARD_PROXIMITY_M) return;
+    if (!nextHazard || nextHazard.distance_m > HAZARD_PROXIMITY_M || trip.offRoute) return;
     if (alertedHazardIdsRef.current.has(nextHazard.hazard.id)) return;
     alertedHazardIdsRef.current.add(nextHazard.hazard.id);
     if (nextHazard.hazard.severity === "low") return; // the sign on the map is enough
     setHazardAlert(nextHazard);
     playPing();
-  }, [nextHazard, playPing]);
+  }, [nextHazard, playPing, trip.offRoute]);
 
   useEffect(() => {
     if (!hazardAlert) return;
@@ -491,14 +524,19 @@ export function Dashboard({
     onSpeak: ignoreSpeech,
   });
 
-  const lastCommunityAlert = useRef(0);
   const { announce } = voice;
   useEffect(() => {
-    if (!hazardAlert || !["high", "critical"].includes(hazardAlert.hazard.severity)) return;
+    if (!hazardAlert || hazardAlert.hazard.severity === "low") return;
     if (hazardAlert.hazard.source === 'user') {
-      if (safetyPriority || civic.stale || Date.now() - lastCommunityAlert.current < 60000) return
-      lastCommunityAlert.current = Date.now()
-      announce('Community report of ' + warningLabel(hazardAlert.hazard) + ' in ' + formatDistance(hazardAlert.distance_m) + '. Unverified by authorities.')
+      if (safetyPriority || civic.stale) return
+      const hazard = hazardAlert.hazard
+      const count = hazard.confirmations ?? 0
+      const validation = hazard.status === 'corroborated'
+        ? `corroborated by ${count} independent ${count === 1 ? 'user' : 'users'}`
+        : hazard.status === 'disputed'
+          ? `disputed by ${hazard.disputes ?? 0} independent ${(hazard.disputes ?? 0) === 1 ? 'user' : 'users'}`
+          : 'an unverified community report'
+      announce(`Reported ${warningLabel(hazard).toLowerCase()} ${formatDistance(hazardAlert.distance_m)} ahead, ${validation}.`)
       return
     }
     announce(`${warningLabel(hazardAlert.hazard)} in ${formatDistance(hazardAlert.distance_m)}.`);
@@ -1462,6 +1500,8 @@ export function Dashboard({
       start={start}
       end={end}
       route={route}
+      routeOptions={options}
+      onChooseRoute={chooseOption}
       mode={mapMode}
       onMode={setMapMode}
       traffic={traffic}
@@ -1887,6 +1927,25 @@ export function Dashboard({
             }}
             roadOf={(hazard) => (route ? roadAt(route.segments, hazard.lat, hazard.lon) : null)}
             distanceTo={distanceTo}
+            canContribute={!navMode && (geoPosition?.speed == null || geoPosition.speed < 1.5)}
+            onVote={async (hazard, action) => {
+              if (navMode) throw new Error('Stop safely before changing a report.')
+              const fix = civicGpsFix(await getPosition())
+              return api.civicSubmit({
+                id: hazard.id, action, ...fix,
+              })
+            }}
+            onEvidence={async (hazard, description, photos) => {
+              if (navMode || (geoPosition?.speed != null && geoPosition.speed >= 1.5))
+                throw new Error('Stop safely before adding evidence.')
+              return api.addHazardEvidence(hazard.id, description, photos, civicGpsFix(await getPosition()))
+            }}
+            onHazardUpdated={(updated) => {
+              civic.submitted(updated)
+              setItem(current => current?.kind === 'warning'
+                ? { ...current, hazards: current.hazards.map(h => h.id === updated.id ? updated : h) }
+                : current)
+            }}
           />
         </div>
       )}
@@ -1989,11 +2048,16 @@ export function Dashboard({
         <HazardForm
           hidden={pickMode === "hazard"}
           location={reportLocation}
+          roadSegmentId={reportLocation && route ? roadAt(route.segments, reportLocation.lat, reportLocation.lon) : null}
           onClose={closeReport}
           onPickFromMap={() => setPickMode("hazard")}
           onUseMyLocation={async () => {
             const fix = await getPosition();
-            if (fix) setReportLocation({ lat: fix.lat, lon: fix.lon });
+            if (fix) setReportLocation({
+              lat: fix.lat, lon: fix.lon,
+              accuracy_m: fix.accuracy_m ?? fix.accuracy ?? undefined,
+              location_timestamp: fix.timestamp,
+            });
             return Boolean(fix);
           }}
           onSubmitted={civic.submitted}

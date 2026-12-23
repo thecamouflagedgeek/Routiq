@@ -142,6 +142,8 @@ Production:
 VITE_API_URL=https://routiq-o2j2.onrender.com
 ```
 
+The optional `VITE_CIVIC_ALERT_METERS` setting controls the advance voice-warning distance (100–2000 m, default 500 m). Backend Civic Pulse matching, vote-distance, corridor and expiry thresholds are configurable with the `CIVIC_*` environment variables in `backend/app/config.py`.
+
 ---
 
 ## Deployment notes

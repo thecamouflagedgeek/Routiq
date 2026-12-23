@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 import time
 import pytest
 from fastapi.testclient import TestClient
@@ -136,4 +137,61 @@ def test_photo_sharing(api):
     with Image.open(BytesIO(image.content)) as cleaned:
         assert not cleaned.getexif() and cleaned.width == 1600
     now[0] += civic.lifetime('pothole') + 1
-    assert c.get(image_url).status_code == 404
+    assert c.get(image_url).status_code == 200
+
+
+def test_vote_can_change_and_evidence_stays_on_report(api, tmp_path):
+    c, now = api
+    owner, voter, contributor = [enroll(c) for _ in range(3)]
+    report = draft(c, now, 'Deep pothole in the left lane')
+    hazard = c.post('/api/hazards', headers=owner, json=report).json()
+    vote = draft(c, now, 'Confirm this pothole')
+    vote['id'] = hazard['id']
+    assert c.post('/api/hazards/' + hazard['id'] + '/vote', headers=owner, json=vote).status_code == 403
+    vote['lat'] += 0.001
+    url = '/api/hazards/' + hazard['id'] + '/vote'
+
+    confirmed = c.post(url, headers=voter, json=vote).json()
+    assert confirmed['confirmations'] == 1
+    vote['action'] = 'dispute'
+    disputed = c.post(url, headers=voter, json=vote).json()
+    assert disputed['confirmations'] == 0
+    assert disputed['disputes'] == 1
+    assert disputed['status'] == 'disputed'
+
+    evidence = c.post('/api/hazards/' + hazard['id'] + '/evidence', headers=contributor,
+        data={'description': 'Water collects beside the pothole', 'lat': report['lat'],
+              'lon': report['lon'], 'accuracy_m': 8,
+              'location_timestamp': now[0] * 1000})
+    assert evidence.status_code == 200, evidence.text
+    updates = evidence.json()['observations']
+    assert updates[-1]['description'] == 'Water collects beside the pothole'
+    restored = HazardService(str(tmp_path / 'hazards.json')).user_hazards()
+    assert len(restored) == 1
+    assert restored[0].id == hazard['id']
+    assert restored[0].disputes == 1 and restored[0].status == 'disputed'
+
+
+def test_concurrent_duplicate_reports_share_one_hazard(api, tmp_path):
+    c, _ = api
+    actors = [enroll(c) for _ in range(2)]
+    report = dict(type='pothole', severity='high', lat=19, lon=72, description='Road surface damaged')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda auth: c.post('/api/hazards', headers=auth, json=report), actors))
+    assert all(response.status_code == 201 for response in responses)
+    assert responses[0].json()['id'] == responses[1].json()['id']
+    assert len(HazardService(str(tmp_path / 'hazards.json')).user_hazards()) == 1
+
+
+def test_road_segment_matching_avoids_nearby_parallel_road(api):
+    c, _ = api
+    actor = enroll(c)
+    base = dict(type='pothole', severity='medium', description='Damaged surface')
+    first = c.post('/api/hazards', headers=actor,
+        json={**base, 'lat': 19, 'lon': 72, 'road_segment_id': 'Central Road'}).json()
+    same_road = c.post('/api/hazards', headers=enroll(c),
+        json={**base, 'lat': 19.001, 'lon': 72, 'road_segment_id': 'central road'}).json()
+    parallel = c.post('/api/hazards', headers=enroll(c),
+        json={**base, 'lat': 19.001, 'lon': 72, 'road_segment_id': 'Parallel Road'}).json()
+    assert same_road['id'] == first['id']
+    assert parallel['id'] != first['id']

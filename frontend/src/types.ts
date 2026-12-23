@@ -26,14 +26,16 @@ export interface Hazard {
   lat: number
   lon: number
   description: string
+  road_segment_id?: string | null
   source: 'demo' | 'user' | 'dataset'
   reported_at: string
+  updated_at?: string | null
   accuracy_m?: number | null
   last_confirmed_at?: string | null
   expires_at?: string | null
   confirmations?: number
   disputes?: number
-  status?: 'unverified' | 'corroborated' | 'expired' | 'resolved' | null
+  status?: 'unverified' | 'corroborated' | 'disputed' | 'expired' | 'resolved' | null
   confidence?: number | null
   risk_points?: number | null
   observations?: { description: string; photos: string[]; created_at: string }[]

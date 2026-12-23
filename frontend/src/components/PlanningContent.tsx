@@ -14,6 +14,8 @@ export function PlanningContent({
   start,
   end,
   route,
+  routeOptions,
+  onChooseRoute,
   mode,
   onMode,
   traffic,
@@ -39,6 +41,8 @@ export function PlanningContent({
   start: Place | null
   end: Place | null
   route: RouteResponse | null
+  routeOptions?: RouteResponse[]
+  onChooseRoute?: (route: RouteResponse) => void
   mode: MapMode
   onMode: (mode: MapMode) => void
   traffic: LiveTraffic
@@ -131,6 +135,35 @@ export function PlanningContent({
       </div>
 
       {journey && <JourneyCard {...journey} />}
+
+      {mode === 'safety' && routeOptions && routeOptions.length > 1 && (
+        <section>
+          <SectionLabel>Hazard impact by route</SectionLabel>
+          <ul className="mt-1 space-y-1">
+            {routeOptions.map((candidate, index) => {
+              const routeHazards = new Map(candidate.segments.flatMap(segment =>
+                segment.hazards.map(h => [h.id, h] as const)))
+              const community = [...routeHazards.values()].filter(h => h.source === 'user')
+              const critical = [...routeHazards.values()].filter(h => h.severity === 'critical').length
+              const high = [...routeHazards.values()].filter(h => h.severity === 'high').length
+              const impact = community.reduce((sum, h) => sum + (h.risk_points ?? 0), 0)
+              const selected = candidate.geometry === route?.geometry
+              return (
+                <li key={index}>
+                  <button type="button" onClick={() => onChooseRoute?.(candidate)}
+                    className="-mx-2 flex min-h-[50px] w-[calc(100%+16px)] cursor-pointer flex-col items-start justify-center rounded-xl px-2 text-left hover:bg-[var(--bg-2)]"
+                    aria-pressed={selected}>
+                    <span className="text-sm font-semibold">{`Route ${index + 1}${selected ? ' · selected' : ''}`} · {routeHazards.size} active hazards</span>
+                    <span className="text-xs" style={{ color: 'var(--text-3)' }}>
+                      {critical} critical · {high} high · {community.length} community · safety {Math.round(candidate.overall_score)}/100 · {impact.toFixed(1)} estimated community impact points
+                    </span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      )}
 
       <SavedPlaces onSelectPlace={onSelectSavedPlace} onAdd={onSavePlace} onOpenMemories={onOpenMemories} />
 

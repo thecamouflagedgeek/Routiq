@@ -273,9 +273,10 @@ class Settings:
     min_segments: int = _env_int("MIN_SEGMENTS", 4)
     # Civic Pulse defaults are unvalidated heuristics, not accident probabilities.
     civic_merge_m: float = max(1, _env_float("CIVIC_MERGE_M", 35))
+    civic_road_merge_m: float = max(1, _env_float("CIVIC_ROAD_MERGE_M", 150))
     civic_corridor_m: float = max(1, _env_float("CIVIC_CORRIDOR_M", 75))
     civic_vote_m: float = max(1, _env_float("CIVIC_VOTE_M", 120))
-    civic_accuracy_m: float = max(1, _env_float("CIVIC_ACCURACY_M", 80))
+    civic_accuracy_m: float = max(1, _env_float("CIVIC_ACCURACY_M", 100))
     civic_weight: float = max(0, _env_float("CIVIC_WEIGHT", 1))
     civic_expiry_hours: dict[str, float] = field(default_factory=lambda: {
         key: max(0.01, _env_float(f"CIVIC_TTL_{key.upper()}_H", hours))

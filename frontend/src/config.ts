@@ -1,6 +1,7 @@
 import type { DriverRiskState, HazardSeverity, HazardType, Place, RiskLevel } from './types'
 
 export const API_BASE = import.meta.env?.VITE_API_URL || 'http://localhost:8000'
+export const CIVIC_ALERT_METERS = Math.min(2000, Math.max(100, Number(import.meta.env?.VITE_CIVIC_ALERT_METERS) || 500))
 
 // ---------------------------------------------------------------------------
 // Risk palette (matches backend risk_level_for thresholds)

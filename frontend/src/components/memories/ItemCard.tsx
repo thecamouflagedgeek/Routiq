@@ -26,6 +26,10 @@ interface Props {
   /** Road name of a warning, when the route covers it. */
   roadOf: (hazard: Hazard) => string | null
   distanceTo: (lat: number, lon: number) => { m: number; ahead: boolean } | null
+  canContribute?: boolean
+  onVote?: (hazard: Hazard, action: 'confirm' | 'dispute') => Promise<Hazard>
+  onEvidence?: (hazard: Hazard, description: string, photos: File[]) => Promise<Hazard>
+  onHazardUpdated?: (hazard: Hazard) => void
 }
 
 export function ItemCard(props: Props) {
@@ -139,7 +143,7 @@ export function ItemCard(props: Props) {
   )
 }
 
-function Warning({ hazards, roadOf, distanceTo, onClose }: Props & { hazards: Hazard[] }) {
+function Warning({ hazards, roadOf, distanceTo, onClose, canContribute, onVote, onEvidence, onHazardUpdated }: Props & { hazards: Hazard[] }) {
   const main = hazards[0]
   // An accident record is named after its place already.
   const known = main.source === 'dataset' ? main.description : roadOf(main)
@@ -152,5 +156,7 @@ function Warning({ hazards, roadOf, distanceTo, onClose }: Props & { hazards: Ha
       .catch(() => { /* offline: the card works without a road name */ })
     return () => { live = false }
   }, [known, main.id, main.lat, main.lon])
-  return <WarningCard hazards={hazards} road={known ?? (found?.id === main.id ? found.name : null)} distance={distanceTo(main.lat, main.lon)} onClose={onClose} />
+  return <WarningCard hazards={hazards} road={known ?? (found?.id === main.id ? found.name : null)}
+    distance={distanceTo(main.lat, main.lon)} onClose={onClose} canContribute={canContribute}
+    onVote={onVote} onEvidence={onEvidence} onUpdated={onHazardUpdated} />
 }

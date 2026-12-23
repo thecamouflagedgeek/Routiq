@@ -61,6 +61,7 @@ class HazardIn(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lon: float = Field(ge=-180, le=180)
     description: str = ""
+    road_segment_id: str | None = Field(None, max_length=160)
     accuracy_m: float | None = Field(None, ge=0, allow_inf_nan=False)
     location_timestamp: float | None = Field(None, allow_inf_nan=False)
 
@@ -84,12 +85,13 @@ class Hazard(HazardIn):
     id: str
     source: Literal["demo", "user", "dataset"] = "user"
     reported_at: str = Field(default_factory=utcnow)
+    updated_at: str | None = None
     last_confirmed_at: str | None = None
     expires_at: str | None = None
     confirmations: int = 0
     disputes: int = 0
     confidence: float | None = None
-    status: Literal["unverified", "corroborated", "expired", "resolved"] | None = None
+    status: Literal["unverified", "corroborated", "disputed", "expired", "resolved"] | None = None
     risk_points: float | None = None
     distance_m: Optional[float] = None  # set when attached to a segment
     detail: Optional[str] = None  # evidence behind a dataset record
