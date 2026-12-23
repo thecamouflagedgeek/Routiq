@@ -38,6 +38,10 @@ SEVERE_EMERGENCY_PATTERNS = [
     r"\b(?:heavy|severe)\s+bleeding\b",
     r"\b(?:coughing|vomiting)\s+blood\b",
     r"\b(?:slurred speech|face drooping|numbness on one side|weakness on one side)\b",
+    r"\b(?:fainting|about to faint|going to faint|feel(?:ing)? faint)\b",
+    r"\b(?:severe|sudden)\s+weakness\b",
+    r"\b(?:sudden\s+numbness|vision\s+loss|sudden\s+confusion|cannot\s+speak|can'?t\s+speak)\b",
+    r"\b(?:paralyz(?:ed|is)|one\s+side\s+of\s+(?:my\s+)?(?:body|face))\b",
     r"\b(?:severe head injury|suicidal|want to die|overdose)\b",
     r"\b(?:medical|health)\s+emergency\b",
     r"\b(?:i(?:'m| am)?\s+having|this is|it'?s)\s+(?:a\s+)?emergency\b",
@@ -271,6 +275,66 @@ RESUME_JOURNEY_PATTERNS = [
     r"\bback\s+to\s+(?:my|the|our)\s+(?:original\s+)?(?:destination|journey|route|trip)\b",
 ]
 
+# ── SAFE_STOP_CONFIRMATION (explicit proof the driver is safely stopped) ──
+# Only an explicit statement confirms the medical-safety gate. GPS, silence or
+# a zero-speed reading are never enough and are never consulted here.
+SAFE_STOP_CONFIRMATION_PATTERNS = [
+    r"\b(?:i(?:'ve| have)|we(?:'ve| have))\s+(?:now\s+)?(?:safely\s+)?(?:pulled\s+over|stopped|parked)\b",
+    r"\b(?:i(?:'m| am)|we(?:'re| are))\s+(?:now\s+)?(?:safely\s+)?(?:parked|stopped|pulled\s+over)\b",
+    r"\b(?:i(?:'m| am)|we(?:'re| are))\s+(?:safely\s+)?(?:parked|stopped)\s+(?:somewhere\s+)?(?:safe|safely|legally|legal)\b",
+    r"\b(?:the\s+)?(?:car|vehicle|truck|van|bike|scooter)\s+(?:is|has\s+been|'s)\s+(?:now\s+)?(?:safely\s+)?(?:stopped|parked|pulled\s+over)\b",
+    r"\b(?:car|vehicle|truck|van|bike|scooter)\s+stopped\b",
+    r"\b(?:safely\s+(?:stopped|parked)|parked\s+safely|pulled\s+over\s+safely)\b",
+    r"\b(?:i(?:'ve| have)|we(?:'ve| have))\s+(?:stopped|parked)\s+the\s+(?:car|vehicle|truck|van|bike|scooter)\b",
+    # Hindi / Hinglish
+    r"\b(?:maine|maine\s+toh|humne)\s+(?:gaadi|gaadhi|gadi|car)\s+(?:rok|park)\s*(?:di|dii|li)?\b",
+    r"\b(?:main|hum)\s+(?:safely\s+)?(?:ruk|park)\s*(?:gaya|gaye|hoon|hai)\b",
+    r"गाड़ी\s*(?:रोक|पार्क)\s*(?:दी|ली|है)",
+    r"(?:मैंने|हमने)\s*(?:गाड़ी|कार)\s*(?:रोक|पार्क)",
+    r"सुरक्षित\s*(?:रूप\s*से\s*)?(?:रुक|रोक|पार्क)",
+]
+
+# ── HOSPITAL_NAVIGATION (choosing a verified hospital route after the gate) ─
+HOSPITAL_NAVIGATION_PATTERNS = [
+    r"\b(?:navigate|take\s+me|drive\s+me|get\s+me|head|go|route|directions?|guide)\b.*\b(?:hospital|nearest|closest|first|second|third|option|there|it)\b",
+    r"\b(?:start|begin|show|open|give\s+me)\b.*\b(?:route|navigation|directions?)\b",
+    r"\b(?:hospital|nearest\s+hospital|closest\s+hospital)\b.*\b(?:route|navigate|navigation|directions?)\b",
+    r"\b(?:yes|okay|ok|sure|please|go\s+ahead)\b.*\b(?:navigate|route|take\s+me|hospital)\b",
+]
+
+
+_STOPPED_IN_TRAFFIC_RE = re.compile(
+    r"\b(?:red\s+light|traffic\s+light|signal|junction|intersection|traffic|crossing|"
+    r"middle\s+of\s+the\s+road|in\s+a\s+lane|in\s+the\s+lane)\b",
+    re.I,
+)
+_SAFE_STOP_WORDS_RE = re.compile(r"\b(?:safely|safety|parked|parking|pulled\s+over|side\s+of\s+the\s+road)\b", re.I)
+
+
+def is_safe_stop_confirmation(text: str) -> bool:
+    """True only for an explicit, non-negated statement that the car is safely
+    stopped somewhere safe (for example "I've pulled over.").
+
+    GPS, speed, silence and a stop in traffic ("stopped at a red light") are
+    never proof of a safe stop.
+    """
+    if not text or not text.strip():
+        return False
+    t = text.strip()
+    if not _guarded_match(SAFE_STOP_CONFIRMATION_PATTERNS, t):
+        return False
+    if _STOPPED_IN_TRAFFIC_RE.search(t) and not _SAFE_STOP_WORDS_RE.search(t):
+        return False
+    return True
+
+
+def is_hospital_navigation_request(text: str) -> bool:
+    """True when the driver explicitly asks to start or see a hospital route."""
+    if not text or not text.strip():
+        return False
+    return _any(HOSPITAL_NAVIGATION_PATTERNS, text.strip())
+
+
 # ── STOP_HERE (pull over somewhere that is not necessarily a searched place)
 STOP_HERE_PATTERNS = [
     r"\b(?:i'?m|i am|we'?re|we are|let'?s)\s+(?:stopping|stopped|parking)\s+here\b",
@@ -309,7 +373,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
 
 
 _HYPOTHETICAL_RE = re.compile(
-    r"\b(?:what if|if (?:i|you|someone|somebody|a driver|we) (?:feel|feels|were|was|am|is|get|gets|had|have)|"
+    r"\b(?:what if|if (?:i|you|someone|somebody|a driver|we) (?:feel|feels|were|was|am|is|get|gets|had|have|say|said|tell|told)|"
     r"suppose|supposing|imagine|hypothetically|for example)\b",
     re.I,
 )

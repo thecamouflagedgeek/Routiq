@@ -524,12 +524,26 @@ class RouteSnapshot(BaseModel):
         )
 
 
+MedicalSafetyState = Literal[
+    "none",
+    "dizziness_detected",
+    "safety_instructions_issued",
+    "awaiting_safe_stop_confirmation",
+    "safely_stopped",
+    "hospital_results_available",
+    "hospital_route_ready",
+    "emergency_required",
+]
+
+MedicalSafetyResultsStatus = Literal["not_searched", "available", "unavailable"]
+
 ExpectedResponseState = Literal[
     "language_selection",
     "place_search",
     "place_selection",
     "destination_confirmation",
     "journey_resume_confirmation",
+    "safe_stop_confirmation",
     "ordinary_conversation",
     "idle",
 ]
@@ -554,6 +568,13 @@ class JourneyState(BaseModel):
     active_route: Optional[RouteSnapshot] = None
     journey_status: Literal["original", "visiting_stop", "resuming"] = "original"
     stop_status: Literal["not_active", "en_route", "arrived", "ended"] = "not_active"
+    # Medical-safety gate for dizziness. Hospital discovery and route preview
+    # never unlock navigation until safe_stop_confirmed is set by an explicit
+    # driver confirmation. The original journey fields above are untouched.
+    medical_safety_state: MedicalSafetyState = "none"
+    medical_safety_results_status: MedicalSafetyResultsStatus = "not_searched"
+    safe_stop_confirmed: bool = False
+    medical_safety_hospitals: list[PlaceResult] = Field(default_factory=list)
     search_context: list[PlaceResult] = Field(default_factory=list)
     search_context_query: str = ""
     search_context_at: str = ""
