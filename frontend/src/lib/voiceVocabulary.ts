@@ -60,6 +60,9 @@ export const LANGUAGE_ANSWER_CUES: readonly string[] = [
   'hendi', 'इंग्लिश', 'इंगलिश', 'अंग्रेजी', 'अंग्रेज़ी', 'हिंदी', 'हिन्दी',
 ]
 
+/** "I can't stay awake", "I'm struggling to stay awake". */
+const STAYING_AWAKE = /\b(?:can'?t|cannot|can not|unable to|struggling to|hard to|difficult to|(?:difficulty|trouble)(?: in)?)\s+(?:stay|staying|keep|keeping)\s+(?:myself\s+)?awake\b/i
+
 /**
  * After "rhetoric" or a name such as Rutik with no greeting, these mean the
  * driver is talking about it, not to Routiq: "rhetoric is an art".
@@ -76,6 +79,7 @@ export const SLEEPY_PHRASES: readonly RegExp[] = [
   /\b(?:i\s*(?:can'?t|cannot|can not|am unable to)\s*(?:keep|hold)\s*(?:my\s+)?eyes open)\b/i,
   /\b(?:my\s+eyes|eyes?)\s+(?:are\s+|feel\s+)?(?:closing|heavy|dropping)\b/i,
   /\b(?:struggling to keep (?:my )?eyes open|nodding off)\b/i,
+  STAYING_AWAKE,
   /\b(?:mujhe|mujhko|meri)\s+(?:neend|nind|nid|neendh)\s+(?:aa|a)\s*(?:rahi|raha|rhi|rahe|rahee)?\b/i,
   /\b(?:neend|nind|nid)\s+aa\s+(?:rahi|raha|rhi|rahe)\s*(?:hai|h)?\b/i,
   /मुझे\s*(?:नींद|निंद|निद|नीद)\s*(?:आ|आने)\s*(?:रही|रहा)?/u,
@@ -104,6 +108,7 @@ export const SEVERE_SLEEPY_PATTERNS: readonly RegExp[] = [
   /\bcannot\s*(?:keep|hold)\s*(?:my\s+)?eyes open\b/i,
   /\bstruggling to keep (?:my )?eyes open\b/i,
   /\bnodding off\b/i,
+  STAYING_AWAKE,
 ]
 
 export function normalizeVoiceText(text: string): string {
@@ -210,14 +215,15 @@ export interface SleepTrigger {
 export function detectSleepTrigger(text: string): SleepTrigger | null {
   const t = normalizeVoiceText(text)
   if (!t) return null
-  if (isNegated(t)) return null
+  // Hindi puts the "not" after the verb, so anywhere in the sentence counts.
+  if (/\b(?:nahi|nahin|nai|mat)\b|नहीं|नही|मत/u.test(t)) return null
   // A place or command named "Sleepy Hollow" is not a statement about me.
   if (/\bsleepy\s+hollow\b/.test(t)) return null
   for (const pattern of DIZZY_PHRASES) {
-    if (pattern.test(t)) return { kind: 'dizzy', severity: 'severe' }
+    if (guardedPatternMatch([pattern], t)) return { kind: 'dizzy', severity: 'severe' }
   }
   for (const pattern of SLEEPY_PHRASES) {
-    if (!pattern.test(t)) continue
+    if (!guardedPatternMatch([pattern], t)) continue
     const severe = SEVERE_SLEEPY_PATTERNS.some((re) => re.test(t))
     return { kind: 'sleepy', severity: severe ? 'severe' : 'significant' }
   }
