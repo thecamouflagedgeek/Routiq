@@ -184,7 +184,7 @@ class HospitalSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [])
         self.assertEqual(error, "no_results")
 
-    async def test_dizziness_searches_from_current_gps_routes_to_nearest_and_keeps_original(self):
+    async def test_dizziness_discovers_hospitals_without_navigating_and_keeps_original(self):
         session_id = f"dizzy-{uuid.uuid4().hex[:8]}"
         calculator = FakeCalculator()
         original = JourneyState(
@@ -244,23 +244,36 @@ class HospitalSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(titles, ["Near Hospital", "Far Emergency Hospital"])
             self.assertNotIn("Cafe Coffee Day", res.reply)
             lower = res.reply.lower()
-            self.assertIn("pull over", lower)
-            self.assertIn("slow down safely", lower)
-            self.assertIn("hazard warning lights", lower)
+            self.assertTrue(
+                res.reply.startswith(
+                    "Please slow down carefully, pull over somewhere safe and legal, and stop driving. "
+                    "I'll help you find medical assistance."
+                )
+            )
+            self.assertIn("when you are safely stopped", lower)
+            self.assertIn("i have not started navigation", lower)
             self.assertIn("near hospital", lower)
             self.assertIn("1 hospital road", lower)
             self.assertIn("rated 4.4", lower)
             self.assertIn("7.5 minutes by road", lower)
-            # Route starts from the latest valid GPS and ends at nearest hospital.
-            self.assertEqual(len(calculator.calls), 1)
-            self.assertEqual(calculator.calls[0][0], CURRENT)
-            self.assertEqual(calculator.calls[0][1], NEAR)
-            self.assertIsNotNone(res.journey_route)
-            self.assertEqual(res.journey_route.start, list(CURRENT))
-            self.assertEqual(res.journey_route.end, list(NEAR))
+            self.assertIn("ask a passenger", lower)
+            # Discovery alone never calculates or activates a route.
+            self.assertEqual(calculator.calls, [])
+            self.assertIsNone(res.journey_route)
+            self.assertEqual(res.journey_action, "none")
+            self.assertEqual(
+                res.journey.medical_safety_state, "awaiting_safe_stop_confirmation"
+            )
+            self.assertFalse(res.journey.safe_stop_confirmed)
+            self.assertFalse(res.action["navigation_unlocked"])
+            self.assertTrue(res.action["requires_safe_stop_confirmation"])
+            self.assertEqual(
+                [h.title for h in res.journey.medical_safety_hospitals],
+                ["Near Hospital", "Far Emergency Hospital"],
+            )
+            self.assertIsNone(res.journey.temporary_destination)
             self.assertEqual(res.journey.original_destination, "Pune Station")
             self.assertEqual(res.journey.original_destination_coordinates, ORIGINAL_END)
-            self.assertEqual(res.journey.temporary_destination.title, "Near Hospital")
             place_search.assert_not_awaited()
         finally:
             journeys._states.pop(session_id, None)
