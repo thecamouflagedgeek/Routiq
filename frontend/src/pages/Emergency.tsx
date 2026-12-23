@@ -106,7 +106,7 @@ export function Emergency({ onGoDashboard, dark, autoDemo = false }: { onGoDashb
   const startSimulatedCall = useCallback((note?: string) => {
     if (simCallRef.current) return
     simCallRef.current = true
-    setActivationNote(note ?? "I understand. Activating emergency assistance.")
+    setActivationNote(note ?? "Please stop safely if you can. I understand. Activating emergency assistance.")
     setSimCall({ phase: "calling", startedAt: Date.now() })
   }, []);
 

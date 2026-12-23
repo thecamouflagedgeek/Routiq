@@ -36,8 +36,8 @@ export const TIRED_BREAK_ADVICE =
 /** Immediate spoken acknowledgement before handing over to Emergency Mode. */
 export function emergencyReply(language = 'en-IN'): string {
   return language.toLowerCase().startsWith('hi')
-    ? 'मैं समझ रहा हूँ। आपातकालीन सहायता शुरू कर रहा हूँ।'
-    : 'I understand. Activating emergency assistance.'
+    ? 'कृपया सुरक्षित जगह पर गाड़ी रोकें। मैं समझ रहा हूँ। आपातकालीन सहायता शुरू कर रहा हूँ।'
+    : 'Please stop safely if you can. I understand. Activating emergency assistance.'
 }
 
 /** First missed response: one audible retry, never treated as alertness. */
