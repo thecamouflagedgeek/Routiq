@@ -95,7 +95,14 @@ import {
   scriptedReply,
   targetLanguage,
 } from './phrases'
-import { isEmergencyDisclosure, type SleepTrigger } from '../../lib/voiceVocabulary.ts'
+import {
+  awaitingSafeStopReminder,
+  dizzinessSafetyNotice,
+  isEmergencyDisclosure,
+  isSafeStopConfirmation,
+  safeStopConfirmedFallback,
+  type SleepTrigger,
+} from '../../lib/voiceVocabulary.ts'
 import {
   companionshipFallback,
   companionshipSafetyReminder,
@@ -190,6 +197,8 @@ export class ConversationManager {
   private emergencyHandedOff = false
   /** Dizziness disclosure waiting for the backend hospital search after start. */
   private pendingMedicalText: string | null = null
+  /** Mandatory dizziness gate: open only after an EXPLICIT safe-stop confirmation. */
+  private medicalSafetyAwaiting = false
   private pendingLanguagePrompt = false
   private arrivalPollInterval: number | null = null
   /** dev diagnostics: total turns pushed into history this session */
@@ -310,11 +319,23 @@ export class ConversationManager {
   ) {
     if (!next) return
     this.journey = next
-    if (routeResponse) {
+    const awaitingSafeStop =
+      next.medical_safety_state === 'awaiting_safe_stop_confirmation' &&
+      !next.safe_stop_confirmed
+    if (routeResponse && !awaitingSafeStop) {
       this.storedRoute = routeResponse
       this.lastJourneyRoute = routeResponse
-    } else if (!next.temporary_destination) {
+    } else if (awaitingSafeStop) {
+      // Never present or remember a hospital route while the gate is closed.
       this.lastJourneyRoute = null
+    } else if (
+      !next.temporary_destination &&
+      !(next.medical_safety_state === 'hospital_route_ready' && next.safe_stop_confirmed)
+    ) {
+      this.lastJourneyRoute = null
+    }
+    if (next.medical_safety_state !== undefined) {
+      this.medicalSafetyAwaiting = awaitingSafeStop
     }
     try {
       localStorage.setItem(
@@ -340,6 +361,11 @@ export class ConversationManager {
         this.journey = state
         this.storedRoute =
           (parsed as { route?: RouteResponse | null }).route ?? null
+        if (state.medical_safety_state !== undefined) {
+          this.medicalSafetyAwaiting =
+            state.medical_safety_state === 'awaiting_safe_stop_confirmation' &&
+            !state.safe_stop_confirmed
+        }
         this.emit()
         this.syncArrivalPolling()
       }
@@ -437,6 +463,7 @@ export class ConversationManager {
     const message = reply?.trim() || emergencyReply(this.language)
     this.emergencyTriggered = true
     this.emergencyHandedOff = false
+    this.medicalSafetyAwaiting = false
     this.handlingTurn = true
     this.driverSpeaking = false
     this.transcript = ''
@@ -474,9 +501,20 @@ export class ConversationManager {
     const isDizzy = trigger.kind === 'dizzy'
     const severity = isDizzy ? 'severe' : trigger.severity
     this.lastIntent = isDizzy ? 'MEDICAL_SAFETY' : 'FATIGUE_DISCLOSURE'
-    this.lastAction = isDizzy
-      ? { type: 'medical_safety', severity: 'dizzy' }
-      : { type: 'fatigue_check', severity }
+    if (isDizzy) {
+      this.medicalSafetyAwaiting = true
+      this.lastAction = {
+        type: 'medical_safety',
+        severity: 'dizzy',
+        state: 'awaiting_safe_stop_confirmation',
+        medical_safety_state: 'awaiting_safe_stop_confirmation',
+        safe_stop_confirmed: false,
+        navigation_unlocked: false,
+        requires_safe_stop_confirmation: true,
+      }
+    } else {
+      this.lastAction = { type: 'fatigue_check', severity }
+    }
     this.transcript = text
     voiceDiag('sleep_drive:local_trigger', { kind: trigger.kind, severity })
     this.pushTurn('driver', text, this.lastIntent)
@@ -503,9 +541,9 @@ export class ConversationManager {
     }
   }
 
-  /** Ask the backend for verified nearby hospitals, route to the nearest one,
-   *  speak the real results, then return to quiet monitoring (or the opening
-   *  language question if this followed a fresh voice-started session). */
+  /** Ask the backend for verified nearby hospitals after a dizziness
+   *  disclosure. Hospital discovery NEVER activates navigation: the driver
+   *  must explicitly confirm they are safely stopped first. */
   private async medicalSafetyFollowUp(text: string) {
     if (!this.deps.isActive() || this.emergencyTriggered) return
     const sess = this.sessionSeq
@@ -546,14 +584,26 @@ export class ConversationManager {
         this.triggerEmergency(res.reply || emergencyReply(this.language))
         return
       }
-      if (res?.journey) this.syncJourney(res.journey, res.journey_route ?? null)
+      const awaiting =
+        res?.journey?.medical_safety_state === 'awaiting_safe_stop_confirmation' &&
+        !res?.journey?.safe_stop_confirmed
+      if (res?.journey) this.syncJourney(res.journey, awaiting ? null : res.journey_route ?? null)
       if (res) {
         this.lastIntent = res.intent || 'MEDICAL_SAFETY'
         this.lastAction = res.action ?? this.lastAction
         this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
+        if (
+          res.action?.medical_safety_state === 'awaiting_safe_stop_confirmation' ||
+          res.action?.requires_safe_stop_confirmation === true
+        ) {
+          this.medicalSafetyAwaiting = true
+        }
         this.emit()
       }
-      const reply = res?.reply?.trim()
+      let reply = res?.reply?.trim() || ''
+      // The immediate local notice was already spoken; say only what follows it.
+      const spokenNotice = dizzinessSafetyNotice(this.language)
+      if (reply.startsWith(spokenNotice)) reply = reply.slice(spokenNotice.length).trim()
       if (reply) {
         this.pushTurn('routiq', reply)
         this.emit()
@@ -570,6 +620,135 @@ export class ConversationManager {
     }
     if (sess !== this.sessionSeq) return
     finish()
+  }
+
+  /** True while a dizziness disclosure waits for EXPLICIT safe-stop confirmation. */
+  private medicalSafetyGateActive(): boolean {
+    return (
+      this.medicalSafetyAwaiting ||
+      (this.journey?.medical_safety_state === 'awaiting_safe_stop_confirmation' &&
+        !this.journey?.safe_stop_confirmed)
+    )
+  }
+
+  /** Block an unrelated turn while the dizziness safety gate is closed. */
+  private respondMedicalSafetyGate(text: string) {
+    if (!this.deps.isActive()) return
+    this.medicalSafetyAwaiting = true
+    const reply = awaitingSafeStopReminder(this.language)
+    this.transcript = text
+    this.lastIntent = 'MEDICAL_SAFETY'
+    this.lastAction = {
+      type: 'medical_safety',
+      severity: 'dizzy',
+      state: 'awaiting_safe_stop_confirmation',
+      medical_safety_state: 'awaiting_safe_stop_confirmation',
+      safe_stop_confirmed: false,
+      navigation_unlocked: false,
+      requires_safe_stop_confirmation: true,
+    }
+    this.pushTurn('driver', text, 'MEDICAL_SAFETY')
+    this.pushTurn('routiq', reply)
+    this.emit()
+    this.deps
+      .emitEvent({ event_type: 'response_received', transcript: text, language: this.language, intent: 'MEDICAL_SAFETY' })
+      .catch(() => {})
+    const done = () => {
+      if (this.deps.isActive()) this.setPhase('quiet')
+    }
+    this.setPhase('analyzing')
+    if (this.ttsEnabled) this.speakText(reply, { onComplete: done })
+    else done()
+  }
+
+  /** Explicit safe-stop confirmation unlocks hospital route presentation only;
+   *  navigation still requires the driver to choose a verified hospital. */
+  private async handleSafeStopConfirmation(text: string) {
+    if (!this.deps.isActive()) return
+    this.transcript = text
+    this.lastIntent = 'MEDICAL_SAFETY'
+    this.pushTurn('driver', text, 'MEDICAL_SAFETY')
+    this.emit()
+    this.deps
+      .emitEvent({ event_type: 'response_received', transcript: text, language: this.language, intent: 'MEDICAL_SAFETY' })
+      .catch(() => {})
+    const sess = this.sessionSeq
+    const ctx = this.deps.roadContext()
+    let reply = ''
+    try {
+      const res = await api.fatigueChat({
+        intent: 'driver_initiated',
+        session_id: this.deps.sessionId() || undefined,
+        messages: this.history.map((h) => ({
+          role: h.role === 'driver' ? 'user' : 'assistant',
+          content: h.text,
+        })),
+        driver_text: text,
+        language: this.language,
+        road_context: ctx,
+        journey: this.journey ?? undefined,
+        lat: typeof ctx?.lat === 'number' ? ctx.lat : undefined,
+        lon: typeof ctx?.lon === 'number' ? ctx.lon : undefined,
+        gps_status: ctx?.gps_status,
+        location_accuracy_m: ctx?.location_accuracy_m,
+        location_timestamp: ctx?.location_timestamp,
+        route_start: ctx?.route_start,
+        route_end: ctx?.route_end,
+        route_geometry: ctx?.route_geometry,
+        destination: ctx?.destination,
+      })
+      if (sess !== this.sessionSeq || !this.deps.isActive()) return
+      if (res?.action?.type === 'emergency') {
+        this.triggerEmergency(res.reply || emergencyReply(this.language))
+        return
+      }
+      if (res?.journey) this.syncJourney(res.journey, res.journey_route ?? null)
+      if (res) {
+        this.lastIntent = res.intent || 'MEDICAL_SAFETY'
+        this.lastAction = res.action ?? null
+        this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
+        const nextState = res.journey?.medical_safety_state ?? res.action?.medical_safety_state
+        this.medicalSafetyAwaiting =
+          nextState === 'awaiting_safe_stop_confirmation' && !res.journey?.safe_stop_confirmed
+        this.emit()
+        reply = res.reply?.trim() || ''
+      }
+    } catch {
+      reply = ''
+    }
+    if (sess !== this.sessionSeq || !this.deps.isActive()) return
+    if (!reply) {
+      this.medicalSafetyAwaiting = false
+      this.lastAction = {
+        type: 'medical_safety',
+        severity: 'dizzy',
+        state: 'safely_stopped',
+        medical_safety_state: 'safely_stopped',
+        safe_stop_confirmed: true,
+        navigation_unlocked: false,
+        requires_safe_stop_confirmation: false,
+      }
+      reply = safeStopConfirmedFallback(this.language)
+      this.emit()
+    }
+    this.pushTurn('routiq', reply)
+    this.emit()
+    const done = () => {
+      if (!this.deps.isActive()) return
+      if (this.pendingLanguagePrompt) {
+        this.pendingLanguagePrompt = false
+        this.askLanguage()
+      } else {
+        this.setPhase('quiet')
+      }
+    }
+    if (this.ttsEnabled) {
+      this.setPhase('analyzing')
+      this.speakText(reply, { onComplete: done })
+    } else {
+      this.setPhase('analyzing')
+      done()
+    }
   }
 
   private setPhase(p: SleepPhase) {
@@ -593,6 +772,7 @@ export class ConversationManager {
   private expectedResponse(): ExpectedResponseState {
     if (this.phase === 'idle' || this.phase === 'paused') return 'idle'
     if (this.languagePromptActive) return 'language_selection'
+    if (this.medicalSafetyGateActive()) return 'safe_stop_confirmation'
     if (this.journey?.pending_permanent_change || this.journey?.pending_stop_candidate) {
       return 'destination_confirmation'
     }
@@ -625,6 +805,7 @@ export class ConversationManager {
     if (this.phase !== 'quiet') return false
     if (this.speaking || this.driverSpeaking || this.handlingTurn) return false
     if (this.musicConsent === 'pending' || this.languagePromptActive) return false
+    if (this.medicalSafetyGateActive()) return false
     const exp = this.expectedResponse()
     if (
       exp === 'language_selection' ||
@@ -1108,6 +1289,26 @@ export class ConversationManager {
       return
     }
 
+    // ── mandatory dizziness safety gate ────────────────────────────────────
+    // Until the driver EXPLICITLY confirms they are safely stopped, no other
+    // turn may start navigation, search for places or bypass the gate.
+    if (this.medicalSafetyGateActive()) {
+      const gateTrigger = detectSleepDisclosure(text)
+      if (gateTrigger?.kind === 'dizzy') {
+        this.handlingTurn = false
+        this.handleLocalSleepDisclosure(text, gateTrigger)
+        return
+      }
+      if (isSafeStopConfirmation(text)) {
+        this.handlingTurn = false
+        void this.handleSafeStopConfirmation(text)
+        return
+      }
+      this.handlingTurn = false
+      this.respondMedicalSafetyGate(text)
+      return
+    }
+
     // ── local sleepiness/dizziness: never wait for an LLM ────────────────
     const sleepTrigger = detectSleepDisclosure(text)
     if (sleepTrigger) {
@@ -1345,6 +1546,19 @@ export class ConversationManager {
     if (!text || !text.trim() || this.handlingTurn) return
     if (isEmergencyDisclosure(text)) {
       this.triggerEmergency(emergencyReply(this.language))
+      return
+    }
+    if (this.medicalSafetyGateActive()) {
+      const gateTrigger = detectSleepDisclosure(text)
+      if (gateTrigger?.kind === 'dizzy') {
+        this.handleLocalSleepDisclosure(text.trim(), gateTrigger)
+        return
+      }
+      if (isSafeStopConfirmation(text)) {
+        void this.handleSafeStopConfirmation(text.trim())
+        return
+      }
+      this.respondMedicalSafetyGate(text.trim())
       return
     }
     const trigger = detectSleepDisclosure(text)
@@ -1609,6 +1823,9 @@ export class ConversationManager {
     this.initialNotice = notice?.trim() || null
     this.pendingMedicalText = pendingText?.trim() || null
     this.pendingLanguagePrompt = Boolean(this.pendingMedicalText)
+    this.medicalSafetyAwaiting = Boolean(
+      this.pendingMedicalText && detectSleepDisclosure(this.pendingMedicalText)?.kind === 'dizzy',
+    )
     this.emergencyTriggered = false
     this.emergencyHandedOff = false
     this.lastJourneyRoute = null
@@ -1779,6 +1996,7 @@ export class ConversationManager {
     this.initialNotice = null
     this.pendingMedicalText = null
     this.pendingLanguagePrompt = false
+    this.medicalSafetyAwaiting = false
     this.emergencyTriggered = false
     this.emergencyHandedOff = false
     this.lastJourneyRoute = null
