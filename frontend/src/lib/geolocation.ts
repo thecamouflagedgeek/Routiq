@@ -3,8 +3,9 @@
  *
  * The browser's Geolocation API can return cached coordinates, low-accuracy
  * coordinates, or silently never call back. This module keeps one watcher as
- * the source of truth, validates every reading, and never reports a position
- * as current when it is stale, out of range, or too inaccurate.
+ * the source of truth, validates every reading, persists only the latest valid
+ * fix as a clearly-labelled cached value, and never reports a position as live
+ * when it is stale, out of range, or too inaccurate.
  */
 import { locationDiag } from '../services/location/diagnostics.ts'
 
@@ -29,6 +30,25 @@ export type GeoStatus =
   | 'unsupported'
 
 export type GeoPermission = 'unknown' | 'granted' | 'prompt' | 'denied' | 'unsupported'
+
+/** Plain-language state shown to drivers. A cached fix is never "live". */
+export type LocationLiveness = 'live' | 'cached' | 'stale' | 'unavailable'
+
+export const LOCATION_MESSAGES = {
+  getting: 'Getting your current location...',
+  blocked: 'Location permission is blocked. Enable location access in your browser settings.',
+  unavailable: 'Your location is temporarily unavailable. Trying again...',
+  staleCache: 'Using a recently saved location. Waiting for a fresh update.',
+  restored: 'Live location restored.',
+} as const
+
+export const LOCATION_STORAGE_KEY = 'routiq.lastKnownLocation'
+
+export interface GeoStorage {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem?(key: string): void
+}
 
 export interface GeoLimits {
   /** A fix this young and accurate is used without asking the driver. */
@@ -87,6 +107,8 @@ export type RawPositionInput = RawGeolocationPosition | GeoPosition | null | und
 
 export interface GeoAcquireResult {
   position: GeoPosition | null
+  /** The latest saved fix, offered only as clearly-labelled cached context. */
+  cached: GeoPosition | null
   status: GeoStatus
   permission: GeoPermission
   error: string | null
@@ -97,15 +119,28 @@ export interface GeoAcquireResult {
   ageMs: number | null
   accuracyM: number | null
   quality: FixQuality
+  liveness: LocationLiveness
+  tracking: boolean
   source: 'watcher' | 'request' | 'none'
 }
 
 export interface GeoSnapshot {
+  /** Current live fix only. A restored saved fix never appears here. */
   position: GeoPosition | null
+  /** Latest saved valid fix, restored on startup as cached (never live). */
+  cached: GeoPosition | null
   status: GeoStatus
   error: string | null
+  lastError: string | null
   permission: GeoPermission
   loading: boolean
+  liveness: LocationLiveness
+  /** True while the shared position watcher is active. */
+  tracking: boolean
+  accuracyM: number | null
+  timestamp: number | null
+  /** Timestamp of the last recovery from cached/stale/error to live. */
+  recoveredAt: number | null
 }
 
 export interface GeoEnvironment {
@@ -128,6 +163,7 @@ export interface GeoEnvironment {
 
 export interface GeoAcquirerOptions {
   timeoutMs?: number
+  storage?: GeoStorage | null
 }
 
 /** A small advance from a clock difference must not invalidate a good fix. */
@@ -270,7 +306,7 @@ export function geoFailureMessage(
     return 'Location permission is still open. Allow location access in the browser, then try again.'
   }
   if (status === 'denied') {
-    return 'Location access is blocked for this site. Allow location in the browser settings, then try again.'
+    return LOCATION_MESSAGES.blocked
   }
   if (status === 'unsupported') {
     return 'Location is not available. Use a secure (HTTPS) connection and a browser with location support.'
@@ -287,6 +323,15 @@ export function geoFailureMessage(
   return 'Could not get your current location. Try again.'
 }
 
+function defaultStorage(): GeoStorage | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
 export function browserGeoEnvironment(): GeoEnvironment {
   const hasWindow = typeof window !== 'undefined'
   const secure = !hasWindow || window.isSecureContext !== false
@@ -301,6 +346,8 @@ export function browserGeoEnvironment(): GeoEnvironment {
     getCurrentPosition: geo
       ? (success, error, options) => geo.getCurrentPosition(success, error, options)
       : undefined,
+    // The Permissions API is not available everywhere; the geolocation request
+    // remains the authoritative test.
     queryPermission: perms?.query
       ? async () => {
           try {
@@ -324,37 +371,174 @@ interface Waiter {
 
 /**
  * Owns one geolocation watcher and shares its fixes. A fresh watcher fix is
- * reused instead of starting another GPS request. The watcher is not started
- * at app load while permission is still "prompt": it starts only when the
- * driver asks for a location.
+ * reused instead of starting another GPS request. The latest valid fix is
+ * saved locally and restored on startup as cached, never as live.
  */
 export class GeoAcquirer {
   private env: GeoEnvironment
   private now: () => number
   private timeoutMs: number
-  private snapshot: GeoSnapshot = {
-    position: null,
-    status: 'unknown',
-    error: null,
-    permission: 'unknown',
-    loading: false,
-  }
+  private storage: GeoStorage | null
+  private snapshot: GeoSnapshot
   private listeners = new Set<(snapshot: GeoSnapshot) => void>()
   private watchId: number | null = null
+  private watcherToken = 0
   private started = false
   private waiter: Waiter | null = null
   private inflight: Promise<GeoAcquireResult> | null = null
   private lastErrorCode: number | null = null
   private lastSource: 'watcher' | 'request' | 'none' = 'none'
+  private staleTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(env: GeoEnvironment, options: GeoAcquirerOptions = {}) {
     this.env = env
     this.now = env.now ?? (() => Date.now())
     this.timeoutMs = options.timeoutMs ?? 12_000
+    this.storage = options.storage !== undefined ? options.storage : defaultStorage()
+    const cached = this.loadCached()
+    this.snapshot = this.compute({
+      position: null,
+      cached,
+      status: 'unknown',
+      error: null,
+      lastError: null,
+      permission: 'unknown',
+      loading: false,
+      liveness: 'unavailable',
+      tracking: false,
+      accuracyM: null,
+      timestamp: cached?.timestamp ?? null,
+      recoveredAt: null,
+    })
+  }
+
+  private loadCached(): GeoPosition | null {
+    if (!this.storage) return null
+    try {
+      const raw = this.storage.getItem(LOCATION_STORAGE_KEY)
+      if (!raw) return null
+      const data = JSON.parse(raw) as { lat?: number; lon?: number; accuracy_m?: number | null; timestamp?: number }
+      const pos = normalizePosition(
+        {
+          lat: Number(data.lat),
+          lon: Number(data.lon),
+          accuracy_m: typeof data.accuracy_m === 'number' ? data.accuracy_m : undefined,
+          timestamp: typeof data.timestamp === 'number' ? data.timestamp : undefined,
+        },
+        this.now(),
+      )
+      if (!pos || !validCoordinates(pos.lat, pos.lon)) return null
+      locationDiag('cached_restored', {
+        age_ms: Math.max(0, this.now() - (pos.timestamp ?? 0)),
+        accuracy_m: accuracyOf(pos),
+      })
+      return pos
+    } catch {
+      return null
+    }
+  }
+
+  private persist(pos: GeoPosition): void {
+    if (!this.storage) return
+    try {
+      this.storage.setItem(
+        LOCATION_STORAGE_KEY,
+        JSON.stringify({
+          lat: pos.lat,
+          lon: pos.lon,
+          accuracy_m: accuracyOf(pos),
+          timestamp: pos.timestamp,
+        }),
+      )
+    } catch {
+      /* storage unavailable — live fixes still work for this session */
+    }
+  }
+
+  private livenessOf(snapshot: GeoSnapshot, now = this.now()): LocationLiveness {
+    const pos = snapshot.position
+    if (pos) {
+      const check = assessFix(pos, now)
+      if (check.usable) {
+        return (check.ageMs ?? Infinity) <= GEO_LIMITS.freshMs ? 'live' : 'stale'
+      }
+    }
+    if (snapshot.cached) {
+      const check = assessFix(snapshot.cached, now)
+      return check.usable ? 'cached' : 'stale'
+    }
+    return 'unavailable'
+  }
+
+  private compute(snapshot: GeoSnapshot): GeoSnapshot {
+    const now = this.now()
+    const liveness = this.livenessOf(snapshot, now)
+    const shown = snapshot.position ?? snapshot.cached
+    return {
+      ...snapshot,
+      liveness,
+      tracking: this.started && this.watchId !== null,
+      accuracyM: shown ? accuracyOf(shown) : null,
+      timestamp: shown?.timestamp ?? null,
+    }
+  }
+
+  private view(): GeoSnapshot {
+    return this.compute(this.snapshot)
+  }
+
+  /** Mark the current fix stale when it ages past the thresholds. */
+  private scheduleStaleCheck(): void {
+    if (this.staleTimer != null) {
+      clearTimeout(this.staleTimer)
+      this.staleTimer = null
+    }
+    const now = this.now()
+    const shown = this.snapshot.position ?? this.snapshot.cached
+    if (!shown?.timestamp) return
+    const age = Math.max(0, now - shown.timestamp)
+    const limits = [GEO_LIMITS.freshMs, GEO_LIMITS.recentMs]
+      .map((ms) => ms - age)
+      .filter((ms) => ms > 0)
+    if (!limits.length) return
+    const delay = Math.min(...limits) + 25
+    const timer = setTimeout(() => {
+      this.staleTimer = null
+      this.expireStale()
+    }, delay)
+    // A background freshness timer must never keep a test process alive.
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    this.staleTimer = timer
+  }
+
+  private expireStale(): void {
+    const now = this.now()
+    const patch: Partial<GeoSnapshot> = {}
+    const pos = this.snapshot.position
+    if (pos) {
+      const check = assessFix(pos, now)
+      if (!check.usable) {
+        // Keep the service alive and retain the fix as cached, never live.
+        patch.position = null
+        patch.cached = this.newer(this.snapshot.cached, pos)
+        if (this.snapshot.status === 'available') {
+          patch.status = 'timeout'
+          patch.error = geoFailureMessage('timeout', { stale: true })
+        }
+        locationDiag('fix_stale', { age_ms: check.ageMs, accuracy_m: check.accuracyM })
+      }
+    }
+    this.emit(patch)
+  }
+
+  private newer(a: GeoPosition | null, b: GeoPosition | null): GeoPosition | null {
+    if (!a) return b
+    if (!b) return a
+    return (b.timestamp ?? 0) >= (a.timestamp ?? 0) ? b : a
   }
 
   getSnapshot(): GeoSnapshot {
-    return this.snapshot
+    return this.view()
   }
 
   subscribe(listener: (snapshot: GeoSnapshot) => void): () => void {
@@ -363,13 +547,15 @@ export class GeoAcquirer {
   }
 
   private emit(patch: Partial<GeoSnapshot>): void {
-    this.snapshot = { ...this.snapshot, ...patch }
+    this.snapshot = this.compute({ ...this.snapshot, ...patch })
     for (const listener of this.listeners) listener(this.snapshot)
+    this.scheduleStaleCheck()
   }
 
   start(): void {
     if (this.started) return
     this.started = true
+    this.snapshot = this.compute(this.snapshot)
     if (!this.env.secure) {
       this.emit({ status: 'unsupported', permission: 'unsupported', error: geoFailureMessage('unsupported') })
       locationDiag('unsupported', { reason: 'insecure-context' })
@@ -384,19 +570,32 @@ export class GeoAcquirer {
       if (!this.started) return
       this.emit({ permission })
       locationDiag('permission_state', { state: permission, phase: 'start' })
+      locationDiag('service_started', { tracking: this.watchId !== null, cached: Boolean(this.snapshot.cached) })
       if (permission === 'denied') {
-        this.emit({ status: 'denied', error: geoFailureMessage('denied') })
+        this.emit({ status: 'denied', error: LOCATION_MESSAGES.blocked, position: null })
         return
       }
       // Do not trigger a permission prompt before the driver asks for a fix.
-      if (permission === 'granted' && this.env.watchPosition) this.startWatcher()
+      // Where the Permissions API is missing ("unknown"), a saved fix shows the
+      // driver used location before, so watching can resume without a prompt.
+      if (this.env.watchPosition && (permission === 'granted' || (permission === 'unknown' && this.snapshot.cached))) {
+        this.startWatcher()
+      }
     })
   }
 
   stop(): void {
     this.started = false
-    if (this.watchId !== null && this.env.clearWatch) this.env.clearWatch(this.watchId)
+    this.watcherToken += 1
+    if (this.watchId !== null) {
+      locationDiag('watch_stopped', { reason: 'owner-ended' })
+      if (this.env.clearWatch) this.env.clearWatch(this.watchId)
+    }
     this.watchId = null
+    if (this.staleTimer != null) {
+      clearTimeout(this.staleTimer)
+      this.staleTimer = null
+    }
     if (this.waiter) {
       const waiter = this.waiter
       this.waiter = null
@@ -409,6 +608,43 @@ export class GeoAcquirer {
       })
     }
     this.inflight = null
+    this.snapshot = this.compute(this.snapshot)
+  }
+
+  /**
+   * Revalidate when the tab returns to the foreground: reflect revocation,
+   * restart a missing watcher and refresh an ageing fix.
+   */
+  handleForeground(): void {
+    if (!this.started) return
+    locationDiag('foreground', { tracking: this.watchId !== null, liveness: this.view().liveness })
+    void this.refreshPermission().then((permission) => {
+      if (!this.started) return
+      if (permission !== 'unknown') this.emit({ permission })
+      locationDiag('permission_state', { state: permission, phase: 'foreground' })
+      if (permission === 'denied') {
+        if (this.watchId !== null) {
+          if (this.env.clearWatch) this.env.clearWatch(this.watchId)
+          this.watchId = null
+          locationDiag('watch_stopped', { reason: 'permission-revoked' })
+        }
+        this.emit({
+          status: 'denied',
+          permission: 'denied',
+          error: LOCATION_MESSAGES.blocked,
+          lastError: LOCATION_MESSAGES.blocked,
+          position: null,
+        })
+        return
+      }
+      if (permission === 'prompt') return
+      const wasDenied = this.snapshot.status === 'denied'
+      if (wasDenied) this.emit({ status: 'unknown', error: null })
+      if (this.env.watchPosition && this.watchId === null) this.startWatcher()
+      const current = this.snapshot.position ? assessFix(this.snapshot.position, this.now()) : null
+      const fresh = Boolean(current?.usable && (current.ageMs ?? Infinity) <= GEO_LIMITS.freshMs)
+      if (!fresh && !this.snapshot.loading && this.env.getCurrentPosition) this.refreshOnce()
+    })
   }
 
   acquire(): Promise<GeoAcquireResult> {
@@ -431,36 +667,44 @@ export class GeoAcquirer {
 
   private startWatcher(): void {
     if (this.watchId !== null || !this.env.watchPosition) return
-    locationDiag('watch_started', {})
+    const token = ++this.watcherToken
+    locationDiag('watch_started', { tracker: token })
     try {
       this.watchId = this.env.watchPosition(
-        (raw) => this.onRawSuccess(raw, 'watcher'),
-        (err) => this.onError(err),
+        (raw) => this.onRawSuccess(raw, 'watcher', token),
+        (err) => this.onError(err, token),
         { enableHighAccuracy: true, maximumAge: 1000, timeout: 15_000 },
       )
+      this.snapshot = this.compute(this.snapshot)
     } catch {
       this.watchId = null
-      this.emit({ status: 'unavailable', error: geoFailureMessage('unavailable') })
+      this.emit({ status: 'unavailable', error: LOCATION_MESSAGES.unavailable, lastError: LOCATION_MESSAGES.unavailable })
     }
   }
 
-  private onRawSuccess(raw: RawGeolocationPosition, source: 'watcher' | 'request'): void {
+  private onRawSuccess(
+    raw: RawGeolocationPosition,
+    source: 'watcher' | 'request',
+    token = this.watcherToken,
+  ): void {
+    if (token !== this.watcherToken) return
     const now = this.now()
     const pos = normalizePosition(raw, now)
     if (!pos) {
       this.lastErrorCode = null
       locationDiag('fix_rejected', { source, reason: 'invalid-coordinates' })
-      this.emit({
-        position: null,
-        status: 'unavailable',
-        error: 'This device sent an invalid location. Try again.',
-      })
+      const existing = this.snapshot.position ? assessFix(this.snapshot.position, now) : null
+      if (existing?.usable) {
+        this.emit({ lastError: 'This device sent an invalid location. Try again.' })
+        return
+      }
+      const error = 'This device sent an invalid location. Try again.'
+      this.emit({ position: null, status: 'unavailable', error, lastError: error })
       this.resolveWaiter(this.resultFromState())
       return
     }
     const check = assessFix(pos, now)
     this.lastSource = source
-    this.lastErrorCode = null
     if (!check.usable) {
       locationDiag('fix_rejected', {
         source,
@@ -468,50 +712,98 @@ export class GeoAcquirer {
         accuracy_m: check.accuracyM,
         age_ms: check.ageMs,
       })
+      const existing = this.snapshot.position ? assessFix(this.snapshot.position, now) : null
+      if (existing?.usable) {
+        // One poor reading must not throw away a good live fix.
+        this.emit({ lastError: this.rejectionMessage(check, pos) })
+        this.resolveWaiter(this.resultFromState())
+        return
+      }
+      const error = this.rejectionMessage(check, pos)
       if (check.reason === 'low-accuracy') {
-        this.emit({
-          position: pos,
-          status: 'unavailable',
-          error: `GPS accuracy is too low (about ${Math.round(check.accuracyM ?? 0)} m). Move to an open area and try again.`,
-        })
+        this.emit({ position: null, status: 'unavailable', error, lastError: error })
       } else if (check.reason === 'stale') {
-        this.emit({ position: pos, status: 'timeout', error: geoFailureMessage('timeout', { stale: true }) })
+        this.emit({
+          position: null,
+          cached: this.newer(this.snapshot.cached, pos),
+          status: 'timeout',
+          error,
+          lastError: error,
+        })
       } else {
-        this.emit({ position: null, status: 'unavailable', error: geoFailureMessage('unavailable') })
+        this.emit({ position: null, status: 'unavailable', error, lastError: error })
       }
       return
     }
-    this.emit({ position: pos, status: 'available', error: null, permission: 'granted' })
+    this.lastErrorCode = null
+    const prior = this.snapshot
+    const hadPrior = Boolean(prior.cached || prior.status === 'unavailable' || prior.status === 'timeout' || prior.status === 'denied')
+    const recoveredAt = hadPrior ? now : prior.recoveredAt
+    this.persist(pos)
+    this.emit({
+      position: pos,
+      cached: pos,
+      status: 'available',
+      error: null,
+      lastError: null,
+      permission: 'granted',
+      recoveredAt,
+    })
     locationDiag('fix', {
       source,
       quality: check.quality,
       accuracy_m: check.accuracyM,
       age_ms: check.ageMs,
+      recovered: hadPrior,
     })
+    if (hadPrior) locationDiag('recovered', { accuracy_m: check.accuracyM })
     this.resolveWaiter(this.resultFromState())
   }
 
-  private onError(err: { code?: number; message?: string }): void {
+  private rejectionMessage(check: FixAssessment, _pos: GeoPosition): string {
+    if (check.reason === 'low-accuracy') {
+      return `GPS accuracy is too low (about ${Math.round(check.accuracyM ?? 0)} m). Move to an open area and try again.`
+    }
+    if (check.reason === 'stale') return geoFailureMessage('timeout', { stale: true })
+    return geoFailureMessage('unavailable')
+  }
+
+  private onError(err: { code?: number; message?: string }, token = this.watcherToken): void {
+    if (token !== this.watcherToken) return
     const code = typeof err?.code === 'number' ? err.code : null
     const status = geoStatusFromErrorCode(code)
     this.lastErrorCode = code
-    locationDiag('error', { code, status, permission: this.snapshot.permission })
+    locationDiag('error', { code, status, permission: this.snapshot.permission, tracking: this.watchId !== null })
     if (status === 'denied') {
       // Browsers end a watch when access is refused. Drop it, so that trying
       // again after location is allowed starts a new one.
       if (this.watchId !== null) this.env.clearWatch?.(this.watchId)
       this.watchId = null
-      this.emit({ status, error: geoFailureMessage('denied'), permission: 'denied' })
+      this.emit({
+        status,
+        error: LOCATION_MESSAGES.blocked,
+        lastError: LOCATION_MESSAGES.blocked,
+        permission: 'denied',
+        position: null,
+      })
       this.resolveWaiter(this.resultFromState({ status: 'denied', position: null, pending: false }))
       return
     }
     const current = this.snapshot.position ? assessFix(this.snapshot.position, this.now()) : null
-    if (current?.usable) return
-    const stale = code === 3 && Boolean(this.snapshot.position)
-    this.emit({ status, error: geoFailureMessage(status, { stale }) })
+    if (current?.usable) {
+      // Temporary GPS trouble: keep the watcher alive and the fix usable.
+      this.emit({ lastError: geoFailureMessage(status, { stale: code === 3 }) })
+      return
+    }
+    const stale = code === 3 && Boolean(this.snapshot.position || this.snapshot.cached)
+    const error = status === 'timeout'
+      ? geoFailureMessage('timeout', { stale: Boolean(this.snapshot.position) })
+      : geoFailureMessage(status)
+    this.emit({ status, error, lastError: error })
     if (code === 2) {
       this.resolveWaiter(this.resultFromState({ status, position: null }))
     }
+    void stale
   }
 
   private resultFromState(overrides: Partial<GeoAcquireResult> = {}): GeoAcquireResult {
@@ -533,8 +825,10 @@ export class GeoAcquirer {
           pending: permission === 'prompt',
           stale: check?.reason === 'stale',
         })
+    const view = this.view()
     return {
       position: usable ? pos : null,
+      cached: this.snapshot.cached,
       status,
       permission,
       error,
@@ -544,6 +838,8 @@ export class GeoAcquirer {
       ageMs: check?.ageMs ?? null,
       accuracyM: check?.accuracyM ?? null,
       quality: check?.quality ?? 'none',
+      liveness: view.liveness,
+      tracking: view.tracking,
       source: usable ? this.lastSource : 'none',
       ...overrides,
     }
@@ -560,13 +856,18 @@ export class GeoAcquirer {
   private onTimeout(): GeoAcquireResult {
     const result = this.resultFromState()
     if (result.position) return result
-    const check = this.snapshot.position ? assessFix(this.snapshot.position, this.now()) : null
+    const last = this.snapshot.position ?? this.snapshot.cached
+    const check = last ? assessFix(last, this.now()) : null
     const pending = this.snapshot.permission === 'prompt'
-    const lowAccuracy = check?.reason === 'low-accuracy' && this.snapshot.error
-    const error = lowAccuracy || geoFailureMessage('timeout', {
-      pending,
-      stale: check?.reason === 'stale',
-    })
+    const lowAccuracy = Boolean(
+      this.snapshot.error && (/accuracy is too low/.test(this.snapshot.error) || check?.reason === 'low-accuracy'),
+    )
+    const error = lowAccuracy
+      ? (this.snapshot.error ?? geoFailureMessage('unavailable'))
+      : geoFailureMessage('timeout', {
+          pending,
+          stale: check?.reason === 'stale' || /too old/.test(this.snapshot.error ?? ''),
+        })
     return {
       ...result,
       status: lowAccuracy ? 'unavailable' : result.status === 'denied' || result.status === 'unsupported'
@@ -581,6 +882,7 @@ export class GeoAcquirer {
     locationDiag('request_started', {
       permission: this.snapshot.permission,
       status: this.snapshot.status,
+      liveness: this.view().liveness,
     })
     if (!this.env.secure || !this.env.supported || (!this.env.watchPosition && !this.env.getCurrentPosition)) {
       this.emit({ status: 'unsupported', permission: 'unsupported', error: geoFailureMessage('unsupported') })
@@ -595,8 +897,13 @@ export class GeoAcquirer {
       locationDiag('permission_state', { state: permission, phase: 'acquire' })
     }
     if (this.snapshot.permission === 'denied') {
-      this.emit({ status: 'denied', error: geoFailureMessage('denied') })
-      return this.logResult(this.resultFromState({ status: 'denied', position: null, pending: false }))
+      if (this.env.queryPermission) {
+        this.emit({ status: 'denied', error: LOCATION_MESSAGES.blocked })
+        return this.logResult(this.resultFromState({ status: 'denied', position: null, pending: false }))
+      }
+      // No Permissions API: the geolocation request is the only test. One
+      // explicit retry can recover after the driver changes browser settings.
+      this.emit({ permission: 'unknown', status: 'unknown', error: null })
     }
     // Reuse the shared watcher's latest fix while it is fresh.
     const existing = this.resultFromState()
@@ -628,6 +935,7 @@ export class GeoAcquirer {
       permission: result.permission,
       pending: result.pending,
       approximate: result.approximate,
+      liveness: result.liveness,
       accuracy_m: result.accuracyM,
       age_ms: result.ageMs,
     })
@@ -652,11 +960,12 @@ export class GeoAcquirer {
   }
 
   private refreshOnce(): void {
+    const token = this.watcherToken
     try {
       this.env.getCurrentPosition?.(
-        (raw) => this.onRawSuccess(raw, 'request'),
+        (raw) => this.onRawSuccess(raw, 'request', token),
         (err) => {
-          this.onError(err)
+          this.onError(err, token)
           // An older fix that still counts is better than waiting any longer.
           const result = this.resultFromState()
           if (result.position) this.resolveWaiter(result)
@@ -678,16 +987,17 @@ export class GeoAcquirer {
         resolve(result)
       }
       const timer = setTimeout(() => finish(this.onTimeout()), this.timeoutMs)
+      const token = this.watcherToken
       locationDiag('request_once_started', {})
       try {
         this.env.getCurrentPosition!(
           (raw) => {
-            this.onRawSuccess(raw, 'request')
+            this.onRawSuccess(raw, 'request', token)
             const result = this.resultFromState()
             if (result.position || result.status === 'unavailable' || result.status === 'timeout') finish(result)
           },
           (err) => {
-            this.onError(err)
+            this.onError(err, token)
             finish(this.resultFromState({ position: null }))
           },
           { enableHighAccuracy: true, timeout: this.timeoutMs, maximumAge: 0 },
