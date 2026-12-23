@@ -36,6 +36,8 @@ export const wakeWordSupported = () => recognitionClass() !== null
 
 /** After the phrase, wait this long for the rest of the sentence. */
 const REST_MS = 1300
+/** The name alone was finished: a driver who pauses after it may still go on. */
+const PAUSE_MS = 700
 const MAX_FAILURES = 5
 
 /** Returns a function that stops listening and releases the microphone. */
@@ -132,7 +134,11 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
       window.clearTimeout(wake)
       wake = window.setTimeout(fire, REST_MS)
     }
-    if (final) fire()
+    if (final && rest) fire()
+    else if (final) {
+      window.clearTimeout(wake)
+      wake = window.setTimeout(fire, PAUSE_MS)
+    }
   }
   rec.onerror = event => {
     voiceDiag('wake:error', { error: event.error })
