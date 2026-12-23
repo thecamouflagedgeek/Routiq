@@ -98,9 +98,81 @@ export function normalizeVoiceText(text: string): string {
     .trim()
 }
 
+const HYPOTHETICAL_RE = /\b(?:what if|if (?:i|you|someone|somebody|a driver|we) (?:feel|feels|were|was|am|is|get|gets|had|have)|suppose|supposing|imagine|hypothetically|for example)\b/i
+const NEGATION_RE = /\b(?:not|no|never|without|nahi|nahin|nai|mat)\b|\b\w+n't\b|नहीं|नही|मत|बिना/iu
+const CONTRAST_RE = /\b(?:but|however|though|although|yet)\b/i
+
+/** Match a disclosure pattern while skipping negated or hypothetical sentences. */
+export function guardedPatternMatch(patterns: readonly RegExp[], text: string): boolean {
+  for (const sentence of (text || '').split(/[.!?।;]+/)) {
+    const s = sentence.trim()
+    if (!s || HYPOTHETICAL_RE.test(s)) continue
+    for (const pattern of patterns) {
+      const global = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`)
+      let match: RegExpExecArray | null
+      while ((match = global.exec(s))) {
+        const prefix = s.slice(0, match.index).split(CONTRAST_RE).at(-1) ?? ''
+        const local = prefix.trim().split(/\s+/).slice(-4).join(' ')
+        if (NEGATION_RE.test(local)) continue
+        return true
+      }
+    }
+  }
+  return false
+}
+
 function isNegated(text: string): boolean {
   const t = normalizeVoiceText(text)
   return /(?:\b(?:not|no|never|n't|nahi|nahin|nai|mat)\b|नहीं|नही|मत)/u.test(t)
+}
+
+/** Explicit emergency requests, severe medical symptoms and crashes. */
+export const EMERGENCY_PATTERNS: readonly RegExp[] = [
+  /\bcrashe?d?\b/i,
+  /\baccident\b/i,
+  /\bambulance\b/i,
+  /\b(?:bleeding|blood)\b/i,
+  /\b(?:chest\s+(?:pain|tightness|pressure)|heart\s+attack)\b/i,
+  /\b(?:can'?t|cannot|can not|unable to|difficulty|trouble)\s+(?:breathe|breathing)\b/i,
+  /\b(?:shortness of breath|not breathing|stopped breathing)\b/i,
+  /\b(?:stroke|seizure|seizing|anaphylaxis|throat closing)\b/i,
+  /\b(?:fainted|passed out|unconscious|not responding)\b/i,
+  /\b(?:heavy|severe)\s+bleeding\b/i,
+  /\b(?:coughing|vomiting)\s+blood\b/i,
+  /\b(?:slurred speech|face drooping|numbness on one side|weakness on one side)\b/i,
+  /\b(?:severe head injury|suicidal|want to die|overdose)\b/i,
+  /\b(?:medical|health)\s+emergency\b/i,
+  /\b(?:i(?:'m| am)?\s+having|this is|it'?s)\s+(?:a\s+)?emergency\b/i,
+  /\bemergency\b/i,
+  /\b(?:help|help me)\b.*\b(?:now|immediately|quick|emergency|urgent|somebody|someone|anybody)\b/i,
+  /\b(?:i\s+need|need|please|call|get|send|contact)\b.*\bhelp\b/i,
+  /\b(?:call|dial|phone|ring)\s+(?:112|100|108|911|999)\b/i,
+  /\b(?:call|dial|phone|ring)\s+(?:for\s+help|an?\s+ambulance|the\s+ambulance|emergency)\b/i,
+  /\b(?:contact|call|reach|notify|get|send)\s+(?:somebody|someone|anybody|anyone|help)\b/i,
+  /\b(?:need|want|get)\s+(?:immediate|urgent|emergency)\s+(?:assistance|help)\b/i,
+  /\b(?:urgent|serious)\b.*\b(?:help|problem)\b/i,
+  /\b(?:help karo|madad karo|bachao)\b/i,
+  /\b(?:accident ho gaya|accident ho gaya hai)\b/i,
+  /\b(?:emergency hai|emergency help|turant madad)\b/i,
+  /(?:सीने में दर्द|सांस नहीं|बेहोश|दौरा|खून बह)/u,
+  /(?:आपातकालीन|इमरजेंसी).*(?:मदद|सहायता)|(?:मदद|सहायता).*(?:आपातकालीन|इमरजेंसी)/u,
+]
+
+/** True for an explicit request for emergency help or a severe medical symptom. */
+export function isEmergencyDisclosure(text: string): boolean {
+  return guardedPatternMatch(EMERGENCY_PATTERNS, text)
+}
+
+/** Dizziness or a non-severe medical disclosure (after emergency is ruled out). */
+export function isMedicalSafetyDisclosure(text: string): boolean {
+  if (isEmergencyDisclosure(text)) return false
+  const t = normalizeVoiceText(text)
+  if (!t || isNegated(t)) return false
+  if (guardedPatternMatch(DIZZY_PHRASES, t)) return true
+  return guardedPatternMatch(
+    [/\b(?:feeling|i feel|i am|i'm)\s+(?:very\s+)?(?:unwell|sick|ill)\b/i],
+    t,
+  )
 }
 
 export type SleepKind = 'sleepy' | 'dizzy'
@@ -140,13 +212,13 @@ export function sleepTriggerFromText(text: string): SleepTrigger | null {
 export function sleepTriggerNotice(trigger: SleepTrigger, language: string = 'en-IN'): string {
   if (trigger.kind === 'dizzy') {
     return language === 'hi-IN'
-      ? 'आपको चक्कर आ रहा है। कृपया जल्द से जल्द सुरक्षित जगह पर गाड़ी रोकें। अगर चक्कर तेज़ है या ठीक नहीं हो रहा, तो 112 पर कॉल करें।'
-      : 'You said you feel dizzy. Please pull over safely as soon as possible. Call 112 if it is severe or does not pass.'
+      ? 'मुझे खेद है कि आपको चक्कर आ रहा है। कृपया रफ्तार धीरे करें, सबसे नजदीकी सुरक्षित और कानूनी जगह पर गाड़ी रोकें और गाड़ी चलाना बंद करें। सुरक्षित रुकने के बाद हैजर्ड लाइट चालू करें। मैं नजदीकी अस्पताल ढूँढने में मदद करूँगा। अगर चक्कर तेज़ हो या ठीक न हो, तो 112 पर कॉल करें।'
+      : "I'm sorry you're feeling dizzy. Please slow down safely, pull over at the nearest safe and legal place, and stop driving. Turn on your hazard warning lights once you are safely stopped. I'll help you find the nearest hospital. Call 112 if it is severe or gets worse."
   }
   if (trigger.severity === 'severe') {
     return language === 'hi-IN'
-      ? 'आपको बहुत नींद आ रही है। कृपया जल्द से जल्द सुरक्षित जगह पर गाड़ी रोकें और आराम करें। अगर हालत ठीक न हो तो 112 पर कॉल करें।'
-      : 'You sound very sleepy. Please pull over safely as soon as possible and rest. Call 112 if it gets worse or does not pass.'
+      ? 'आपको बहुत नींद आ रही है। कृपया जल्द से जल्द सुरक्षित जगह पर गाड़ी रोकें और आराम करें। बातचीत, संगीत, कॉफी या पानी को नींद में गाड़ी चलाने का सहारा न बनाएं। अगर हालत ठीक न हो तो 112 पर कॉल करें।'
+      : 'You sound very sleepy. Please pull over safely as soon as possible and rest. Do not rely on conversation, music, coffee or water to keep driving. Call 112 if it gets worse or does not pass.'
   }
   return language === 'hi-IN'
     ? 'स्लीप ड्राइव चालू हो गया है। कृपया जल्द ही सुरक्षित जगह पर रुककर आराम करें।'

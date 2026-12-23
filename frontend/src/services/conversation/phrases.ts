@@ -13,8 +13,12 @@ import {
   normalizeVoiceText,
   sleepTriggerNotice,
   detectSleepTrigger,
+  guardedPatternMatch,
+  isEmergencyDisclosure,
+  isMedicalSafetyDisclosure,
   type SleepTrigger,
 } from '../../lib/voiceVocabulary.ts'
+import { companionshipFallback } from '../../lib/companionship.ts'
 
 export const INTRO =
   "Hi, I'm Routiq, your driving companion. I'll check in with you from time to time during the drive. If you start feeling tired, just tell me."
@@ -22,12 +26,19 @@ export const INTRO =
 /** Clear, deterministic warning for explicit severe fatigue ("sleepy",
  *  "can't concentrate", "falling asleep"). Never softened by an LLM. */
 export const PULL_OVER_WARNING =
-  'You sound very sleepy or unable to concentrate. Please pull over at the nearest safe place as soon as you can and stop driving. Do not keep driving — take a break and rest.'
+  'You sound very sleepy or unable to concentrate. Please pull over at the nearest safe place as soon as you can and stop driving. Do not keep driving — take a break and rest. Do not rely on coffee, water, music or conversation to stay awake. If you still feel unwell or it gets worse, call 112.'
 
 /** Advice for a milder "starting to feel tired" disclosure; a live rest-stop
  *  search recommendation is appended by the backend. */
 export const TIRED_BREAK_ADVICE =
-  'Thanks for telling me. Please plan a break soon and pull over somewhere safe to rest.'
+  'Thanks for telling me. Please plan a break soon and pull over somewhere safe. Take a proper break and rest before you drive on. Once you are parked, have some water and check whether you have eaten or had enough to drink. If your vehicle is obstructing traffic when stopped, switch on your hazard warning lights. If you still feel unwell or need help, ask for assistance.'
+
+/** Immediate spoken acknowledgement before handing over to Emergency Mode. */
+export function emergencyReply(language = 'en-IN'): string {
+  return language.toLowerCase().startsWith('hi')
+    ? 'मैं समझ रहा हूँ। आपातकालीन सहायता शुरू कर रहा हूँ।'
+    : 'I understand. Activating emergency assistance.'
+}
 
 /** First missed response: one audible retry, never treated as alertness. */
 export const NO_RESPONSE_RETRY =
@@ -40,7 +51,7 @@ export const NO_RESPONSE_WARNING =
 export function fatigueReply(severity: 'tired' | 'significant' | 'severe' | null | undefined): string {
   if (severity === 'severe') return PULL_OVER_WARNING
   if (severity === 'significant') {
-    return 'You sound quite drowsy. Continuing to drive can be dangerous; please find a safe place to pull over and rest.'
+    return 'You sound quite drowsy. Continuing to drive can be dangerous; please find a safe place to pull over and rest. Do not rely on coffee, water, music or conversation to keep driving.'
   }
   return TIRED_BREAK_ADVICE
 }
@@ -287,7 +298,11 @@ export function scriptedForIntent(intent: string, fallbackPrompt: string): strin
     case 'PROACTIVE_CHECKIN':
       return fallbackPrompt
     case 'EMERGENCY':
-      return "Okay, I'm getting you help. Stay with me."
+      return emergencyReply()
+    case 'MEDICAL_SAFETY':
+      return sleepTriggerNotice({ kind: 'dizzy', severity: 'severe' })
+    case 'COMPANIONSHIP':
+      return companionshipFallback(fallbackPrompt || 'tell me something interesting', [], 'en-IN')
     case 'FATIGUE_DISCLOSURE':
       return TIRED_BREAK_ADVICE
     case 'ROUTE_REQUEST':
@@ -376,16 +391,16 @@ export function fatigueSeverityClient(text: string): 'tired' | 'significant' | '
   if (!t) return null
   const trigger = detectSleepTrigger(t)
   if (trigger) return trigger.severity === 'severe' ? 'severe' : 'significant'
-  if (SEVERE_FATIGUE_RE.test(t)) return 'severe'
-  if (SIGNIFICANT_FATIGUE_RE.test(t)) return 'significant'
-  if (FATIGUE_RE.test(t)) return 'tired'
+  if (guardedPatternMatch([SEVERE_FATIGUE_RE], t)) return 'severe'
+  if (guardedPatternMatch([SIGNIFICANT_FATIGUE_RE], t)) return 'significant'
+  if (guardedPatternMatch([FATIGUE_RE], t)) return 'tired'
   return null
 }
 
 // Mirrors backend/app/services/intent.py place-search patterns. Category +
 // natural-language request/locative framing (plurals, "on the way",
 // "near my destination", "around here", ...) rather than rigid keywords.
-const PLACE_CATEGORY = String.raw`caf(?:e|é)s?|coffee(?:\s+shops?)?|tea\s*(?:shops?|stalls?)?|chai|restaurants?|dhabas?|eater(?:y|ies)|food(?:\s+(?:joints?|places?))?|snacks?|breakfast|lunch|dinner|meals?|eat(?:ing)?|khana|rest\s+stops?|rest\s+areas?|service\s+areas?|lay-?bys?|truck\s+stops?|places?\s+to\s+(?:rest|stop|eat)|somewhere\s+to\s+(?:rest|stop|eat)|something\s+to\s+eat|anything\s+to\s+eat|petrol\s+pumps?|petrol\s+bunks?|fuel\s+stations?|gas\s+stations?|petrol|diesel|fuel|charging\s+stations?|ev\s+chargers?|chargers?|pharmac(?:y|ies)|medical\s+stores?|chemists?|dawai|atms?|hotels?|motels?|lodges?|parking|washrooms?|toilets?|restrooms?|baker(?:y|ies)|shops?|stores?|supermarkets?|grocer(?:y|ies)|hospitals?|clinics?|drive[\s-]?throughs?`
+const PLACE_CATEGORY = String.raw`caf(?:e|é)s?|coffee(?:\s+shops?)?|tea\s*(?:shops?|stalls?)?|chai|restaurants?|dhabas?|eater(?:y|ies)|food(?:\s+(?:joints?|places?))?|snacks?|breakfast|lunch|dinner|meals?|eat(?:ing)?|khana|rest\s+stops?|rest\s+areas?|service\s+areas?|lay-?bys?|truck\s+stops?|places?\s+to\s+(?:rest|stop|eat)|somewhere\s+to\s+(?:rest|stop|eat)|something\s+to\s+eat|anything\s+to\s+eat|petrol\s+pumps?|petrol\s+bunks?|fuel\s+stations?|gas\s+stations?|petrol|diesel|fuel|charging\s+stations?|ev\s+chargers?|chargers?|pharmac(?:y|ies)|medical\s+stores?|chemists?|dawai|atms?|hotels?|motels?|lodges?|parking|washrooms?|toilets?|restrooms?|baker(?:y|ies)|shops?|stores?|supermarkets?|grocer(?:y|ies)|hospitals?|clinics?|emergency\s+(?:rooms?|departments?|care|wards?)|trauma\s+cent(?:er|re)s?|drive[\s-]?throughs?`
 const PLACE_REQUEST_VERB = String.raw`find|search(?:ing)?|look(?:ing)?\s+for|show|suggest|recommend|need|want|get\s+me|give\s+me|take\s+me\s+to|where(?:\s+(?:can|could|should|do|is|are|will|might|to))?|grab|stop\s+(?:at|by)|pull\s+over\s+(?:at|by)|do\s+you\s+have|can\s+i\s+get|could\s+i\s+get`
 const PLACE_QUALIFIER = String.raw`nearby|near\s+me|near\s+us|around\s+here|around\s+me|close\s+by|close\s+to\s+(?:me|here)|near\s+(?:my\s+|the\s+|our\s+)?destination|close\s+to\s+(?:my\s+|the\s+|our\s+)?destination|on\s+(?:my\s+|the\s+|our\s+)?(?:route|way)|along\s+(?:my\s+|the\s+|our\s+)?(?:route|way)|ahead(?:\s+on\s+(?:my\s+|the\s+|our\s+)?(?:route|way))?|open\s+now|right\s+now|near\s+[a-z][a-z\s'.-]{1,30}`
 const PLACE_RE = new RegExp(
@@ -421,9 +436,29 @@ export function isPlaceSearchClient(text: string): boolean {
   return PLACE_RE.test((text || '').toLowerCase())
 }
 
-/** Ordinary companionship does not imply fatigue or a safety escalation. */
+/** Requests to talk more, share a fact/story, ask a question or discuss a
+ *  topic. Ordinary companionship does not imply fatigue or emergency. */
 export function isCompanionshipRequestClient(text: string): boolean {
-  return /\b(talk|chat|stay|with me|keep me company|company|conversation|bored)\b/i.test(text || '')
+  const t = (text || '').trim()
+  if (!t) return false
+  return [
+    /\b(?:talk|chat)\b.*\b(?:to me|with me|more|a bit|a little|something|anything)\b/i,
+    /\b(?:tell|share|give)\b.*\b(?:something|anything|some|a|fun)\b.*\b(?:interesting|facts?|stor(?:y|ies)|trivia|joke)\b/i,
+    /\b(?:tell|share|give)\b.*\b(?:a\s+)?(?:short\s+)?(?:story|tale|kahani)\b/i,
+    /\bfun\s+facts?\b/i,
+    /\bask me\b.*\b(?:something|anything|a question|interesting)\b/i,
+    /\b(?:let'?s|i want to|i'd like to|can we)\s+(?:talk|chat)\s+about\b/i,
+    /\b(?:talk|tell me)\s+about\s+(?:space|technology|tech|science|history|animals|ocean|food|india|cricket|movies|music|travel|sports|nature|the world|anything)\b/i,
+    /\b(?:tell|say)\s+(?:me\s+)?something\s+about\s+(?:space|technology|tech|science|history|animals|ocean|food|india|cricket|movies|music|travel|sports|nature|the world|anything)\b/i,
+    /\bkeep me company\b/i,
+    /\b(?:tell|say)\s+(?:me\s+)?something\s+(?:interesting|new|fun)\b/i,
+    /\b(?:tell|share)\s+some\s+fun\s+facts?\b/i,
+    /\b(?:tell|say|share|give)\s+(?:me\s+)?(?:another|one more|more)\b/i,
+    /\b(?:tell me more|what else|anything else|another one|keep going)\b/i,
+    /\b(?:stay|keep)\s+(?:with me|me company)\b/i,
+    /\bconversation\b/i,
+    /\b(?:i'?m\s+)?bored\b/i,
+  ].some((re) => re.test(t))
 }
 
 const DESTINATION_RE =
@@ -434,13 +469,18 @@ const DESTINATION_RE =
 export function classifyIntentClient(text: string): string {
   const t = (text || '').trim().toLowerCase()
   if (!t) return 'GENERAL_CONVERSATION'
-  if (/\b(crashe?d?|accident|help|emergency|ambulance|bleeding|blood|urgent|help karo|madad karo|bachao)\b/.test(t)) {
+  // Emergency (severe symptoms, crashes, explicit calls for help) always wins.
+  if (isEmergencyDisclosure(t)) {
     return 'EMERGENCY'
+  }
+  // Dizziness is a medical-safety hospital search, never a cafe/rest stop.
+  if (isMedicalSafetyDisclosure(t) || detectSleepTrigger(t)?.kind === 'dizzy') {
+    return 'MEDICAL_SAFETY'
   }
   if (detectSleepTrigger(t)) {
     return 'FATIGUE_DISCLOSURE'
   }
-  if (FATIGUE_RE.test(t)) {
+  if (guardedPatternMatch([FATIGUE_RE], t)) {
     return 'FATIGUE_DISCLOSURE'
   }
   if (/\b(safer|alternative|different|another|better)\b.*\broute\b/.test(t) || /\breroute\b/.test(t) || /\b(change|switch)\b.*\broute\b/.test(t) || /\broute\b.*\b(change|switch)\b/.test(t) || /\bavoid\b.*\b(road|route|area|traffic)\b/.test(t) || /\b(doosra|dusra|safer)\b.*\b(rasta|road)\b/.test(t)) {
@@ -503,6 +543,9 @@ export function classifyIntentClient(text: string): string {
   }
   if (DESTINATION_RE.test(t)) {
     return 'DESTINATION_QUERY'
+  }
+  if (isCompanionshipRequestClient(t)) {
+    return 'COMPANIONSHIP'
   }
   return 'GENERAL_CONVERSATION'
 }
