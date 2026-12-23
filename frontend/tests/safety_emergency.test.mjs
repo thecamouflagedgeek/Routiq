@@ -25,7 +25,7 @@ globalThis.localStorage = {
 globalThis.window = globalThis
 
 const { classifyIntentClient, isCompanionshipRequestClient } = await import('../src/services/conversation/phrases.ts')
-const { isEmergencyDisclosure, isMedicalSafetyDisclosure, detectSleepTrigger } = await import('../src/lib/voiceVocabulary.ts')
+const { dizzinessSafetyNotice, isEmergencyDisclosure, isMedicalSafetyDisclosure, detectSleepTrigger } = await import('../src/lib/voiceVocabulary.ts')
 const {
   DEMO_CALL_WARNING,
   DEMO_EMERGENCY_NUMBER,
@@ -179,30 +179,29 @@ test('intent priority: dizziness, severe medical, fatigue, companionship and eme
 // Dizziness -> local safety + backend hospital follow-up
 // ---------------------------------------------------------------------------
 
-test('dizziness speaks pull-over advice immediately, then shows verified hospital route and keeps original destination', async () => {
+test('dizziness speaks pull-over advice immediately, then shows verified hospital info without activating navigation', async () => {
   const { transport } = makeMockTransport()
   const { manager, getState, emergencyCalls } = makeManager(transport)
   await reachQuiet(transport, manager)
   assert.equal(getState().phase, 'quiet')
 
-  const hospitalRoute = {
-    source: 'live', provider: 'mock', start: [19.05, 72.87], end: [19.06, 72.88],
-    distance_km: 1.4, duration_min: 5, geometry: [[19.05, 72.87], [19.06, 72.88]],
-    segments: [], overall_score: 80, overall_risk: 'SAFE', overall_color: 'green', hazards: [],
-    computed_at: '2026-01-01T00:00:00Z',
+  const hospital = {
+    title: 'City Hospital', address: '1 Hospital Road', lat: 19.06, lon: 72.88,
+    distance_km: 1.4, rating: 4.4, eta_min: 5, emergency_confirmed: true,
   }
   const medicalJourney = {
     session_id: 'sess-1',
     original_destination: 'Pune Station',
     original_destination_coordinates: [18.5204, 73.8567],
-    temporary_destination: {
-      title: 'City Hospital', address: '1 Hospital Road', lat: 19.06, lon: 72.88,
-      distance_km: 1.4, rating: 4.4, eta_min: 5, emergency_confirmed: true,
-    },
-    stop_status: 'en_route',
-    journey_status: 'visiting_stop',
+    temporary_destination: null,
+    stop_status: 'not_active',
+    journey_status: 'original',
     search_context: [],
-    active_route: { start: [19.05, 72.87], end: [19.06, 72.88], distance_km: 1.4, duration_min: 5 },
+    medical_safety_state: 'awaiting_safe_stop_confirmation',
+    medical_safety_results_status: 'available',
+    safe_stop_confirmed: false,
+    medical_safety_hospitals: [hospital],
+    active_route: { start: [19.05, 72.87], end: [18.5204, 73.8567], distance_km: 148, duration_min: 210 },
   }
   let chatCalls = 0
   let lastRequest = null
@@ -210,11 +209,19 @@ test('dizziness speaks pull-over advice immediately, then shows verified hospita
     chatCalls += 1
     lastRequest = req
     return {
-      reply: 'These are the verified hospitals I found: First: City Hospital, 1 Hospital Road, 1.4 km away, rated 4.4, about 5 minutes by road, provider lists emergency services.',
+      reply: `${dizzinessSafetyNotice('en-IN')} These are the verified hospitals I found: First: City Hospital, 1 Hospital Road, 1.4 km away, rated 4.4, about 5 minutes by road, provider lists emergency services. I have not started navigation and will not start it while you are still driving and feeling dizzy. Confirm you are safely stopped first.`,
       source: 'scripted', intent: 'MEDICAL_SAFETY', language: 'en-IN',
-      action: { type: 'medical_safety', severity: 'dizzy' },
+      action: {
+        type: 'medical_safety', severity: 'dizzy',
+        state: 'awaiting_safe_stop_confirmation',
+        medical_safety_state: 'awaiting_safe_stop_confirmation',
+        safe_stop_confirmed: false, navigation_unlocked: false,
+        requires_safe_stop_confirmation: true, route_preview: false,
+        hospitals: [hospital],
+      },
       journey: medicalJourney,
-      journey_route: hospitalRoute,
+      journey_action: 'none',
+      journey_route: null,
     }
   }
 
@@ -224,12 +231,14 @@ test('dizziness speaks pull-over advice immediately, then shows verified hospita
   assert.equal(chatCalls, 0, 'pull-over notice does not wait for the backend')
   assert.equal(getState().lastIntent, 'MEDICAL_SAFETY')
   assert.equal(getState().lastAction?.type, 'medical_safety')
+  assert.equal(getState().lastAction?.state, 'awaiting_safe_stop_confirmation')
+  assert.equal(getState().lastAction?.navigation_unlocked, false)
   const notice = getState().history.filter((h) => h.role === 'routiq').at(-1).text
-  assert.match(notice, /pull over/i)
-  assert.match(notice, /slow down safely/i)
-  assert.match(notice, /hazard warning lights/i)
-  assert.match(notice, /hospital/i)
-  assert.doesNotMatch(notice, /cafe|coffee|restaurant/i)
+  assert.match(notice, /pull over somewhere safe and legal/i)
+  assert.match(notice, /slow down carefully/i)
+  assert.match(notice, /When you are safely stopped/i)
+  assert.doesNotMatch(notice, /hazard warning lights/i)
+  assert.doesNotMatch(notice, /cafe|coffee|restaurant|petrol|rest stop/i)
   assert.equal(emergencyCalls.length, 0)
 
   // After the notice finishes, the backend asks for verified hospitals from GPS.
@@ -241,14 +250,20 @@ test('dizziness speaks pull-over advice immediately, then shows verified hospita
   assert.equal(lastRequest.lon, 72.87)
   assert.equal(lastRequest.gps_status, 'available')
   assert.equal(getState().lastAction?.type, 'medical_safety')
+  assert.equal(getState().lastAction?.navigation_unlocked, false)
+  assert.equal(getState().lastAction?.requires_safe_stop_confirmation, true)
   assert.equal(getState().journey.original_destination, 'Pune Station')
-  assert.equal(getState().journey.temporary_destination.title, 'City Hospital')
-  assert.equal(getState().journeyRoute.end[0], 19.06)
-  assert.equal(getState().journeyRoute.start[0], 19.05)
-  assert.match(getState().history.filter((h) => h.role === 'routiq').at(-1).text, /City Hospital/)
+  assert.equal(getState().journey.medical_safety_state, 'awaiting_safe_stop_confirmation')
+  assert.equal(getState().journey.safe_stop_confirmed, false)
+  assert.equal(getState().journey.temporary_destination, null)
+  assert.equal(getState().journeyRoute, null, 'no route before safe-stop confirmation')
+  const discovery = getState().history.filter((h) => h.role === 'routiq').at(-1).text
+  assert.match(discovery, /City Hospital/)
+  assert.match(discovery, /not started navigation/i)
   const saved = JSON.parse(storage.get('roadsafe.activeJourney'))
   assert.equal(saved.state.original_destination, 'Pune Station')
-  assert.equal(saved.state.temporary_destination.title, 'City Hospital')
+  assert.equal(saved.state.temporary_destination, null)
+  assert.equal(saved.state.medical_safety_state, 'awaiting_safe_stop_confirmation')
   transport._pendingOnEnd?.()
   await delay(30)
   assert.equal(getState().phase, 'quiet')
