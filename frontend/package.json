@@ -13,6 +13,8 @@
     "test:location": "node --test tests/geolocation.test.mjs tests/geolocation_persistence.test.mjs tests/shared_location.test.mjs tests/navigation_start.test.mjs",
     "test:routing": "node --test tests/traffic_options.test.mjs tests/live_traffic.test.mjs tests/assistant_location.test.mjs",
     "test:memories": "node --test tests/memories.test.mjs",
+    "test:safety": "node --test tests/safety_emergency.test.mjs",
+    "test:companion": "node --test tests/companion.test.mjs",
     "test:voice": "node --test tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs tests/voice_pipeline.test.mjs tests/voice_sleep.test.mjs tests/voice_vocabulary.test.mjs tests/sleep_phrases.test.mjs tests/wake_word.test.mjs"
   },
   "dependencies": {

@@ -62,7 +62,10 @@ test('sleepiness and dizziness phrases are detected in English, Hindi and Hingli
   assert.match(sleepTriggerNotice(dizzy), /112/)
   assert.match(sleepTriggerNotice(detectSleepTrigger("I'm falling asleep")), /pull over/i)
   assert.equal(detectSleepDisclosure('मुझे नींद आ रही है')?.kind, 'sleepy')
-  assert.equal(classifyIntentClient("I'm feeling dizzy"), 'FATIGUE_DISCLOSURE')
+  assert.equal(classifyIntentClient("I'm feeling dizzy"), 'MEDICAL_SAFETY')
+  assert.match(sleepTriggerNotice(dizzy), /slow down safely/i)
+  assert.match(sleepTriggerNotice(dizzy), /hazard warning lights/i)
+  assert.match(sleepTriggerNotice(dizzy), /hospital/i)
 })
 
 test('wake phrase and sleepiness in one sentence or two turns map to a local trigger', () => {

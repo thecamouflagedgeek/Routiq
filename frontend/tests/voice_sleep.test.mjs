@@ -155,7 +155,23 @@ test('Sleep Drive handles sleepiness locally, does not restart, and preserves th
   storage.set('roadsafe.activeJourney', JSON.stringify(journey))
   const { transport, calls } = makeMockTransport()
   let chatCalls = 0
-  api.fatigueChat = async () => { chatCalls += 1; return { reply: 'All good.', source: 'scripted', intent: 'GENERAL_CONVERSATION', language: 'en-IN', action: null } }
+  const medicalReply = {
+    reply: 'Here are verified hospitals near you. City Hospital is 1.2 km away.',
+    source: 'scripted', intent: 'MEDICAL_SAFETY', language: 'en-IN',
+    action: { type: 'medical_safety', severity: 'dizzy' },
+    journey: {
+      session_id: 'sess-1', original_destination: 'Pune Station',
+      temporary_destination: { title: 'City Hospital', lat: 19.05, lon: 72.9 },
+      stop_status: 'en_route', journey_status: 'visiting_stop',
+      active_route: { start: [19.07, 72.87], end: [19.05, 72.9], distance_km: 1.2, duration_min: 4 },
+    },
+    journey_route: { source: 'live', provider: 'mock', start: [19.07, 72.87], end: [19.05, 72.9], distance_km: 1.2, duration_min: 4, geometry: [[19.07, 72.87], [19.05, 72.9]], segments: [], overall_score: 80, overall_risk: 'SAFE', overall_color: 'green', hazards: [], computed_at: '2026-01-01T00:00:00Z' },
+  }
+  api.fatigueChat = async (req) => {
+    chatCalls += 1
+    if (req.driver_text && /dizzy/i.test(req.driver_text)) return medicalReply
+    return { reply: 'All good.', source: 'scripted', intent: 'GENERAL_CONVERSATION', language: 'en-IN', action: null }
+  }
   const { manager, getState } = makeManager(transport)
   await reachQuiet(transport, manager)
   assert.equal(getState().phase, 'quiet')
@@ -186,14 +202,27 @@ test('Sleep Drive handles sleepiness locally, does not restart, and preserves th
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(sessionCreatesCount, createsBefore)
   assert.equal(calls.start, startBefore)
-  assert.equal(getState().lastAction?.severity, 'severe')
+  assert.equal(getState().lastIntent, 'MEDICAL_SAFETY')
+  assert.equal(getState().lastAction?.type, 'medical_safety')
+  assert.equal(getState().lastAction?.severity, 'dizzy')
   const afterDizzy = getState().history.filter((h) => h.role === 'routiq')
   assert.match(afterDizzy.at(-1).text, /112/)
   assert.equal(getState().journey.original_destination, 'Pune Station')
+  // Finish the pull-over notice, then the backend hospital follow-up.
   transport._pendingOnEnd?.()
   await new Promise((r) => setTimeout(r, 30))
+  assert.equal(chatCalls, 1, 'dizziness asks the backend for verified hospitals')
+  assert.ok(getState().lastAction?.type === 'medical_safety')
+  assert.equal(getState().journey.temporary_destination.title, 'City Hospital')
+  assert.equal(getState().journey.original_destination, 'Pune Station')
+  assert.equal(getState().journeyRoute?.end[0], 19.05)
+  assert.match(getState().history.filter((h) => h.role === 'routiq').at(-1).text, /City Hospital/)
+  transport._pendingOnEnd?.()
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(getState().phase, 'quiet')
 
   // A negation is not treated as sleepiness and keeps normal conversation.
+  chatCalls = 0
   transport.emitSpeech({ kind: 'result', finalText: "I'm not sleepy" })
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(chatCalls, 1)
