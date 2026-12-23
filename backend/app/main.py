@@ -1586,11 +1586,6 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             req, intent, language, driver_text, journey_state, current
         )
 
-    history = req.messages[-12:] or []
-    action: dict | None = None
-
-    # Scripted fallbacks per intent (human, concise — never a robot).
-    scripted = _scripted_for(intent, session, driver_text)
     # Starting, previewing or simulating a journey happens on the phone.
     if driver_text and intent in JOURNEY_COMMANDS:
         return FatigueChatResponse(
@@ -1598,6 +1593,11 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             action=command_action(intent, driver_text), journey=journey_state,
         )
 
+    history = req.messages[-12:] or []
+    action: dict | None = None
+
+    # Scripted fallbacks per intent (human, concise — never a robot).
+    scripted = _scripted_for(intent, session, driver_text)
     severity = fatigue_severity(driver_text) if driver_text else None
 
     if req.intent == "question":

@@ -513,6 +513,9 @@ def classify_intent(text: str) -> str:
         return "RESUME_JOURNEY"
     if _any(CANCEL_STOP_PATTERNS, t):
         return "CANCEL_STOP"
+    command = journey_command(t)
+    if command:
+        return command
     if _any(DESTINATION_CHANGE_PATTERNS, t):
         return "DESTINATION_CHANGE"
     if _any(PLACE_SELECTION_PATTERNS, t):
@@ -530,9 +533,6 @@ def classify_intent(text: str) -> str:
 
 def is_place_search(text: str) -> bool:
     """True when the utterance asks for a live place/business discovery.
-    command = journey_command(t)
-    if command:
-        return command
 
     Checked independently of the safety priority so a fatigued driver who
     says "I'm tired, find me a coffee shop" keeps FATIGUE_DISCLOSURE as the
@@ -600,8 +600,8 @@ def merge_intent(model_intent: str | None, text: str) -> str:
         "DESTINATION_CHANGE",
         "DESTINATION_QUERY",
         "COMPANIONSHIP",
+        *JOURNEY_COMMANDS,
         "GENERAL_CONVERSATION",
     }:
         return model_intent
     return deterministic
-        *JOURNEY_COMMANDS,
