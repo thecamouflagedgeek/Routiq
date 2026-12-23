@@ -7,6 +7,7 @@
  * maker; where recognition on the device itself is offered, that is used.
  */
 import { afterWakePhrase } from '../../lib/wakePhrase'
+import { voiceDiag } from './diagnostics'
 
 export type WakeState = 'off' | 'listening' | 'heard' | 'blocked' | 'failed'
 
@@ -45,9 +46,11 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
     return () => {}
   }
   const rec = new Recognizer()
-  rec.lang = language
+  const lang = language && language !== 'auto' ? language : 'en-IN'
+  rec.lang = lang
   rec.continuous = true
   rec.interimResults = true
+  voiceDiag('wake:start', { lang, variants: 1 })
   // The name is often in a second guess when the first one is another word.
   rec.maxAlternatives = 5
   let stopped = false
@@ -60,6 +63,7 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
   const stop = () => {
     if (stopped) return
     stopped = true
+    voiceDiag('wake:stop', {})
     window.clearTimeout(restart)
     window.clearTimeout(wake)
     rec.onend = rec.onerror = rec.onresult = rec.onstart = null
@@ -70,6 +74,7 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
     }
   }
   const giveUp = (state: WakeState) => {
+    voiceDiag('wake:failed', { state })
     stop()
     onState(state)
   }
@@ -84,26 +89,53 @@ export function listenForWakePhrase(onWake: (command: string) => void, onState: 
   }
   const fire = () => {
     const said = command ?? ''
+    voiceDiag('wake:matched', { hasCommand: said.trim().length > 0, chars: said.length })
     stop()
     onWake(said)
   }
 
-  rec.onstart = () => onState('listening')
+  rec.onstart = () => {
+    voiceDiag('wake:listening', { lang })
+    onState('listening')
+  }
   rec.onresult = event => {
     failures = 0
-    const result = event.results[event.results.length - 1]
+    const results = event.results
+    if (!results || results.length === 0) return
+    // The wake phrase may be in an earlier result and the command in a later
+    // one, or in a second alternative. Check the whole tail of the session.
     let rest: string | null = null
-    for (let i = 0; i < result.length && rest === null; i++) rest = afterWakePhrase(result[i].transcript)
+    let final = false
+    for (let i = results.length - 1; i >= 0 && rest === null; i--) {
+      const result = results[i]
+      if (!result) continue
+      for (let a = 0; a < result.length && rest === null; a++) {
+        let combined = result[a]?.transcript ?? ''
+        for (let j = i + 1; j < results.length; j++) {
+          combined += ' ' + (results[j]?.[0]?.transcript ?? '')
+        }
+        const found = afterWakePhrase(combined)
+        if (found !== null) {
+          rest = found
+          final = true
+          for (let j = i; j < results.length; j++) {
+            if (!results[j]?.isFinal) final = false
+          }
+        }
+      }
+    }
     if (rest === null) return
+    voiceDiag('wake:heard', { chars: rest.length, final })
     if (command === null) onState('heard')
     if (command !== rest) {
       command = rest
       window.clearTimeout(wake)
       wake = window.setTimeout(fire, REST_MS)
     }
-    if (result.isFinal) fire()
+    if (final) fire()
   }
   rec.onerror = event => {
+    voiceDiag('wake:error', { error: event.error })
     if (event.error === 'not-allowed' || event.error === 'service-not-allowed') giveUp('blocked')
     else if (event.error !== 'no-speech' && event.error !== 'aborted') failures += 1
   }

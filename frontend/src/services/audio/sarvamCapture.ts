@@ -107,7 +107,14 @@ export class SarvamVadCapture {
   }
 
   setLanguage(lang: string) {
-    this.language = lang === 'auto' ? 'auto' : lang
+    const value = (lang || 'auto').trim()
+    if (!value || value === 'auto') {
+      this.language = 'auto'
+      return
+    }
+    // Sarvam expects BCP-47 codes such as en-IN / hi-IN.
+    const short: Record<string, string> = { en: 'en-IN', hi: 'hi-IN', ta: 'ta-IN', te: 'te-IN', kn: 'kn-IN', ml: 'ml-IN', mr: 'mr-IN', bn: 'bn-IN', gu: 'gu-IN', pa: 'pa-IN', od: 'od-IN', or: 'od-IN' }
+    this.language = short[value.toLowerCase()] ?? value
   }
 
   get isRunning(): boolean {
@@ -296,7 +303,7 @@ export class SarvamVadCapture {
           this.speechStartTimer = window.setTimeout(() => {
             this.speechStartTimer = null
             if (this.running && !this.speechActive) this.beginSpeech()
-          }, this.handlers.onFinal ? 120 : SPEECH_START_MS)
+          }, SPEECH_START_MS)
         }
       } else if (this.silenceTimer != null) {
         window.clearTimeout(this.silenceTimer)
@@ -310,9 +317,10 @@ export class SarvamVadCapture {
       if (!this.speechActive) {
         this.pendingStartSample = null
       } else if (this.silenceTimer == null) {
+        // Keep a full pause window so a natural breath never cuts speech early.
         this.silenceTimer = window.setTimeout(
           () => this.endSpeech(),
-          this.handlers.onFinal ? 650 : SPEECH_END_MS,
+          SPEECH_END_MS,
         )
       }
     }

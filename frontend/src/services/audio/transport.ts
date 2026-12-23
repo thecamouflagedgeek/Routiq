@@ -291,7 +291,10 @@ export function createBrowserAudioTransport(): AudioTransport {
   let rec: ReturnType<typeof createRecognition> | null = null
   let started = false
   let sessionSeq = 0
-  let currentLang = 'en-US'
+  let currentLang = 'en-IN'
+  /** Language hint for Sarvam; re-applied whenever the capture is recreated. */
+  let sarvamLanguage = 'auto'
+  let sarvamFailures = 0
   /** Chrome can re-deliver the same final result when a recognizer restarts.
    *  Ignore an identical normalized final result within this window. */
   let lastFinalAt = 0
@@ -368,11 +371,25 @@ export function createBrowserAudioTransport(): AudioTransport {
       sarvam.stop()
       sarvam = null
     }
-    if (sarvam) return
+    if (sarvam) {
+      sarvam.setLanguage(sarvamLanguage)
+      return
+    }
     const seq = sessionSeq
     sarvam = new SarvamVadCapture({
       onEvent: (e) => {
-        if (seq === sessionSeq && started) emit(e)
+        if (seq !== sessionSeq || !started) return
+        if (e.kind === 'result' || e.kind === 'speechstart') sarvamFailures = 0
+        if (e.kind === 'error' && e.error === 'asr_error') {
+          sarvamFailures += 1
+          // Sarvam is unavailable: fall back to the browser recognizer when it exists.
+          if (sarvamFailures >= 2 && hasSpeechRecognition()) {
+            voiceDiag('stt:fallback', { from: 'sarvam', to: 'browser' })
+            fallbackToBrowserRecognition()
+            return
+          }
+        }
+        emit(e)
       },
       onStatus: (s) => {
         if (seq === sessionSeq && started) {
@@ -389,6 +406,7 @@ export function createBrowserAudioTransport(): AudioTransport {
         }
       },
     })
+    sarvam.setLanguage(sarvamLanguage)
     void sarvam.start().then((ok) => {
       if (seq !== sessionSeq || !started) return
       if (ok) setStatus({ sttSource: 'sarvam', listening: true })
@@ -396,11 +414,26 @@ export function createBrowserAudioTransport(): AudioTransport {
     })
   }
 
+  /** Fall back to the browser recognizer when Sarvam keeps failing. */
+  const fallbackToBrowserRecognition = () => {
+    if (!hasSpeechRecognition()) return
+    useSarvamStt = false
+    sarvam?.stop()
+    sarvam = null
+    ensureRecognition()
+    setStatus({ sttSource: 'browser' })
+    if (started && !micSuppressed && rec?.isSupported) {
+      setStatus({ listening: true })
+      try { rec.start() } catch { /* recognizer is already starting */ }
+    }
+  }
+
   /** Fall back to the Sarvam Saaras capture when the browser recognizer
    *  hard-fails (permission is still fine — ASR itself broke). */
   const fallbackToSarvamCapture = () => {
     if (useSarvamStt || !navigator.mediaDevices?.getUserMedia) return
     useSarvamStt = true
+    sarvamFailures = 0
     rec?.dispose()
     rec = null
     ensureSarvamCapture()
@@ -470,6 +503,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       if (started) return
       started = true
       sessionSeq += 1
+      sarvamFailures = 0
       lastFinalAt = 0
       lastFinalNorm = ''
       playback.start()
@@ -530,14 +564,23 @@ export function createBrowserAudioTransport(): AudioTransport {
       }
     },
     setLanguage(language) {
-      currentLang = language || 'en-US'
+      const requested = language || 'en-IN'
+      sarvamLanguage = requested === 'auto' ? 'auto' : requested
       if (useSarvamStt) {
         ensureSarvamCapture()
-        sarvam?.setLanguage(language)
+        sarvam?.setLanguage(sarvamLanguage)
         return
       }
+      // The browser recognizer has one language at a time; "auto" uses English.
+      const browserLang = requested === 'auto' ? 'en-IN' : requested
+      const wasListening = status.listening
+      currentLang = browserLang
       if (rec) {
         ensureRecognition()
+        if (wasListening && !micSuppressed && rec?.isSupported) {
+          setStatus({ listening: true })
+          try { rec.start() } catch { /* recognizer already running */ }
+        }
       }
     },
     stopListening() {
