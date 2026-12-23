@@ -379,7 +379,9 @@ export function createBrowserAudioTransport(): AudioTransport {
     sarvam = new SarvamVadCapture({
       onEvent: (e) => {
         if (seq !== sessionSeq || !started) return
-        if (e.kind === 'result' || e.kind === 'speechstart') sarvamFailures = 0
+        // Only a successful transcript clears the failure streak. Resetting
+        // on every speech onset would prevent the fallback from ever firing.
+        if (e.kind === 'result') sarvamFailures = 0
         if (e.kind === 'error' && e.error === 'asr_error') {
           sarvamFailures += 1
           // Sarvam is unavailable: fall back to the browser recognizer when it exists.
