@@ -783,17 +783,24 @@ export function Dashboard({
     setHazards(next.hazards.filter((h) => h.source !== "demo"));
   }, [navMode, simReset, clearOffRoute, newTrip]);
 
-  // A hospital route found by Sleep Drive (dizziness) updates the map preview
-  // while the backend keeps the original journey destination untouched.
+  // A hospital route becomes available ONLY after the driver explicitly
+  // confirms they are safely stopped. Before confirmation the backend sends
+  // no journey route and the manager clears any stale preview. The original
+  // journey destination is never overwritten by this preview.
   const appliedJourneyRoute = useRef<RouteResponse | null>(null);
   useEffect(() => {
     const next = fatigue.journeyRoute;
     const state = fatigue.journey;
     if (!next || !state) return;
     if (appliedJourneyRoute.current === next) return;
-    appliedJourneyRoute.current = next;
     const selected = state.temporary_destination;
-    if (!selected || selected.lat == null || selected.lon == null) return;
+    const previewHospital =
+      state.safe_stop_confirmed && state.medical_safety_state === "hospital_route_ready"
+        ? state.medical_safety_hospitals?.[0]
+        : undefined;
+    const target = selected ?? previewHospital;
+    if (!target || target.lat == null || target.lon == null) return;
+    appliedJourneyRoute.current = next;
     const stored = { state, route: next };
     setActiveJourney(stored);
     try {
@@ -801,7 +808,7 @@ export function Dashboard({
     } catch {
       /* storage unavailable — in-memory journey still works */
     }
-    applyAssistantRoute(next, { name: selected.title, lat: selected.lat, lon: selected.lon });
+    applyAssistantRoute(next, { name: target.title, lat: target.lat, lon: target.lon });
   }, [fatigue.journeyRoute, fatigue.journey, applyAssistantRoute]);
 
   /** Routes picked by live traffic. False when there are none to show. */
