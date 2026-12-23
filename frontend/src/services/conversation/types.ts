@@ -68,6 +68,14 @@ export interface ManagerState {
     simulated_call?: boolean
     emergency_number?: string
     hospitals?: PlaceResult[]
+    state?: string
+    medical_safety_state?: string
+    safe_stop_confirmed?: boolean
+    navigation_unlocked?: boolean
+    requires_safe_stop_confirmation?: boolean
+    route_preview?: boolean
+    navigation_started?: boolean
+    selected_hospital?: PlaceResult
   } | null
   /** Original/temporary journey state, updated by the backend on every turn. */
   journey: JourneyState | null

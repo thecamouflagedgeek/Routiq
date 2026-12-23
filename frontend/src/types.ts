@@ -423,12 +423,23 @@ export interface RouteSnapshot {
   computed_at?: string
 }
 
+export type MedicalSafetyState =
+  | 'none'
+  | 'dizziness_detected'
+  | 'safety_instructions_issued'
+  | 'awaiting_safe_stop_confirmation'
+  | 'safely_stopped'
+  | 'hospital_results_available'
+  | 'hospital_route_ready'
+  | 'emergency_required'
+
 export type ExpectedResponseState =
   | 'language_selection'
   | 'place_search'
   | 'place_selection'
   | 'destination_confirmation'
   | 'journey_resume_confirmation'
+  | 'safe_stop_confirmation'
   | 'ordinary_conversation'
   | 'idle'
 
@@ -445,6 +456,11 @@ export interface JourneyState {
   active_route?: RouteSnapshot | null
   journey_status: 'original' | 'visiting_stop' | 'resuming'
   stop_status: 'not_active' | 'en_route' | 'arrived' | 'ended'
+  /** Dizziness safety gate. Navigation stays locked until safe_stop_confirmed. */
+  medical_safety_state?: MedicalSafetyState
+  medical_safety_results_status?: 'not_searched' | 'available' | 'unavailable'
+  safe_stop_confirmed?: boolean
+  medical_safety_hospitals?: PlaceResult[]
   search_context: PlaceResult[]
   search_context_query?: string
   search_context_at?: string
@@ -500,6 +516,14 @@ export interface FatigueChatResponse {
     emergency_number?: string
     simulated_call?: boolean
     hospitals?: PlaceResult[]
+    state?: string
+    medical_safety_state?: MedicalSafetyState
+    safe_stop_confirmed?: boolean
+    navigation_unlocked?: boolean
+    requires_safe_stop_confirmation?: boolean
+    route_preview?: boolean
+    navigation_started?: boolean
+    selected_hospital?: PlaceResult
   } | null
   /** Temporary-stop / journey-resumption state from the backend. */
   journey?: JourneyState | null

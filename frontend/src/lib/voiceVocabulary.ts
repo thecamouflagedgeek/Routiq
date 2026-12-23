@@ -140,6 +140,10 @@ export const EMERGENCY_PATTERNS: readonly RegExp[] = [
   /\b(?:heavy|severe)\s+bleeding\b/i,
   /\b(?:coughing|vomiting)\s+blood\b/i,
   /\b(?:slurred speech|face drooping|numbness on one side|weakness on one side)\b/i,
+  /\b(?:fainting|about to faint|going to faint|feel(?:ing)? faint)\b/i,
+  /\b(?:severe|sudden)\s+weakness\b/i,
+  /\b(?:sudden\s+numbness|vision\s+loss|sudden\s+confusion|cannot\s+speak|can'?t\s+speak)\b/i,
+  /\b(?:paralyz(?:ed|is)|one\s+side\s+of\s+(?:my\s+)?(?:body|face))\b/i,
   /\b(?:severe head injury|suicidal|want to die|overdose)\b/i,
   /\b(?:medical|health)\s+emergency\b/i,
   /\b(?:i(?:'m| am)?\s+having|this is|it'?s)\s+(?:a\s+)?emergency\b/i,
@@ -208,12 +212,72 @@ export function sleepTriggerFromText(text: string): SleepTrigger | null {
   return detectSleepTrigger(text)
 }
 
+export const DIZZINESS_PULL_OVER_INSTRUCTION =
+  "Please slow down carefully, pull over somewhere safe and legal, and stop driving. I'll help you find medical assistance."
+export const SAFE_STOP_CONFIRMATION_PROMPT =
+  "When you are safely stopped, tell me, for example: 'I've pulled over.'"
+const HINDI_PULL_OVER_INSTRUCTION =
+  'कृपया रफ्तार धीरे करें, सड़क के किनारे सुरक्षित और कानूनी जगह पर गाड़ी रोकें और गाड़ी चलाना बंद करें। मैं आपको चिकित्सा सहायता ढूँढने में मदद करूँगा।'
+const HINDI_SAFE_STOP_PROMPT =
+  "सुरक्षित रुकने के बाद मुझे बताएं, जैसे: 'मैंने गाड़ी रोक दी है।'"
+
+/** The exact first response for a dizziness disclosure (localized). */
+export function dizzinessSafetyNotice(language: string = 'en-IN'): string {
+  if (language.toLowerCase().startsWith('hi')) {
+    return `${HINDI_PULL_OVER_INSTRUCTION} ${HINDI_SAFE_STOP_PROMPT}`
+  }
+  return `${DIZZINESS_PULL_OVER_INSTRUCTION} ${SAFE_STOP_CONFIRMATION_PROMPT}`
+}
+
+/** Spoken while waiting for the driver to confirm they are safely stopped. */
+export function awaitingSafeStopReminder(language: string = 'en-IN'): string {
+  if (language.toLowerCase().startsWith('hi')) {
+    return "कृपया पहले पुष्टि करें कि आपने गाड़ी सुरक्षित रोक दी है। जब आप सुरक्षित हों तो कहें: 'मैंने गाड़ी रोक दी है।'"
+  }
+  return "Please confirm you are safely stopped before I start navigation or search for other places. Say 'I've pulled over' when you are safe."
+}
+
+/** Honest offline fallback after safe-stop confirmation, with no invented hospitals. */
+export function safeStopConfirmedFallback(language: string = 'en-IN'): string {
+  if (language.toLowerCase().startsWith('hi')) {
+    return 'धन्यवाद कि आपने पुष्टि की कि आप सुरक्षित रूप से रुक गए हैं। अगर आपकी गाड़ी ट्रैफिक रोक रही है, तो हैजर्ड लाइट चालू करें। मैं अभी लाइव अस्पताल के नतीजे नहीं देख सका। अगर आप खुद गाड़ी चलाने के लिए ठीक महसूस नहीं करते, तो किसी यात्री या आसपास किसी से मदद माँगें, या 112 पर कॉल करें।'
+  }
+  return "Thank you for confirming you are safely stopped. If your vehicle is blocking traffic, switch on your hazard warning lights. I couldn't check live verified hospitals right now. If you feel too unwell to drive yourself, ask a passenger or someone nearby for help, or call 112 if you need urgent help."
+}
+
+/** Explicit safe-stop confirmations; GPS, speed or silence are never enough. */
+const SAFE_STOP_CONFIRMATION_PATTERNS: readonly RegExp[] = [
+  /\b(?:i(?:'ve| have)|we(?:'ve| have))\s+(?:now\s+)?(?:safely\s+)?(?:pulled\s+over|stopped|parked)\b/i,
+  /\b(?:i(?:'m| am)|we(?:'re| are))\s+(?:now\s+)?(?:safely\s+)?(?:parked|stopped|pulled\s+over)\b/i,
+  /\b(?:i(?:'m| am)|we(?:'re| are))\s+(?:safely\s+)?(?:parked|stopped)\s+(?:somewhere\s+)?(?:safe|safely|legally|legal)\b/i,
+  /\b(?:the\s+)?(?:car|vehicle|truck|van|bike|scooter)\s+(?:is|has\s+been|'s)\s+(?:now\s+)?(?:safely\s+)?(?:stopped|parked|pulled\s+over)\b/i,
+  /\b(?:car|vehicle|truck|van|bike|scooter)\s+stopped\b/i,
+  /\b(?:safely\s+(?:stopped|parked)|parked\s+safely|pulled\s+over\s+safely)\b/i,
+  /\b(?:i(?:'ve| have)|we(?:'ve| have))\s+(?:stopped|parked)\s+the\s+(?:car|vehicle|truck|van|bike|scooter)\b/i,
+  /\b(?:maine|maine\s+toh|humne)\s+(?:gaadi|gaadhi|gadi|car)\s+(?:rok|park)\s*(?:di|dii|li)?\b/i,
+  /\b(?:main|hum)\s+(?:safely\s+)?(?:ruk|park)\s*(?:gaya|gaye|hoon|hai)\b/i,
+  /गाड़ी\s*(?:रोक|पार्क)\s*(?:दी|ली|है)/u,
+  /(?:मैंने|हमने)\s*(?:गाड़ी|कार)\s*(?:रोक|पार्क)/u,
+  /सुरक्षित\s*(?:रूप\s*से\s*)?(?:रुक|रोक|पार्क)/u,
+]
+
+const STOPPED_IN_TRAFFIC_RE =
+  /\b(?:red\s+light|traffic\s+light|signal|junction|intersection|traffic|crossing|middle\s+of\s+the\s+road|in\s+a\s+lane|in\s+the\s+lane)\b/i
+const SAFE_STOP_WORDS_RE =
+  /\b(?:safely|safety|parked|parking|pulled\s+over|side\s+of\s+the\s+road)\b/i
+
+export function isSafeStopConfirmation(text: string): boolean {
+  if (!text || !text.trim()) return false
+  const t = text.trim()
+  if (!guardedPatternMatch(SAFE_STOP_CONFIRMATION_PATTERNS, t)) return false
+  if (STOPPED_IN_TRAFFIC_RE.test(t) && !SAFE_STOP_WORDS_RE.test(t)) return false
+  return true
+}
+
 /** Plain pull-over advice for a voice-started Sleep Drive. */
 export function sleepTriggerNotice(trigger: SleepTrigger, language: string = 'en-IN'): string {
   if (trigger.kind === 'dizzy') {
-    return language === 'hi-IN'
-      ? 'मुझे खेद है कि आपको चक्कर आ रहा है। कृपया रफ्तार धीरे करें, सबसे नजदीकी सुरक्षित और कानूनी जगह पर गाड़ी रोकें और गाड़ी चलाना बंद करें। सुरक्षित रुकने के बाद हैजर्ड लाइट चालू करें। मैं नजदीकी अस्पताल ढूँढने में मदद करूँगा। अगर चक्कर तेज़ हो या ठीक न हो, तो 112 पर कॉल करें।'
-      : "I'm sorry you're feeling dizzy. Please slow down safely, pull over at the nearest safe and legal place, and stop driving. Turn on your hazard warning lights once you are safely stopped. I'll help you find the nearest hospital. Call 112 if it is severe or gets worse."
+    return dizzinessSafetyNotice(language)
   }
   if (trigger.severity === 'severe') {
     return language === 'hi-IN'
