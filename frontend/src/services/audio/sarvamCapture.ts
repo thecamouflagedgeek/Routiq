@@ -121,6 +121,11 @@ export class SarvamVadCapture {
     return this.running
   }
 
+  /** Current language hint sent to Sarvam (BCP-47 or "auto"). */
+  getLanguageHint(): string {
+    return this.language
+  }
+
   getPhase(): CapturePhase {
     return this.phase
   }
