@@ -282,7 +282,7 @@ export function useFatigue(onGoEmergency?: () => void) {
 
   // ------------------------------------------------------- public surface
   const start = useCallback(
-    (m?: SleepMode) => {
+    (m?: SleepMode, notice?: string) => {
       // PillButton's onClick is typed `() => void`, but React passes the
       // MouseEvent through at runtime — so `onClick={f.start}` delivers the
       // event as the first argument. Treating that object as the mode sent
@@ -293,10 +293,12 @@ export function useFatigue(onGoEmergency?: () => void) {
       const useMode = (typeof m === 'string' ? m : modeRef.current) as SleepMode
       modeRef.current = useMode
       setMode(useMode)
-      manager.start(useMode)
+      manager.start(useMode, notice)
     },
     [manager],
   )
+
+  const announceSafety = useCallback((text: string) => manager.announceSafety(text), [manager])
 
   const stop = useCallback(() => {
     activeRef.current = false
@@ -422,6 +424,7 @@ export function useFatigue(onGoEmergency?: () => void) {
     journey: managerState.journey,
     setRoadContext,
     driverSays,
+    announceSafety,
     pushToTalk,
     // controls
     start,

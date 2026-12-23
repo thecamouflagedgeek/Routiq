@@ -49,9 +49,11 @@ import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../li
 import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
 import type { NavFix } from "../lib/navigation";
 import { afterWakePhrase } from "../lib/wakePhrase";
+import { detectSleepTrigger, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
 import { roadAt, warningLabel } from "../lib/warnings";
 import { api, friendlyError } from "../services/api";
 import { locationDiag } from "../services/location/diagnostics";
+import { voiceDiag } from "../services/audio/diagnostics";
 import { memories as currentMemories, saveJourney, savePlace, useMemories } from "../services/memoryStore";
 import { recordPlaceVisit } from "../services/places";
 import { preferences, usePreferences } from "../services/preferences";
@@ -243,6 +245,7 @@ export function Dashboard({
   const [wake, setWake] = useState<{ id: number; command: string } | null>(null);
   /** Sleep Drive runs only when the driver asked for it, here or in Settings. */
   const [sleepOn, setSleepOn] = useState(false);
+  const [sleepNotice, setSleepNotice] = useState<string | null>(null);
 
   const alertedHazardIdsRef = useRef<Set<string>>(new Set());
   const requestRef = useRef(0);
@@ -449,6 +452,7 @@ export function Dashboard({
     recover: recoverFatigue,
     yieldMicrophone,
     resume: resumeFatigue,
+    announceSafety,
     ignoreSpeech,
     setWakeHandler,
     setRoadContext,
@@ -511,6 +515,8 @@ export function Dashboard({
     setChoosingAvatar(false);
     simReset();
     stopFatigue();
+    setSleepOn(false);
+    setSleepNotice(null);
     setLiveFix(null);
     setFinished(null);
     setItem(null);
@@ -552,22 +558,54 @@ export function Dashboard({
     }
   }, [assisting, safetyPriority, isDriving, fatiguePhase, yieldMicrophone, resumeFatigue]);
 
+  // Sleep Drive starts when asked (voice, button or Settings) and stays on
+  // until switched off or the drive ends. It never restarts when already on.
   useEffect(() => {
-    if (sleepOn && drivePhase === "running" && fatiguePhase === "idle" && !assisting) startFatigue();
-    if ((!sleepOn || drivePhase === "idle" || drivePhase === "finished") && fatiguePhase !== "idle") {
+    if (sleepOn && fatiguePhase === "idle" && !assisting && !safetyPriority) startFatigue();
+  }, [sleepOn, fatiguePhase, assisting, safetyPriority, startFatigue]);
+  useEffect(() => {
+    if ((!sleepOn || drivePhase === "finished") && fatiguePhase !== "idle") {
       resumeSleep.current = false;
       stopFatigue();
     }
-  }, [sleepOn, drivePhase, assisting, fatiguePhase, startFatigue, stopFatigue]);
+    if (!sleepOn) setSleepNotice(null);
+  }, [sleepOn, drivePhase, fatiguePhase, stopFatigue]);
 
   // ── "Hey Routiq" ──
   const canWake = prefs.voiceMode === "wake" && !assisting && !safetyPriority && (navMode === null || (isDriving && prefs.drivingAssistant));
   const wakeCount = useRef(0);
+  /** Start Sleep Drive in the current screen, without a button, confirmation or page change. */
+  const startSleepByVoice = useCallback((trigger: SleepTrigger) => {
+    const notice = sleepTriggerNotice(trigger, prefs.language || "en-IN");
+    setSleepNotice(notice);
+    setSleepOn(true);
+    voiceDiag("sleep_drive:voice_activated", {
+      kind: trigger.kind,
+      severity: trigger.severity,
+      phase: fatiguePhase,
+      alreadyOn: fatiguePhase !== "idle",
+    });
+    if (fatiguePhase === "idle") {
+      startFatigue("live", notice);
+    } else if (fatiguePhase === "paused") {
+      resumeFatigue();
+      announceSafety(notice);
+    } else {
+      // Already listening: do not restart the mode, only give the advice.
+      announceSafety(notice);
+    }
+  }, [fatiguePhase, prefs.language, startFatigue, resumeFatigue, announceSafety]);
   const onWake = useCallback((command: string) => {
     ensureAudio();
     playPing();
+    const trigger = detectSleepTrigger(command);
+    if (trigger) {
+      voiceDiag("wake:sleep_phrase", { kind: trigger.kind, severity: trigger.severity });
+      startSleepByVoice(trigger);
+      return;
+    }
     setWake({ id: ++wakeCount.current, command });
-  }, [ensureAudio, playPing]);
+  }, [ensureAudio, playPing, startSleepByVoice]);
   // Sleep Drive holds the microphone while it runs, so it passes the phrase on.
   const sleepListening = fatiguePhase !== "idle" && fatiguePhase !== "paused";
   const wakeState = useWakeWord(canWake && !sleepListening, prefs.language || "en-IN", onWake);
@@ -575,6 +613,8 @@ export function Dashboard({
     setWakeHandler(canWake ? (text) => {
       const command = afterWakePhrase(text);
       if (command === null) return false;
+      // Let the active Sleep Drive session answer sleepiness locally itself.
+      if (detectSleepTrigger(text)) return false;
       onWake(command);
       return true;
     } : null);
@@ -1031,7 +1071,7 @@ export function Dashboard({
     setNotice(null);
     setItem(null);
     setFinished(null);
-    setSleepOn(preferences().sleepDriveAuto);
+    setSleepOn((on) => on || preferences().sleepDriveAuto);
     setAvatar(loadAvatar()); // may have been changed in Settings
     setCamera("follow");
     setOrientation("heading");
@@ -1387,6 +1427,22 @@ export function Dashboard({
 
   return (
     <div className="relative h-dvh w-full overflow-hidden" style={{ background: "var(--bg-2)" }}>
+      {sleepOn && fatiguePhase !== "idle" && (
+        <div
+          role="status"
+          className="absolute left-1/2 top-[calc(max(12px,env(safe-area-inset-top))+56px)] z-[1260] flex max-w-[min(92vw,440px)] -translate-x-1/2 items-center gap-3 rounded-2xl px-4 py-2 text-sm font-medium shadow-lg"
+          style={{ background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border)" }}
+        >
+          <span className="min-w-0 flex-1">{sleepNotice ?? "Sleep Drive is on."}</span>
+          <button
+            type="button"
+            className="min-h-[36px] shrink-0 cursor-pointer underline underline-offset-4"
+            onClick={() => { setSleepOn(false); setSleepNotice(null); }}
+          >
+            Stop
+          </button>
+        </div>
+      )}
       <RoutiqAssist
         active={assisting}
         setActive={setAssisting}
@@ -1399,6 +1455,7 @@ export function Dashboard({
         onSavePlace={saveHere}
         wake={wake}
         wakeState={wakeState}
+        onSleepDrive={startSleepByVoice}
         onShowPlaces={() => {
           if (navMode) setCamera("free");
         }}

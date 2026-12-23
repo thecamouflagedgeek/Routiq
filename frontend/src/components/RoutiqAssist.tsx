@@ -9,6 +9,7 @@ import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCo
 import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '../lib/talkLanguage'
 import { closest, sound } from '../lib/soundsLike'
 import { withoutName } from '../lib/wakePhrase'
+import { detectSleepTrigger, sleepTriggerNotice, type SleepTrigger } from '../lib/voiceVocabulary'
 import type { WakeState } from '../services/audio/wakeWord'
 import { memories } from '../services/memoryStore'
 import { preferences, setPreference, usePreferences } from '../services/preferences'
@@ -44,6 +45,8 @@ interface Props {
   setActive: (active: boolean) => void
   apply: (route: RouteResponse, target: Target) => void
   syncJourney: (state: JourneyState, route: RouteResponse | null) => void
+  /** Start Sleep Drive in the current screen from a spoken sleepiness phrase. */
+  onSleepDrive?: (trigger: SleepTrigger) => void
 }
 
 export function RoutiqAssist(props: Props) {
@@ -232,6 +235,20 @@ export function RoutiqAssist(props: Props) {
       const text = withoutName(said)
       finalTranscript = said
       const command = text.toLowerCase().replace(/[.,!?।]/g, '').trim()
+      const sleepTrigger = detectSleepTrigger(text)
+      if (sleepTrigger) {
+        setHeard(said)
+        const notice = sleepTriggerNotice(sleepTrigger, language)
+        if (latest.current.onSleepDrive) {
+          latest.current.onSleepDrive(sleepTrigger)
+          setActive(false)
+          setOpen(false)
+        } else {
+          setReply(notice)
+          void say(notice, turn.signal)
+        }
+        return
+      }
       const local = localCommand(text)
       if (choice && local?.kind !== 'end') {
         setHeard(said)

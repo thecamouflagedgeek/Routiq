@@ -77,6 +77,8 @@ import {
   classifyTtsEcho,
   destinationReplyFromContext,
   detectLanguage,
+  detectSleepDisclosure,
+  sleepDisclosureReply,
   fatigueReply,
   fatigueSeverityClient,
   introFor,
@@ -92,6 +94,7 @@ import {
   scriptedReply,
   targetLanguage,
 } from './phrases'
+import type { SleepTrigger } from '../../lib/voiceVocabulary.ts'
 import type { LatencyResult, ManagerState, MusicConsent, QuestionSource, SleepPhase } from './types'
 import type {
   DriverRiskState,
@@ -194,6 +197,8 @@ export class ConversationManager {
   private checkInInterval: number | null = null
   /** guards against overlapping turns (double ASR results, rapid fire) */
   private handlingTurn = false
+  /** Safety notice spoken before the usual opening when activated by voice. */
+  private initialNotice: string | null = null
   /** rotates through the short acknowledgement phrases */
   private ackSeed = 0
   /** text currently being spoken — used to filter the TTS echo out of barge-in */
@@ -383,6 +388,40 @@ export class ConversationManager {
     if (!t || !this.deps.isActive() || this.handlingTurn) return
     if (this.phase === 'waiting' || this.phase === 'analyzing' || this.phase === 'alert') return
     void this.handleDriverInitiated(t)
+  }
+
+  /** Speak an urgent safety notice without restarting the active session. */
+  announceSafety(text: string) {
+    if (!this.deps.isActive() || !text) return
+    this.pushTurn('routiq', text)
+    this.emit()
+    if (this.ttsEnabled) this.speakText(text)
+  }
+
+  /**
+   * Sleepiness and dizziness are handled locally, without waiting for an LLM.
+   * The mode stays on (never restarted) and the journey is left untouched.
+   */
+  private handleLocalSleepDisclosure(text: string, trigger: SleepTrigger) {
+    const reply = sleepDisclosureReply(trigger, this.language)
+    const severity = trigger.kind === 'dizzy' ? 'severe' : trigger.severity
+    this.lastIntent = 'FATIGUE_DISCLOSURE'
+    this.lastAction = { type: 'fatigue_check', severity }
+    this.transcript = text
+    voiceDiag('sleep_drive:local_trigger', { kind: trigger.kind, severity })
+    this.pushTurn('driver', text, 'FATIGUE_DISCLOSURE')
+    this.pushTurn('routiq', reply)
+    this.emit()
+    this.deps.emitEvent({ event_type: 'response_received', transcript: text, language: this.language }).catch(() => {})
+    const returnToListening = () => {
+      if (this.deps.isActive()) this.setPhase('quiet')
+    }
+    if (this.ttsEnabled) {
+      this.setPhase('analyzing')
+      this.speakText(reply, { onComplete: returnToListening })
+    } else if (this.deps.isActive()) {
+      this.setPhase('quiet')
+    }
   }
 
   private setPhase(p: SleepPhase) {
@@ -914,6 +953,14 @@ export class ConversationManager {
       latencySeconds: Number(latency.toFixed(2)),
     })
 
+    // ── local sleepiness/dizziness: never wait for an LLM ────────────────
+    const sleepTrigger = detectSleepDisclosure(text)
+    if (sleepTrigger) {
+      this.handlingTurn = false
+      this.handleLocalSleepDisclosure(text, sleepTrigger)
+      return
+    }
+
     // ── driver initiated while we were quiet ──────────────────────────────
     if (this.phase !== 'waiting') {
       this.handlingTurn = false // let handleDriverInitiated take ownership
@@ -1122,6 +1169,11 @@ export class ConversationManager {
   // --------------------------------------------- driver-initiated turns
   private async handleDriverInitiated(text: string) {
     if (!text || !text.trim() || this.handlingTurn) return
+    const trigger = detectSleepDisclosure(text)
+    if (trigger) {
+      this.handleLocalSleepDisclosure(text.trim(), trigger)
+      return
+    }
     this.handlingTurn = true
     try {
       await this.driverInitiatedFlow(text.trim())
@@ -1354,8 +1406,9 @@ export class ConversationManager {
   }
 
   // ----------------------------------------------------------- lifecycle
-  start(mode: 'live' | 'demo') {
+  start(mode: 'live' | 'demo', notice?: string) {
     if (this.deps.isActive()) return
+    this.initialNotice = notice?.trim() || null
     this.sessionSeq += 1
     this.turnSeq += 1
     this.lastTranscriptNorm = ''
@@ -1421,6 +1474,20 @@ export class ConversationManager {
 
     this.later(() => {
       if (!this.deps.isActive()) return
+      const noticeText = this.initialNotice
+      this.initialNotice = null
+      if (noticeText) {
+        // Voice activation: tell the driver to pull over first, then continue
+        // with the normal language question and check-ins.
+        this.pushTurn('routiq', noticeText)
+        this.emit()
+        this.speakText(noticeText, {
+          onComplete: () => {
+            if (this.deps.isActive()) this.askLanguage()
+          },
+        })
+        return
+      }
       // The session opens with the LANGUAGE question: Routiq asks which
       // language the driver wants, and only after the driver chooses (and
       // hears a confirmation) does the intro + first check-in begin — in
@@ -1499,6 +1566,7 @@ export class ConversationManager {
     this.lastAction = null
     this.languagePromptActive = false
     this.languageAttempts = 0
+    this.initialNotice = null
   }
 
   pause() {
