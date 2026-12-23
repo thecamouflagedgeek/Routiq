@@ -3,7 +3,7 @@ import { ArrowLeft, Mic, MicOff, Pause, Play, Square } from "lucide-react";
 import { CriticalAlert } from "../components/CriticalAlert";
 import { Button, IconButton, RiskBadge, ScoreGauge, Switch } from "../components/ui";
 import { LANGUAGES } from "../config";
-import { useFatigue } from "../hooks/useFatigue";
+import { useFatigue, type EmergencyActivationOptions } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { assessFix } from "../lib/geolocation";
 import type { RiskLevel, RoadContext } from "../types";
@@ -27,7 +27,7 @@ export function SleepDrive({
   onGoEmergency,
 }: {
   onGoDashboard: () => void;
-  onGoEmergency: () => void;
+  onGoEmergency: (opts?: EmergencyActivationOptions) => void;
 }) {
   const f = useFatigue(onGoEmergency);
   const setRoadContext = f.setRoadContext;
@@ -253,7 +253,7 @@ export function SleepDrive({
         </div>
       </div>
 
-      {f.phase === "alert" && <CriticalAlert onRecover={f.recover} onEmergency={onGoEmergency} onEnd={f.stop} />}
+      {f.phase === "alert" && <CriticalAlert onRecover={f.recover} onEmergency={() => onGoEmergency()} onEnd={f.stop} />}
     </div>
   )
 }

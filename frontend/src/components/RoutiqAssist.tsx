@@ -9,7 +9,8 @@ import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCo
 import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '../lib/talkLanguage'
 import { closest, sound } from '../lib/soundsLike'
 import { withoutName } from '../lib/wakePhrase'
-import { detectSleepTrigger, sleepTriggerNotice, type SleepTrigger } from '../lib/voiceVocabulary'
+import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from '../lib/voiceVocabulary'
+import { emergencyReply } from '../services/conversation/phrases'
 import type { WakeState } from '../services/audio/wakeWord'
 import { memories } from '../services/memoryStore'
 import { preferences, setPreference, usePreferences } from '../services/preferences'
@@ -46,7 +47,9 @@ interface Props {
   apply: (route: RouteResponse, target: Target) => void
   syncJourney: (state: JourneyState, route: RouteResponse | null) => void
   /** Start Sleep Drive in the current screen from a spoken sleepiness phrase. */
-  onSleepDrive?: (trigger: SleepTrigger) => void
+  onSleepDrive?: (trigger: SleepTrigger, text?: string) => void
+  /** Immediately open Emergency Mode with the simulated 112 call experience. */
+  onEmergency?: (opts?: { autoDemoCall?: boolean; message?: string }) => void
 }
 
 export function RoutiqAssist(props: Props) {
@@ -235,12 +238,22 @@ export function RoutiqAssist(props: Props) {
       const text = withoutName(said)
       finalTranscript = said
       const command = text.toLowerCase().replace(/[.,!?।]/g, '').trim()
+      // Emergency requests interrupt ordinary conversation before anything else.
+      if (isEmergencyDisclosure(text)) {
+        setHeard(said)
+        const message = emergencyReply(language)
+        setReply(message)
+        setActive(false)
+        setOpen(false)
+        latest.current.onEmergency?.({ autoDemoCall: true, message })
+        return
+      }
       const sleepTrigger = detectSleepTrigger(text)
       if (sleepTrigger) {
         setHeard(said)
         const notice = sleepTriggerNotice(sleepTrigger, language)
         if (latest.current.onSleepDrive) {
-          latest.current.onSleepDrive(sleepTrigger)
+          latest.current.onSleepDrive(sleepTrigger, text)
           setActive(false)
           setOpen(false)
         } else {
@@ -341,6 +354,14 @@ export function RoutiqAssist(props: Props) {
           }, signal)
           if (signal.aborted || latest.current.journey.route !== journey.route) {
             if (!signal.aborted) setStatus('Listening')
+            return
+          }
+          if (result.action?.type === 'emergency') {
+            const message = result.reply || emergencyReply(language)
+            setReply(message)
+            setActive(false)
+            setOpen(false)
+            latest.current.onEmergency?.({ autoDemoCall: true, message })
             return
           }
           answer = local?.kind === 'tired' ? `${hindi ? 'पहले सुरक्षित जगह पर रुकें।' : 'Please stop somewhere safe before you drive on.'} ${result.reply}` : result.reply

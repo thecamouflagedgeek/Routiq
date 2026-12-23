@@ -6,6 +6,15 @@ import { DEFAULT_MAP_CENTER, DEV_LOCATION } from "../config";
 import { useCountdown } from "../hooks/useCountdown";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { formatMinutes } from "../lib/geo";
+import { assessFix } from "../lib/geolocation";
+import {
+  DEMO_CALL_WARNING,
+  SIM_CALL_CONNECTED_MS,
+  SIM_CALL_RINGING_MS,
+  isSimulatedCall,
+  simCallStatusLabel,
+  type SimCallState,
+} from "../lib/emergencyDemo";
 import { api, friendlyError } from "../services/api";
 import type { EmergencyResponse, EmergencyRoute, Hospital, LatLng } from "../types";
 
@@ -63,7 +72,7 @@ function distanceToRouteMeters(
   return min;
 }
 
-export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; dark: boolean }) {
+export function Emergency({ onGoDashboard, dark, autoDemo = false }: { onGoDashboard: () => void; dark: boolean; autoDemo?: boolean }) {
   const [mode, setMode] = useState<Mode>("idle");
   const [step, setStep] = useState<keyof typeof STEP_TEXT>("location");
   const [emergency, setEmergency] = useState<EmergencyResponse | null>(null);
@@ -74,6 +83,11 @@ export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; 
   const [errorText, setErrorText] = useState("");
   const [routeFailed, setRouteFailed] = useState(false);
   const [shareNote, setShareNote] = useState("");
+  /** Simulated 112 call experience. This never dials, sends SMS or calls out. */
+  const [simCall, setSimCall] = useState<SimCallState | null>(null);
+  const [activationNote, setActivationNote] = useState("");
+  const simCallRef = useRef(false);
+  const autoStartedRef = useRef(false);
   const geo = useGeolocation();
 
   const lastRecalc = useRef(0);
@@ -81,10 +95,20 @@ export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; 
   // Bumped on cancel and on every new lookup, so late answers are ignored.
   const run = useRef(0);
 
-  const known: Point | null = geo.position ?? DEV_LOCATION;
+  // Only a usable live fix (or an explicit development override) is treated
+  // as the current location. The automatic demo never invents a position.
+  const live = geo.position && assessFix(geo.position).usable ? geo.position : null;
+  const known: Point | null = live ?? DEV_LOCATION;
   const location = demoLocation ? DEMO_LOCATION : known ?? DEMO_LOCATION;
   const hospital = emergency?.hospitals.find((h) => h.id === hospitalId) ?? null;
   const number = emergency?.emergency_number ?? "112";
+
+  const startSimulatedCall = useCallback((note?: string) => {
+    if (simCallRef.current) return
+    simCallRef.current = true
+    setActivationNote(note ?? "I understand. Activating emergency assistance.")
+    setSimCall({ phase: "calling", startedAt: Date.now() })
+  }, []);
 
   const routeTo = useCallback(async (from: Point, to: Hospital) => {
     const token = run.current;
@@ -138,8 +162,36 @@ export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; 
     [geo, known, routeTo],
   );
 
+  // Automatic activation from an explicit emergency request: no extra button
+  // press. Starting the demo call state is local-only; hospital lookup uses
+  // the latest valid GPS position when one exists.
+  useEffect(() => {
+    if (!autoDemo || autoStartedRef.current) return;
+    autoStartedRef.current = true;
+    startSimulatedCall();
+    void activate(false);
+  }, [autoDemo, activate, startSimulatedCall]);
+
+  const simStartedAt = simCall?.startedAt;
+  useEffect(() => {
+    if (!simStartedAt) return;
+    const ringing = window.setTimeout(() => {
+      setSimCall((s) => (s && s.phase === "calling" ? { ...s, phase: "ringing" } : s));
+    }, SIM_CALL_RINGING_MS);
+    const connected = window.setTimeout(() => {
+      setSimCall((s) => (s ? { ...s, phase: "connected" } : s));
+    }, SIM_CALL_CONNECTED_MS);
+    return () => {
+      window.clearTimeout(ringing);
+      window.clearTimeout(connected);
+    };
+  }, [simStartedAt]);
+
   const cancel = useCallback(() => {
     run.current++;
+    simCallRef.current = false;
+    setSimCall(null);
+    setActivationNote("");
     setMode("idle");
     setEmergency(null);
     setNavRoute(null);
@@ -256,6 +308,46 @@ export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; 
         </header>
 
         <div className="slim-scroll min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-2">
+          {isSimulatedCall(simCall) && simCall && (
+            <section
+              role="status"
+              aria-label="Simulated emergency call"
+              className="mb-4 rounded-2xl border p-4"
+              style={{ borderColor: "var(--ink-critical)", background: "var(--surface-2)" }}
+            >
+              <p className="text-xs font-bold tracking-wide" style={{ color: "var(--ink-critical)" }}>
+                {DEMO_CALL_WARNING}
+              </p>
+              <p className="mt-2 flex items-center gap-2 text-lg font-semibold">
+                <LoaderCircle
+                  size={20}
+                  className={simCall.phase === "connected" ? "opacity-60" : "animate-spin"}
+                  style={{ color: "var(--ink-critical)" }}
+                />
+                Calling {number}...
+              </p>
+              <p className="mt-1 text-sm font-medium">Emergency assistance activated.</p>
+              <p className="mt-1 text-sm" style={{ color: "var(--text-2)" }}>
+                Simulated call status: {simCallStatusLabel(simCall.phase)}
+              </p>
+              <p className="mt-1 text-sm" style={{ color: "var(--text-2)" }}>
+                Emergency state: Active (demo simulation)
+              </p>
+              <p className="mt-1 text-sm" style={{ color: "var(--text-2)" }}>
+                Current location: {known ? `${known.lat.toFixed(5)}, ${known.lon.toFixed(5)}` : "Unavailable"}
+              </p>
+              <p className="mt-1 text-sm" style={{ color: "var(--text-2)" }}>
+                Location sharing:{" "}
+                {known
+                  ? "Location available for manual sharing — nothing was sent automatically."
+                  : "Unavailable — share your area verbally."}
+              </p>
+              <p className="mt-2 text-xs leading-relaxed" style={{ color: "var(--text-3)" }}>
+                {activationNote}{" "}
+                This is a demonstration only. No telephone call, SMS or message has been sent to emergency services.
+              </p>
+            </section>
+          )}
           {mode === "idle" && (
             <>
               {error && (
@@ -326,7 +418,9 @@ export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; 
                     <Button variant="quiet" className="min-h-[52px]" onClick={() => void share()}><Share2 size={17} /> Share</Button>
                   </div>
                   {hospital.phone && hospital.phone !== number && (
-                    <a href={`tel:${hospital.phone}`} className="mt-1 flex min-h-[44px] items-center gap-2 text-sm font-semibold" style={{ color: "var(--accent-ink)" }}><Phone size={16} /> Call the hospital</a>
+                    <p className="mt-1 flex min-h-[44px] items-center gap-2 text-sm" style={{ color: "var(--text-2)" }}>
+                      <Phone size={16} /> Hospital phone: {hospital.phone} (demo — no call placed)
+                    </p>
                   )}
                 </section>
               ) : (
@@ -371,9 +465,19 @@ export function Emergency({ onGoDashboard, dark }: { onGoDashboard: () => void; 
         </div>
 
         <div className="shrink-0 border-t px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-3" style={{ borderColor: "var(--border)" }}>
-          <a href={`tel:${number}`} className="flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl bg-red-600 text-lg font-semibold text-white active:scale-[0.98]">
-            <Phone size={21} /> Call {number}
-          </a>
+          <button
+            type="button"
+            onClick={() => {
+              startSimulatedCall();
+              if (mode === "idle") void activate(false);
+            }}
+            className="flex min-h-[60px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl bg-red-600 text-lg font-semibold text-white active:scale-[0.98]"
+          >
+            <Phone size={21} /> {simCall ? `Simulated call to ${number} in progress` : `Call ${number} (demo simulation)`}
+          </button>
+          <p className="mt-2 text-center text-xs" style={{ color: "var(--text-3)" }}>
+            Demo only — no real call is placed.
+          </p>
         </div>
       </div>
     </div>

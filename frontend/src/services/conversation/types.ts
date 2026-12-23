@@ -6,7 +6,7 @@
  * engine stays completely separate — it consumes events, the manager owns
  * WHEN/WHETHER Routiq speaks.
  */
-import type { ConversationStateName, DriverIntent, ExpectedResponseState, JourneyState } from '../../types'
+import type { ConversationStateName, DriverIntent, ExpectedResponseState, JourneyState, PlaceResult, RouteResponse } from '../../types'
 
 /** UI phase — how SleepDrive.tsx renders (kept compatible with the earlier
  *  hook so the page layout is untouched). */
@@ -65,7 +65,12 @@ export interface ManagerState {
     severity?: string
     fatigue_severity?: string
     search?: Record<string, unknown>
+    simulated_call?: boolean
+    emergency_number?: string
+    hospitals?: PlaceResult[]
   } | null
   /** Original/temporary journey state, updated by the backend on every turn. */
   journey: JourneyState | null
+  /** Full route to a temporary stop (e.g. a verified hospital), for the map. */
+  journeyRoute: RouteResponse | null
 }

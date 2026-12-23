@@ -28,7 +28,7 @@ import { RoutiqAssist } from "../components/RoutiqAssist";
 import { Button, Modal, SafetyLegend } from "../components/ui";
 import { DEFAULT_END, DEFAULT_START } from "../config";
 import { useEdges } from "../hooks/useEdges";
-import { useFatigue } from "../hooks/useFatigue";
+import { useFatigue, type EmergencyActivationOptions } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { assessFix, locationStatusMessage, type GeoPosition, type GeoStatus } from "../lib/geolocation";
 import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
@@ -49,7 +49,8 @@ import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../li
 import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
 import type { NavFix } from "../lib/navigation";
 import { afterWakePhrase } from "../lib/wakePhrase";
-import { detectSleepTrigger, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
+import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
+import { emergencyReply } from "../services/conversation/phrases";
 import { roadAt, warningLabel } from "../lib/warnings";
 import { api, friendlyError } from "../services/api";
 import { locationDiag } from "../services/location/diagnostics";
@@ -174,7 +175,7 @@ export function Dashboard({
   nav,
   onDockHiddenChange,
 }: {
-  onOpenEmergency: () => void;
+  onOpenEmergency: (opts?: EmergencyActivationOptions) => void;
   reportOpen: boolean;
   onOpenReport: () => void;
   onCloseReport: () => void;
@@ -575,7 +576,7 @@ export function Dashboard({
   const canWake = prefs.voiceMode === "wake" && !assisting && !safetyPriority && (navMode === null || (isDriving && prefs.drivingAssistant));
   const wakeCount = useRef(0);
   /** Start Sleep Drive in the current screen, without a button, confirmation or page change. */
-  const startSleepByVoice = useCallback((trigger: SleepTrigger) => {
+  const startSleepByVoice = useCallback((trigger: SleepTrigger, text?: string) => {
     const notice = sleepTriggerNotice(trigger, prefs.language || "en-IN");
     setSleepNotice(notice);
     setSleepOn(true);
@@ -586,7 +587,9 @@ export function Dashboard({
       alreadyOn: fatiguePhase !== "idle",
     });
     if (fatiguePhase === "idle") {
-      startFatigue("live", notice);
+      // Dizziness: after the pull-over advice, the manager asks the backend
+      // for verified nearby hospitals using the latest valid GPS position.
+      startFatigue("live", notice, trigger.kind === "dizzy" ? text : undefined);
     } else if (fatiguePhase === "paused") {
       resumeFatigue();
       announceSafety(notice);
@@ -595,17 +598,24 @@ export function Dashboard({
       announceSafety(notice);
     }
   }, [fatiguePhase, prefs.language, startFatigue, resumeFatigue, announceSafety]);
+
   const onWake = useCallback((command: string) => {
     ensureAudio();
     playPing();
+    if (isEmergencyDisclosure(command)) {
+      const message = emergencyReply(prefs.language || "en-IN");
+      voiceDiag("wake:emergency_phrase", { simulated: true });
+      onOpenEmergency({ autoDemoCall: true, message });
+      return;
+    }
     const trigger = detectSleepTrigger(command);
     if (trigger) {
       voiceDiag("wake:sleep_phrase", { kind: trigger.kind, severity: trigger.severity });
-      startSleepByVoice(trigger);
+      startSleepByVoice(trigger, command);
       return;
     }
     setWake({ id: ++wakeCount.current, command });
-  }, [ensureAudio, playPing, startSleepByVoice]);
+  }, [ensureAudio, playPing, startSleepByVoice, onOpenEmergency, prefs.language]);
   // Sleep Drive holds the microphone while it runs, so it passes the phrase on.
   const sleepListening = fatiguePhase !== "idle" && fatiguePhase !== "paused";
   const wakeState = useWakeWord(canWake && !sleepListening, prefs.language || "en-IN", onWake);
@@ -613,7 +623,12 @@ export function Dashboard({
     setWakeHandler(canWake ? (text) => {
       const command = afterWakePhrase(text);
       if (command === null) return false;
-      // Let the active Sleep Drive session answer sleepiness locally itself.
+      // Emergency always wins. Otherwise let an active Sleep Drive session
+      // answer sleepiness/dizziness locally itself.
+      if (isEmergencyDisclosure(command)) {
+        onWake(command);
+        return true;
+      }
       if (detectSleepTrigger(text)) return false;
       onWake(command);
       return true;
@@ -749,6 +764,45 @@ export function Dashboard({
     setShowBreakdown(false);
     display(set.route);
   }, [display]);
+
+  const applyAssistantRoute = useCallback((next: RouteResponse, target: { name: string; lat: number; lon: number; route?: RouteResponse | null }) => {
+    requestRef.current++;
+    navRequest.current++;
+    setRerouting(false);
+    if (navMode === "demo") restartDemo.current = true;
+    else simReset();
+    clearOffRoute();
+    setStop(null);
+    newTrip(next);
+    setSelected(null);
+    setShowBreakdown(false);
+    setRouteError(null);
+    setStart(pointPlace(next.start, "Current location"));
+    if (!target.route) setEnd(pointPlace(next.end, target.name));
+    setRoute(next);
+    setHazards(next.hazards.filter((h) => h.source !== "demo"));
+  }, [navMode, simReset, clearOffRoute, newTrip]);
+
+  // A hospital route found by Sleep Drive (dizziness) updates the map preview
+  // while the backend keeps the original journey destination untouched.
+  const appliedJourneyRoute = useRef<RouteResponse | null>(null);
+  useEffect(() => {
+    const next = fatigue.journeyRoute;
+    const state = fatigue.journey;
+    if (!next || !state) return;
+    if (appliedJourneyRoute.current === next) return;
+    appliedJourneyRoute.current = next;
+    const selected = state.temporary_destination;
+    if (!selected || selected.lat == null || selected.lon == null) return;
+    const stored = { state, route: next };
+    setActiveJourney(stored);
+    try {
+      localStorage.setItem(JOURNEY_KEY, JSON.stringify(stored));
+    } catch {
+      /* storage unavailable — in-memory journey still works */
+    }
+    applyAssistantRoute(next, { name: selected.title, lat: selected.lat, lon: selected.lon });
+  }, [fatigue.journeyRoute, fatigue.journey, applyAssistantRoute]);
 
   /** Routes picked by live traffic. False when there are none to show. */
   const loadTrafficRoutes = useCallback(async (trip: RouteResponse): Promise<boolean> => {
@@ -1456,6 +1510,7 @@ export function Dashboard({
         wake={wake}
         wakeState={wakeState}
         onSleepDrive={startSleepByVoice}
+        onEmergency={onOpenEmergency}
         onShowPlaces={() => {
           if (navMode) setCamera("free");
         }}
@@ -1482,23 +1537,7 @@ export function Dashboard({
             /* storage unavailable — in-memory journey still works */
           }
         }}
-        apply={(next, target) => {
-          requestRef.current++;
-          navRequest.current++;
-          setRerouting(false);
-          if (navMode === "demo") restartDemo.current = true;
-          else simReset();
-          clearOffRoute();
-          setStop(null);
-          newTrip(next);
-          setSelected(null);
-          setShowBreakdown(false);
-          setRouteError(null);
-          setStart(pointPlace(next.start, "Current location"));
-          if (!target.route) setEnd(pointPlace(next.end, target.name));
-          setRoute(next);
-          setHazards(next.hazards.filter((h) => h.source !== "demo"));
-        }}
+        apply={applyAssistantRoute}
       />
 
       {/* Map: full screen below lg; framed beside the planning panel from lg up. */}
@@ -1679,7 +1718,7 @@ export function Dashboard({
               gpsNotice={navGpsNotice}
               stop={stop ? stop.name ?? stop.label : null}
               onExit={() => setConfirmExit(true)}
-              onEmergency={onOpenEmergency}
+              onEmergency={() => onOpenEmergency()}
               onChooseAvatar={() => setChoosingAvatar(true)}
               onReportHazard={() => {
                 if (navProgress) setReportLocation({ lat: navProgress.position[0], lon: navProgress.position[1] });
@@ -1785,7 +1824,7 @@ export function Dashboard({
             recoverFatigue();
             if (navMode === "demo") simResume();
           }}
-          onEmergency={onOpenEmergency}
+          onEmergency={() => onOpenEmergency()}
           onEnd={endDrive}
         />
       )}

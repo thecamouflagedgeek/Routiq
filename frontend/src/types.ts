@@ -347,7 +347,9 @@ export interface FatigueThresholds {
  *  safety rules; safety-critical always win). */
 export type DriverIntent =
   | 'EMERGENCY'
+  | 'MEDICAL_SAFETY'
   | 'FATIGUE_DISCLOSURE'
+  | 'COMPANIONSHIP'
   | 'SAFETY_QUERY'
   | 'ROUTE_REQUEST'
   | 'MUSIC_REQUEST'
@@ -401,6 +403,10 @@ export interface PlaceResult {
   route_detour_km?: number | null
   relevance_score?: number
   notes?: string[]
+  /** True only when the provider confirms emergency services. */
+  emergency_confirmed?: boolean | null
+  /** Road ETA when a live matrix answered; never invented. */
+  eta_min?: number | null
 }
 
 export interface RouteSnapshot {
@@ -489,8 +495,11 @@ export interface FatigueChatResponse {
   action?: {
     type: string
     search?: Record<string, unknown>
-    severity?: 'tired' | 'severe'
-    fatigue_severity?: 'tired' | 'severe'
+    severity?: 'tired' | 'significant' | 'severe'
+    fatigue_severity?: 'tired' | 'significant' | 'severe'
+    emergency_number?: string
+    simulated_call?: boolean
+    hospitals?: PlaceResult[]
   } | null
   /** Temporary-stop / journey-resumption state from the backend. */
   journey?: JourneyState | null

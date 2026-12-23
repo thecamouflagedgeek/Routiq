@@ -78,6 +78,7 @@ import {
   destinationReplyFromContext,
   detectLanguage,
   detectSleepDisclosure,
+  emergencyReply,
   sleepDisclosureReply,
   fatigueReply,
   fatigueSeverityClient,
@@ -94,7 +95,13 @@ import {
   scriptedReply,
   targetLanguage,
 } from './phrases'
-import type { SleepTrigger } from '../../lib/voiceVocabulary.ts'
+import { isEmergencyDisclosure, type SleepTrigger } from '../../lib/voiceVocabulary.ts'
+import {
+  companionshipFallback,
+  companionshipSafetyReminder,
+  recentUnresolvedFatigue,
+  type CompanionHistoryItem,
+} from '../../lib/companionship.ts'
 import type { LatencyResult, ManagerState, MusicConsent, QuestionSource, SleepPhase } from './types'
 import type {
   DriverRiskState,
@@ -138,7 +145,7 @@ export interface ManagerDeps {
   transport: () => AudioTransport | null
   onState: (s: ManagerState) => void
   roadContext: () => RoadContext | null
-  onEmergency: () => void
+  onEmergency: (opts?: { autoDemoCall?: boolean; message?: string }) => void
   /** Optional overrides for inactivity check-in timing (defaults: 120s / 60s). */
   inactivityCheckInMs?: number
   checkInCooldownMs?: number
@@ -176,6 +183,14 @@ export class ConversationManager {
   private journey: JourneyState | null = null
   /** Last full scored route (for the map); snapshots live in the state. */
   private storedRoute: RouteResponse | null = null
+  /** Route to the latest temporary stop (e.g. a verified hospital). */
+  private lastJourneyRoute: RouteResponse | null = null
+  /** emergency hand-off happens once even if several phrases are repeated */
+  private emergencyTriggered = false
+  private emergencyHandedOff = false
+  /** Dizziness disclosure waiting for the backend hospital search after start. */
+  private pendingMedicalText: string | null = null
+  private pendingLanguagePrompt = false
   private arrivalPollInterval: number | null = null
   /** dev diagnostics: total turns pushed into history this session */
   private turnCount = 0
@@ -271,7 +286,15 @@ export class ConversationManager {
       lastIntent: this.lastIntent,
       lastAction: this.lastAction,
       journey: this.journey,
+      journeyRoute: this.lastJourneyRoute,
     }
+  }
+
+  private companionHistory(): CompanionHistoryItem[] {
+    return this.history.map((h) => ({
+      role: h.role === 'driver' ? 'user' : 'assistant',
+      text: h.text,
+    }))
   }
 
   private emit() {
@@ -287,7 +310,12 @@ export class ConversationManager {
   ) {
     if (!next) return
     this.journey = next
-    if (routeResponse) this.storedRoute = routeResponse
+    if (routeResponse) {
+      this.storedRoute = routeResponse
+      this.lastJourneyRoute = routeResponse
+    } else if (!next.temporary_destination) {
+      this.lastJourneyRoute = null
+    }
     try {
       localStorage.setItem(
         'roadsafe.activeJourney',
@@ -399,29 +427,149 @@ export class ConversationManager {
   }
 
   /**
+   * Activate the existing Emergency Mode immediately, without waiting for an
+   * LLM or a UI button. The actual call is a frontend demo simulation; no
+   * dialing URL, SMS or external communication is triggered here.
+   * Repeated emergency phrases are ignored once hand-off has started.
+   */
+  private triggerEmergency(reply?: string) {
+    if (this.emergencyTriggered) return
+    const message = reply?.trim() || emergencyReply(this.language)
+    this.emergencyTriggered = true
+    this.emergencyHandedOff = false
+    this.handlingTurn = true
+    this.driverSpeaking = false
+    this.transcript = ''
+    this.lastIntent = 'EMERGENCY'
+    this.lastAction = { type: 'emergency', simulated_call: true, emergency_number: '112' }
+    voiceDiag('emergency:activate', { simulated: true })
+    this.pushTurn('routiq', message)
+    this.emit()
+    this.deps.emitEvent({ event_type: 'intent_detected', intent: 'EMERGENCY', language: this.language }).catch(() => {})
+    const t = this.deps.transport()
+    t?.stopListening()
+    this.clearTimers()
+    const handoff = () => {
+      if (this.emergencyHandedOff) return
+      this.emergencyHandedOff = true
+      this.deps.onEmergency({ autoDemoCall: true, message })
+    }
+    if (this.ttsEnabled && t) {
+      this.setPhase('analyzing')
+      this.speakText(message, { onComplete: handoff })
+      // Hand over promptly even when TTS stalls or never fires onend.
+      this.ttsLater(handoff, 900)
+    } else {
+      handoff()
+    }
+  }
+
+  /**
    * Sleepiness and dizziness are handled locally, without waiting for an LLM.
    * The mode stays on (never restarted) and the journey is left untouched.
+   * For dizziness, the backend is then asked for verified nearby hospitals.
    */
   private handleLocalSleepDisclosure(text: string, trigger: SleepTrigger) {
     const reply = sleepDisclosureReply(trigger, this.language)
-    const severity = trigger.kind === 'dizzy' ? 'severe' : trigger.severity
-    this.lastIntent = 'FATIGUE_DISCLOSURE'
-    this.lastAction = { type: 'fatigue_check', severity }
+    const isDizzy = trigger.kind === 'dizzy'
+    const severity = isDizzy ? 'severe' : trigger.severity
+    this.lastIntent = isDizzy ? 'MEDICAL_SAFETY' : 'FATIGUE_DISCLOSURE'
+    this.lastAction = isDizzy
+      ? { type: 'medical_safety', severity: 'dizzy' }
+      : { type: 'fatigue_check', severity }
     this.transcript = text
     voiceDiag('sleep_drive:local_trigger', { kind: trigger.kind, severity })
-    this.pushTurn('driver', text, 'FATIGUE_DISCLOSURE')
+    this.pushTurn('driver', text, this.lastIntent)
     this.pushTurn('routiq', reply)
     this.emit()
-    this.deps.emitEvent({ event_type: 'response_received', transcript: text, language: this.language }).catch(() => {})
-    const returnToListening = () => {
-      if (this.deps.isActive()) this.setPhase('quiet')
+    this.deps
+      .emitEvent({ event_type: 'response_received', transcript: text, language: this.language, intent: this.lastIntent })
+      .catch(() => {})
+    const after = () => {
+      if (!this.deps.isActive()) return
+      if (isDizzy) {
+        this.pendingMedicalText = null
+        void this.medicalSafetyFollowUp(text)
+      } else {
+        this.setPhase('quiet')
+      }
     }
     if (this.ttsEnabled) {
       this.setPhase('analyzing')
-      this.speakText(reply, { onComplete: returnToListening })
+      this.speakText(reply, { onComplete: after })
     } else if (this.deps.isActive()) {
-      this.setPhase('quiet')
+      if (isDizzy) void this.medicalSafetyFollowUp(text)
+      else this.setPhase('quiet')
     }
+  }
+
+  /** Ask the backend for verified nearby hospitals, route to the nearest one,
+   *  speak the real results, then return to quiet monitoring (or the opening
+   *  language question if this followed a fresh voice-started session). */
+  private async medicalSafetyFollowUp(text: string) {
+    if (!this.deps.isActive() || this.emergencyTriggered) return
+    const sess = this.sessionSeq
+    const ctx = this.deps.roadContext()
+    const finish = () => {
+      if (!this.deps.isActive()) return
+      if (this.pendingLanguagePrompt) {
+        this.pendingLanguagePrompt = false
+        this.askLanguage()
+      } else {
+        this.setPhase('quiet')
+      }
+    }
+    try {
+      const res = await api.fatigueChat({
+        intent: 'driver_initiated',
+        session_id: this.deps.sessionId() || undefined,
+        messages: this.history.map((h) => ({
+          role: h.role === 'driver' ? 'user' : 'assistant',
+          content: h.text,
+        })),
+        driver_text: text,
+        language: this.language,
+        road_context: ctx,
+        journey: this.journey ?? undefined,
+        lat: typeof ctx?.lat === 'number' ? ctx.lat : undefined,
+        lon: typeof ctx?.lon === 'number' ? ctx.lon : undefined,
+        gps_status: ctx?.gps_status,
+        location_accuracy_m: ctx?.location_accuracy_m,
+        location_timestamp: ctx?.location_timestamp,
+        route_start: ctx?.route_start,
+        route_end: ctx?.route_end,
+        route_geometry: ctx?.route_geometry,
+        destination: ctx?.destination,
+      })
+      if (sess !== this.sessionSeq || !this.deps.isActive()) return
+      if (res?.action?.type === 'emergency') {
+        this.triggerEmergency(res.reply || emergencyReply(this.language))
+        return
+      }
+      if (res?.journey) this.syncJourney(res.journey, res.journey_route ?? null)
+      if (res) {
+        this.lastIntent = res.intent || 'MEDICAL_SAFETY'
+        this.lastAction = res.action ?? this.lastAction
+        this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
+        this.emit()
+      }
+      const reply = res?.reply?.trim()
+      if (reply) {
+        this.pushTurn('routiq', reply)
+        this.emit()
+        if (this.ttsEnabled) {
+          this.setPhase('analyzing')
+          this.speakText(reply, { onComplete: finish })
+        } else {
+          finish()
+        }
+        return
+      }
+    } catch {
+      /* offline — the local pull-over advice was already spoken */
+    }
+    if (sess !== this.sessionSeq) return
+    finish()
   }
 
   private setPhase(p: SleepPhase) {
@@ -953,6 +1101,13 @@ export class ConversationManager {
       latencySeconds: Number(latency.toFixed(2)),
     })
 
+    // ── emergency requests interrupt ordinary processing immediately ──────
+    if (isEmergencyDisclosure(text)) {
+      this.handlingTurn = false
+      this.triggerEmergency(emergencyReply(this.language))
+      return
+    }
+
     // ── local sleepiness/dizziness: never wait for an LLM ────────────────
     const sleepTrigger = detectSleepDisclosure(text)
     if (sleepTrigger) {
@@ -1108,7 +1263,7 @@ export class ConversationManager {
         this.questionSource = res.source === 'scripted' ? 'scripted' : 'ai'
         this.emit()
         if (res.action?.type === 'emergency') {
-          this.deps.onEmergency()
+          this.triggerEmergency(res.reply || emergencyReply(this.language))
           return
         }
         if (res.action?.type === 'music_request') {
@@ -1134,13 +1289,15 @@ export class ConversationManager {
       this.lastAction = null
       this.emit()
       if (localIntent === 'EMERGENCY') {
-        this.deps.onEmergency()
+        this.triggerEmergency(emergencyReply(this.language))
         return
       }
       if (localIntent === 'MUSIC_REQUEST') {
         this.later(() => this.offerMusic(), 300)
         return
       }
+      const companionHistory = this.companionHistory()
+      const fatigueUnresolved = recentUnresolvedFatigue(companionHistory)
       if (localIntent === 'FATIGUE_DISCLOSURE') {
         reply = fatigueReply(fatigueSeverityClient(text))
         this.lastAction = {
@@ -1148,6 +1305,12 @@ export class ConversationManager {
           severity: fatigueSeverityClient(text) ?? 'tired',
         }
         this.emit()
+      } else if (localIntent === 'MEDICAL_SAFETY') {
+        reply = scriptedForIntent(localIntent, '')
+      } else if (localIntent === 'COMPANIONSHIP') {
+        reply = fatigueUnresolved
+          ? companionshipSafetyReminder(this.language)
+          : companionshipFallback(text, companionHistory, this.language)
       } else if (localIntent === 'DESTINATION_QUERY') {
         reply =
           destinationReplyFromContext(this.deps.roadContext()) ??
@@ -1155,8 +1318,19 @@ export class ConversationManager {
       } else if (localIntent !== 'GENERAL_CONVERSATION' && localIntent !== 'RESPONSE') {
         reply = scriptedForIntent(localIntent, '')
       } else {
-        reply = scripted
+        reply = fatigueUnresolved
+          ? companionshipSafetyReminder(this.language)
+          : scripted
       }
+    }
+    // Safety backstop: even if the backend/LLM answered, unresolved drowsiness
+    // must never be overridden by a fun fact or ordinary chat.
+    if (
+      reply &&
+      recentUnresolvedFatigue(this.companionHistory()) &&
+      (localIntent === 'COMPANIONSHIP' || localIntent === 'GENERAL_CONVERSATION')
+    ) {
+      reply = companionshipSafetyReminder(this.language)
     }
 
     if (reply && this.deps.isActive() && this.phase === 'quiet' && !this.speaking) {
@@ -1169,6 +1343,10 @@ export class ConversationManager {
   // --------------------------------------------- driver-initiated turns
   private async handleDriverInitiated(text: string) {
     if (!text || !text.trim() || this.handlingTurn) return
+    if (isEmergencyDisclosure(text)) {
+      this.triggerEmergency(emergencyReply(this.language))
+      return
+    }
     const trigger = detectSleepDisclosure(text)
     if (trigger) {
       this.handleLocalSleepDisclosure(text.trim(), trigger)
@@ -1258,21 +1436,41 @@ export class ConversationManager {
         return
       }
       if (action === 'emergency') {
-        // onEmergency() owns whatever comes next for this session.
-        this.deps.onEmergency()
+        this.triggerEmergency(res.reply || emergencyReply(this.language))
         return
       }
-      const reply = res.reply || scriptedForIntent(res.intent, 'I’m here.')
+      let reply = res.reply
+      if (!reply) {
+        const companionHistory = this.companionHistory()
+        if (res.intent === 'COMPANIONSHIP') {
+          reply = recentUnresolvedFatigue(companionHistory)
+            ? companionshipSafetyReminder(this.language)
+            : companionshipFallback(transcript, companionHistory, this.language)
+        } else {
+          reply = scriptedForIntent(res.intent, 'I’m here.')
+        }
+      }
       this.pushTurn('routiq', reply)
       this.emit()
       this.speakText(reply, { onComplete: returnToListening })
     } catch {
       if (sess !== this.sessionSeq || turn !== this.turnSeq || !this.deps.isActive()) return
-      const reply =
-        (intent === 'DESTINATION_QUERY'
+      if (intent === 'EMERGENCY') {
+        this.triggerEmergency(emergencyReply(this.language))
+        return
+      }
+      const companionHistory = this.companionHistory()
+      let reply =
+        intent === 'DESTINATION_QUERY'
           ? destinationReplyFromContext(this.deps.roadContext())
-          : null) ??
-        scriptedForIntent(intent, "I'm here. Ask me about the road ahead whenever you need.")
+          : null
+      if (!reply && intent === 'COMPANIONSHIP') {
+        reply = recentUnresolvedFatigue(companionHistory)
+          ? companionshipSafetyReminder(this.language)
+          : companionshipFallback(transcript, companionHistory, this.language)
+      }
+      reply =
+        reply ?? scriptedForIntent(intent, "I'm here. Ask me about the road ahead whenever you need.")
       this.pushTurn('routiq', reply)
       this.emit()
       this.speakText(reply, { onComplete: returnToListening })
@@ -1406,9 +1604,14 @@ export class ConversationManager {
   }
 
   // ----------------------------------------------------------- lifecycle
-  start(mode: 'live' | 'demo', notice?: string) {
+  start(mode: 'live' | 'demo', notice?: string, pendingText?: string) {
     if (this.deps.isActive()) return
     this.initialNotice = notice?.trim() || null
+    this.pendingMedicalText = pendingText?.trim() || null
+    this.pendingLanguagePrompt = Boolean(this.pendingMedicalText)
+    this.emergencyTriggered = false
+    this.emergencyHandedOff = false
+    this.lastJourneyRoute = null
     this.sessionSeq += 1
     this.turnSeq += 1
     this.lastTranscriptNorm = ''
@@ -1483,7 +1686,14 @@ export class ConversationManager {
         this.emit()
         this.speakText(noticeText, {
           onComplete: () => {
-            if (this.deps.isActive()) this.askLanguage()
+            if (!this.deps.isActive()) return
+            const pending = this.pendingMedicalText
+            this.pendingMedicalText = null
+            if (pending) {
+              void this.medicalSafetyFollowUp(pending)
+            } else {
+              this.askLanguage()
+            }
           },
         })
         return
@@ -1567,6 +1777,12 @@ export class ConversationManager {
     this.languagePromptActive = false
     this.languageAttempts = 0
     this.initialNotice = null
+    this.pendingMedicalText = null
+    this.pendingLanguagePrompt = false
+    this.emergencyTriggered = false
+    this.emergencyHandedOff = false
+    this.lastJourneyRoute = null
+    this.emit()
   }
 
   pause() {
@@ -1628,6 +1844,10 @@ export class ConversationManager {
     this.lastLatency = null
     this.lastIntent = ''
     this.lastAction = null
+    this.emergencyTriggered = false
+    this.emergencyHandedOff = false
+    this.pendingMedicalText = null
+    this.pendingLanguagePrompt = false
     this.musicConsent = 'idle'
     this.nextPromptAt = Date.now() + this.inactivityMs
     this.lastActivityAt = Date.now()

@@ -5,14 +5,19 @@ import { Dashboard } from "./pages/Dashboard";
 import { Emergency } from "./pages/Emergency";
 import { SleepDrive } from "./pages/SleepDrive";
 import { retainSharedLocation } from "./services/location/sharedLocation";
+import type { EmergencyActivationOptions } from "./hooks/useFatigue";
 
-function parseHash(): { page: Page; report: boolean } {
+function parseHash(): { page: Page; report: boolean; autoEmergency: boolean } {
   const raw = window.location.hash.replace(/^#\/?/, '')
   const [path, query] = raw.split('?')
   const page: Page = ['dashboard', 'sleep', 'emergency'].includes(path)
     ? (path as Page)
     : 'dashboard'
-  return { page, report: query?.includes('report=1') ?? false }
+  return {
+    page,
+    report: query?.includes('report=1') ?? false,
+    autoEmergency: query?.split('&').includes('auto=demo') ?? false,
+  }
 }
 
 function readDark(): boolean {
@@ -28,6 +33,7 @@ function readDark(): boolean {
 export default function App() {
   const [page, setPage] = useState<Page>(() => parseHash().page);
   const [reportOpen, setReportOpen] = useState(() => parseHash().report);
+  const [autoEmergency, setAutoEmergency] = useState(() => parseHash().autoEmergency);
   const [dark, setDark] = useState(readDark);
   const [memories, setMemories] = useState<MemoryFilter | null>(null);
   const [dockHidden, setDockHidden] = useState(false);
@@ -43,6 +49,7 @@ export default function App() {
     const onHash = () => {
       const next = parseHash();
       setPage(next.page);
+      setAutoEmergency(next.autoEmergency);
       if (next.report) setReportOpen(true);
     };
     window.addEventListener("hashchange", onHash);
@@ -72,7 +79,14 @@ export default function App() {
   const closeMemories = useCallback(() => setMemories(null), []);
 
   const goDashboard = useCallback(() => navigate("dashboard"), [navigate]);
-  const goEmergency = useCallback(() => navigate("emergency"), [navigate]);
+  const goEmergency = useCallback((opts?: EmergencyActivationOptions) => {
+    if (opts?.autoDemoCall) {
+      window.location.hash = "#/emergency?auto=demo";
+      setAutoEmergency(true);
+    } else {
+      navigate("emergency");
+    }
+  }, [navigate]);
   const nav = { onNavigate: navigate, onReportHazard: openReport, onOpenMemories: setMemories, dark, onToggleDark: toggleDark };
 
   return (
@@ -95,7 +109,7 @@ export default function App() {
         </>
       )}
       {page === "sleep" && <SleepDrive onGoDashboard={goDashboard} onGoEmergency={goEmergency} />}
-      {page === "emergency" && <Emergency onGoDashboard={goDashboard} dark={dark} />}
+      {page === "emergency" && <Emergency onGoDashboard={goDashboard} dark={dark} autoDemo={autoEmergency} />}
     </div>
   )
 }

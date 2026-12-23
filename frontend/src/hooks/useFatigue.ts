@@ -76,9 +76,19 @@ const INITIAL_MANAGER_STATE: ManagerState = {
   lastIntent: '',
   lastAction: null,
   journey: null,
+  journeyRoute: null,
 }
 
-export function useFatigue(onGoEmergency?: () => void) {
+export interface EmergencyActivationOptions {
+  /** Automatically open the clearly-labelled simulated 112 calling screen. */
+  autoDemoCall?: boolean
+  /** Spoken acknowledgement already given by Routiq. */
+  message?: string
+}
+
+export function useFatigue(
+  onGoEmergency?: (opts?: EmergencyActivationOptions) => void,
+) {
   const [mode, setMode] = useState<SleepMode>('live')
   const [driver, setDriver] = useState<DriverState>(EMPTY_DRIVER)
   const [listening, setListening] = useState(false)
@@ -221,7 +231,7 @@ export function useFatigue(onGoEmergency?: () => void) {
       transport: () => transportRef.current,
       onState: (s) => setManagerState(s),
       roadContext: () => roadContextRef.current,
-      onEmergency: () => onEmergencyRef.current?.(),
+      onEmergency: (opts) => onEmergencyRef.current?.(opts),
     })
   }
   const manager = managerRef.current
@@ -282,7 +292,7 @@ export function useFatigue(onGoEmergency?: () => void) {
 
   // ------------------------------------------------------- public surface
   const start = useCallback(
-    (m?: SleepMode, notice?: string) => {
+    (m?: SleepMode, notice?: string, pendingText?: string) => {
       // PillButton's onClick is typed `() => void`, but React passes the
       // MouseEvent through at runtime — so `onClick={f.start}` delivers the
       // event as the first argument. Treating that object as the mode sent
@@ -293,7 +303,7 @@ export function useFatigue(onGoEmergency?: () => void) {
       const useMode = (typeof m === 'string' ? m : modeRef.current) as SleepMode
       modeRef.current = useMode
       setMode(useMode)
-      manager.start(useMode, notice)
+      manager.start(useMode, notice, pendingText)
     },
     [manager],
   )
@@ -422,6 +432,7 @@ export function useFatigue(onGoEmergency?: () => void) {
     lastIntent: managerState.lastIntent,
     lastAction: managerState.lastAction,
     journey: managerState.journey,
+    journeyRoute: managerState.journeyRoute,
     setRoadContext,
     driverSays,
     announceSafety,
