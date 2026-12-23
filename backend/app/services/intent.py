@@ -6,7 +6,8 @@ FATIGUE_DISCLOSURE / EMERGENCY regardless of what a model proposes.
 
 Priority order (highest wins):
     EMERGENCY > MEDICAL_SAFETY > FATIGUE_DISCLOSURE > ROUTE_REQUEST > SAFETY_QUERY
-    > MUSIC_REQUEST > LANGUAGE_SWITCH > PLACE_SEARCH > COMPANIONSHIP > GENERAL_CONVERSATION
+    > MUSIC_REQUEST > LANGUAGE_SWITCH > START_NAVIGATION / ROUTE_PREVIEW / DEMO_DRIVE
+    > PLACE_SEARCH > COMPANIONSHIP > GENERAL_CONVERSATION
 
 Severe medical symptoms and explicit requests for emergency help are EMERGENCY.
 Dizziness or another non-severe medical concern is MEDICAL_SAFETY (hospital
@@ -21,6 +22,8 @@ model is unavailable.
 from __future__ import annotations
 
 import re
+
+from app.services.journey_command import JOURNEY_COMMANDS, journey_command
 
 # ── EMERGENCY ──────────────────────────────────────────────────────────────
 # Highest priority: crashes, severe medical symptoms and explicit requests to
@@ -482,7 +485,8 @@ def classify_intent(text: str) -> str:
     """Deterministic classification — the safety backstop. Priority order:
     EMERGENCY > MEDICAL_SAFETY > FATIGUE_DISCLOSURE > ROUTE_REQUEST >
     SAFETY_QUERY > MUSIC_REQUEST > LANGUAGE_SWITCH > RESUME_JOURNEY >
-    CANCEL_STOP > DESTINATION_CHANGE > PLACE_SELECTION > PLACE_SEARCH >
+    CANCEL_STOP > START_NAVIGATION / ROUTE_PREVIEW / DEMO_DRIVE >
+    DESTINATION_CHANGE > PLACE_SELECTION > PLACE_SEARCH >
     STOP_HERE > DESTINATION_QUERY > COMPANIONSHIP > GENERAL_CONVERSATION."""
     if not text or not text.strip():
         return "GENERAL_CONVERSATION"
@@ -526,6 +530,9 @@ def classify_intent(text: str) -> str:
 
 def is_place_search(text: str) -> bool:
     """True when the utterance asks for a live place/business discovery.
+    command = journey_command(t)
+    if command:
+        return command
 
     Checked independently of the safety priority so a fatigued driver who
     says "I'm tired, find me a coffee shop" keeps FATIGUE_DISCLOSURE as the
@@ -597,3 +604,4 @@ def merge_intent(model_intent: str | None, text: str) -> str:
     }:
         return model_intent
     return deterministic
+        *JOURNEY_COMMANDS,

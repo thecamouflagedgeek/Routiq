@@ -91,6 +91,7 @@ from app.services.elevenlabs import elevenlabs_service
 from app.services.http import Log
 from app.services.groq import groq_service
 from app.services.journey import JourneyService
+from app.services.journey_command import JOURNEY_COMMANDS, command_action, journey_reply
 from app.services.place_selection import (
     extract_named_destination,
     is_affirmative,
@@ -1590,6 +1591,13 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
 
     # Scripted fallbacks per intent (human, concise — never a robot).
     scripted = _scripted_for(intent, session, driver_text)
+    # Starting, previewing or simulating a journey happens on the phone.
+    if driver_text and intent in JOURNEY_COMMANDS:
+        return FatigueChatResponse(
+            reply=journey_reply(intent, language), source="scripted", intent=intent, language=language,
+            action=command_action(intent, driver_text), journey=journey_state,
+        )
+
     severity = fatigue_severity(driver_text) if driver_text else None
 
     if req.intent == "question":

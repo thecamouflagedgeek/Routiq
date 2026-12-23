@@ -96,7 +96,8 @@ You may be given:
 INTENT_PROMPT = """Classify the driver's most recent utterance into EXACTLY ONE of:
 EMERGENCY | MEDICAL_SAFETY | FATIGUE_DISCLOSURE | COMPANIONSHIP |
 SAFETY_QUERY | ROUTE_REQUEST | MUSIC_REQUEST | LANGUAGE_SWITCH |
-PLACE_SEARCH | GENERAL_CONVERSATION
+PLACE_SEARCH | START_NAVIGATION | ROUTE_PREVIEW | DEMO_DRIVE |
+GENERAL_CONVERSATION
 
 Rules:
 - EMERGENCY: crash, accident, severe medical symptom (chest pain, can't
@@ -112,6 +113,9 @@ Rules:
   "tell me something interesting", "let's talk about technology").
 - SAFETY_QUERY: asking about road/route safety, risk, hazards ahead.
 - ROUTE_REQUEST: asking for a safer/alternative route or rerouting.
+- START_NAVIGATION: asking to begin the journey or live navigation now.
+- ROUTE_PREVIEW: asking to see the route or journey before starting it.
+- DEMO_DRIVE: asking for the demo, simulated or practice drive.
 - MUSIC_REQUEST: asking to play music/songs/audio.
 - LANGUAGE_SWITCH: asking to change the conversation language.
 - PLACE_SEARCH: asking to find a business or place such as a coffee shop,
@@ -345,6 +349,9 @@ class GroqConversationService:
                     "MUSIC_REQUEST",
                     "LANGUAGE_SWITCH",
                     "PLACE_SEARCH",
+                    "START_NAVIGATION",
+                    "ROUTE_PREVIEW",
+                    "DEMO_DRIVE",
                     "GENERAL_CONVERSATION",
                 }:
                     return intent
