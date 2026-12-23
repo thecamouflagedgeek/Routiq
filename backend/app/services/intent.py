@@ -85,6 +85,7 @@ MEDICAL_SAFETY_PATTERNS = [
 
 # ── COMPANIONSHIP (talk more / facts / stories / questions / topics) ──────
 COMPANIONSHIP_PATTERNS = [
+    r"\b(?:keep|continue)\s+(?:talking|chatting)\b",
     r"\b(?:talk|chat)\b.*\b(?:to me|with me|more|a bit|a little|something|anything)\b",
     r"\b(?:tell|share|give)\b.*\b(?:something|anything|some|a|fun)\b.*\b(?:interesting|fact|facts|story|stories|trivia|joke)\b",
     r"\b(?:tell|share|give)\b.*\b(?:a\s+)?(?:short\s+)?(?:story|tale|kahani)\b",
@@ -98,6 +99,18 @@ COMPANIONSHIP_PATTERNS = [
     r"\b(?:know|share)\s+(?:any\s+)?fun\s+facts?\b",
     r"\b(?:tell|say|share|give)\s+(?:me\s+)?(?:another|one more|more)\b",
     r"\b(?:tell me more|what else|anything else|another one|keep going)\b",
+]
+
+# "Keep talking while I find somewhere to stop" asks for company, not a search.
+TALK_WHILE_PATTERNS = [
+    r"\b(?:talk|talking|chat|chatting|stay with me|keep me company)\b.*\b(?:while|until|till)\b",
+]
+
+# "How far is the nearest safe place to stop?" is a search, not a road-safety question.
+STOP_PLACE_PATTERNS = [
+    r"\b(?:where|how far|nearest|closest|next|find|any|is there)\b.*\b(?:place|places|somewhere|spot|point|area)\s+(?:to|for|where i can)\s+(?:safely\s+)?(?:stop|stopping|park|parking|pull over|rest)\b",
+    r"\b(?:where|how far|nearest|closest|next|find|any|is there)\b.*\b(?:stopping|resting|parking)\s+(?:point|place|spot|area)\b",
+    r"\bwhere\b.*\b(?:can|should|could)\s+(?:i|we)\s+(?:safely\s+)?(?:stop|park|pull over)\b",
 ]
 
 # ── FATIGUE_DISCLOSURE ────────────────────────────────────────────────────
@@ -501,6 +514,10 @@ def classify_intent(text: str) -> str:
         return "EMERGENCY"
     if _guarded_match(FATIGUE_PATTERNS, t):
         return "FATIGUE_DISCLOSURE"
+    if _any(TALK_WHILE_PATTERNS, t):
+        return "COMPANIONSHIP"
+    if _any(STOP_PLACE_PATTERNS, t):
+        return "PLACE_SEARCH"
     if _any(ROUTE_PATTERNS, t):
         return "ROUTE_REQUEST"
     if _any(SAFETY_PATTERNS, t):
@@ -540,7 +557,7 @@ def is_place_search(text: str) -> bool:
     """
     if not text or not text.strip():
         return False
-    return _any(PLACE_PATTERNS, text.strip())
+    return _any(PLACE_PATTERNS, text.strip()) or _any(STOP_PLACE_PATTERNS, text.strip())
 
 
 def is_place_selection(text: str) -> bool:

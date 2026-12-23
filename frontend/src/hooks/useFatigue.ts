@@ -311,7 +311,7 @@ export function useFatigue(
     [manager],
   )
 
-  const disclosed = useCallback((reason: 'sleepy' | 'unwell') => manager.disclosed(reason), [manager])
+  const disclosed = useCallback((reason: 'sleepy' | 'unwell', severe = false) => manager.disclosed(reason, severe), [manager])
   const announceSafety = useCallback((text: string) => manager.announceSafety(text), [manager])
 
   const stop = useCallback(() => {

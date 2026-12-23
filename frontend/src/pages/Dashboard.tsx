@@ -56,6 +56,7 @@ import { hazardsAnswer, localCommand, timeAnswer } from "../lib/assistCommands";
 import { parseJourneyCommand } from "../lib/journeyCommand";
 import { createJourneyVoice, type JourneyActions } from "../lib/journeyVoice";
 import { savedPlace } from "../lib/savedPlace";
+import { supportRequest, withYou } from "../lib/supportTalk";
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
 import { emergencyReply } from "../services/conversation/phrases";
 import { dangerWarning, riskyRoad } from "../lib/dangerTalk";
@@ -682,6 +683,11 @@ export function Dashboard({
   /** Start Sleep Drive in the current screen, without a button, confirmation or page change. */
   const startSleepByVoice = useCallback((trigger: SleepTrigger, text?: string) => {
     const notice = sleepTriggerNotice(trigger, prefs.language || "en-IN");
+    // "I'm sleepy, can you talk to me?" gets a yes before the advice.
+    const spoken = trigger.kind === "sleepy" && text && supportRequest(text)
+      ? `${withYou(prefs.language || "en-IN")} ${notice}` : notice;
+    const reason = trigger.kind === "dizzy" ? "unwell" : "sleepy";
+    const severe = trigger.kind === "sleepy" && trigger.severity === "severe";
     setSleepNotice(notice);
     setSleepOn(true);
     voiceDiag("sleep_drive:voice_activated", {
@@ -693,15 +699,16 @@ export function Dashboard({
     if (fatiguePhase === "idle") {
       // Dizziness: after the pull-over advice, the manager asks the backend
       // for verified nearby hospitals using the latest valid GPS position.
-      startFatigue("live", notice, trigger.kind === "dizzy" ? text : undefined);
+      startFatigue("live", spoken, trigger.kind === "dizzy" ? text : undefined);
+      if (severe) disclosed(reason, true);
     } else if (fatiguePhase === "paused") {
       resumeFatigue();
-      disclosed(trigger.kind === "dizzy" ? "unwell" : "sleepy");
-      announceSafety(notice);
+      disclosed(reason, severe);
+      announceSafety(spoken);
     } else {
       // Already listening: do not restart the mode, only give the advice.
-      disclosed(trigger.kind === "dizzy" ? "unwell" : "sleepy");
-      announceSafety(notice);
+      disclosed(reason, severe);
+      announceSafety(spoken);
     }
   }, [fatiguePhase, prefs.language, startFatigue, resumeFatigue, announceSafety, disclosed]);
 

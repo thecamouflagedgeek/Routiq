@@ -113,6 +113,7 @@ import {
 } from '../../lib/checkInTalk'
 import { listeningReply, offReply, wantsSleepDriveOff } from '../../lib/driveTalk.ts'
 import { parseJourneyCommand } from '../../lib/journeyCommand.ts'
+import { supportReply, supportRequest, supportWhileAwaitingStop, withYou, type SupportRequest } from '../../lib/supportTalk.ts'
 import { withoutName } from '../../lib/wakePhrase.ts'
 import type { LatencyResult, ManagerState, MusicConsent, QuestionSource, SleepPhase } from './types'
 import type {
@@ -213,6 +214,10 @@ export class ConversationManager {
   /** Dizziness disclosure waiting for the backend hospital search after start. */
   private pendingMedicalText: string | null = null
   /** Mandatory dizziness gate: open only after an EXPLICIT safe-stop confirmation. */
+  /** Replies given to a driver who still had to stop. */
+  private supportSaid = 0
+  /** Said they can hardly stay awake: from then on, only stopping. */
+  private fightingSleep = false
   private medicalSafetyAwaiting = false
   private pendingLanguagePrompt = false
   private arrivalPollInterval: number | null = null
@@ -357,7 +362,8 @@ export class ConversationManager {
   }
 
   /** The driver said, here or elsewhere in the app, that they are sleepy or unwell. */
-  disclosed(reason: 'sleepy' | 'unwell') {
+  disclosed(reason: 'sleepy' | 'unwell', severe = false) {
+    if (severe) this.fightingSleep = true
     this.attention.disclosedAs(reason, Date.now())
     // More important than the opening question about language, which would hold up every warning.
     this.languagePromptActive = false
@@ -616,9 +622,11 @@ export class ConversationManager {
    * For dizziness, the backend is then asked for verified nearby hospitals.
    */
   private handleLocalSleepDisclosure(text: string, trigger: SleepTrigger) {
-    this.disclosed(trigger.kind === 'dizzy' ? 'unwell' : 'sleepy')
+    this.disclosed(trigger.kind === 'dizzy' ? 'unwell' : 'sleepy', trigger.kind === 'sleepy' && trigger.severity === 'severe')
     const notice = sleepDisclosureReply(trigger, this.language)
-    const reply = this.attention.stop ? `${notice} ${stopLine(this.language, this.attention.stop, this.cfg.stopNearM)}` : notice
+    // Asked for company in the same breath: say yes, then the advice.
+    const company = trigger.kind === 'sleepy' && supportRequest(text) ? `${withYou(this.language)} ` : ''
+    const reply = `${company}${this.attention.stop ? `${notice} ${stopLine(this.language, this.attention.stop, this.cfg.stopNearM)}` : notice}`
     const isDizzy = trigger.kind === 'dizzy'
     const severity = isDizzy ? 'severe' : trigger.severity
     this.lastIntent = isDizzy ? 'MEDICAL_SAFETY' : 'FATIGUE_DISCLOSURE'
@@ -747,10 +755,42 @@ export class ConversationManager {
     )
   }
 
+  /** Warned, sleepy or unwell, and not stopped yet. */
+  private mustStop(): boolean {
+    return !this.attention.stopped && (this.medicalSafetyGateActive() || this.attention.level() === 'WARNING')
+  }
+
+  /** Brief company on the way to a stop. Changes no state: the warning, the gate and the route stay. */
+  private keepCompany(text: string, ask: SupportRequest) {
+    const gate = this.medicalSafetyGateActive()
+    const situation = {
+      language: this.language,
+      stop: this.attention.stop,
+      nearM: this.cfg.stopNearM,
+      severe: this.fightingSleep,
+      history: this.companionHistory(),
+      said: this.supportSaid++,
+    }
+    const reply = gate ? supportWhileAwaitingStop(ask, situation) : supportReply(ask, situation)
+    this.handlingTurn = false
+    this.languagePromptActive = false
+    this.transcript = text
+    if (!gate) {
+      this.lastIntent = ask === 'stop' ? 'PLACE_SEARCH' : 'COMPANIONSHIP'
+      this.lastAction = null
+    }
+    this.pushTurn('driver', text, this.lastIntent)
+    this.deps
+      .emitEvent({ event_type: 'response_received', transcript: text, language: this.language, intent: this.lastIntent })
+      .catch(() => {})
+    this.sayThenListen(reply, true)
+  }
+
   /** Block an unrelated turn while the dizziness safety gate is closed. */
   private respondMedicalSafetyGate(text: string) {
     if (!this.deps.isActive()) return
     this.medicalSafetyAwaiting = true
+    const ask = supportRequest(text)
     const reply = awaitingSafeStopReminder(this.language)
     this.transcript = text
     this.lastIntent = 'MEDICAL_SAFETY'
@@ -762,6 +802,10 @@ export class ConversationManager {
       safe_stop_confirmed: false,
       navigation_unlocked: false,
       requires_safe_stop_confirmation: true,
+    }
+    if (ask) {
+      this.keepCompany(text, ask)
+      return
     }
     this.pushTurn('driver', text, 'MEDICAL_SAFETY')
     this.pushTurn('routiq', reply)
@@ -778,6 +822,7 @@ export class ConversationManager {
   private async handleSafeStopConfirmation(text: string) {
     if (!this.deps.isActive()) return
     this.attention.hasStopped(Date.now())
+    this.fightingSleep = false
     this.judged()
     this.transcript = text
     this.lastIntent = 'MEDICAL_SAFETY'
@@ -1579,6 +1624,7 @@ export class ConversationManager {
     if (this.attention.level() === 'WARNING' && isSafeStopConfirmation(text)) {
       this.handlingTurn = false
       this.attention.hasStopped(Date.now())
+      this.fightingSleep = false
       this.judged()
       this.pushTurn('driver', text)
       this.deps.emitEvent({ event_type: 'response_received', transcript: text, language: this.language }).catch(() => {})
@@ -1590,6 +1636,14 @@ export class ConversationManager {
     const said = classifyIntentClient(text)
     if (said === 'FATIGUE_DISCLOSURE') this.disclosed('sleepy')
     else if (said === 'MEDICAL_SAFETY') this.disclosed('unwell')
+
+    // ── company, or where to stop, for a driver who still has to stop ──────
+    // With no stops on record the server can still search around the driver.
+    const support = supportRequest(text)
+    if (support && (support === 'stop' ? this.attention.stop !== undefined : this.mustStop())) {
+      this.keepCompany(text, support)
+      return
+    }
 
     // ── a request to be answered in another language ────────────────────────
     const wanted = this.languagePromptActive ? null : languageRequest(text)
@@ -2170,6 +2224,8 @@ export class ConversationManager {
     this.lastAction = null
     this.languagePromptActive = false
     this.languageAttempts = 0
+    this.supportSaid = 0
+    this.fightingSleep = false
     this.setPhase('starting')
     this.startCooldownLoop()
     this.startCheckInScheduler()
@@ -2204,7 +2260,9 @@ export class ConversationManager {
 
     this.later(() => {
       if (!this.deps.isActive()) return
-      const noticeText = this.initialNotice
+      const stop = this.pendingMedicalText ? null : this.attention.stop
+      const noticeText = this.initialNotice && stop
+        ? `${this.initialNotice} ${stopLine(this.language, stop, this.cfg.stopNearM)}` : this.initialNotice
       this.initialNotice = null
       if (noticeText) {
         // Voice activation: tell the driver to pull over first, then continue

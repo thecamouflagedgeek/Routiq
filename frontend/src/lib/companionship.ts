@@ -155,11 +155,20 @@ export function recentUnresolvedFatigue(history: CompanionHistoryItem[]): boolea
   return unresolved
 }
 
+/** One short fact not heard yet in this conversation, with no question after it. */
+export function shortFact(history: CompanionHistoryItem[], language: string = 'en-IN'): string {
+  const hi = language.toLowerCase().startsWith('hi')
+  const heard = recentTexts(history).join(' ').toLowerCase()
+  const lines = FACTS.map((f) => (hi ? f.hi.replace(/^क्या आप जानते हैं कि /, '').replace(/\?/g, '।') : f.en.replace(/^did you know that /, '').replace(/\?/g, '.')))
+  const line = lines.find((l) => !heard.includes(l.slice(0, 40).toLowerCase())) ?? lines[history.length % lines.length]
+  return line[0].toUpperCase() + line.slice(1)
+}
+
 export function companionshipSafetyReminder(language: string = 'en-IN'): string {
   if (language.toLowerCase().startsWith('hi')) {
-    return 'मैं यहाँ हूँ, लेकिन आपको नींद या चक्कर महसूस हो रहा है तो पहले सुरक्षित जगह पर गाड़ी रोककर आराम करें। बातचीत, कहानियाँ, संगीत, कॉफी या पानी नींद में गाड़ी चलाने को सुरक्षित नहीं बनाते। सुरक्षित रुकने के बाद हम बात कर सकते हैं।';
+    return 'मैं आपके साथ हूँ। पहले सुरक्षित जगह पर गाड़ी रोककर आराम करें। बातचीत, संगीत, कॉफी या पानी नींद में गाड़ी चलाने को सुरक्षित नहीं बनाते।';
   }
-  return "I'm here with you, but if you're feeling drowsy or unwell, please pull over somewhere safe first and rest. Conversation, stories, music, coffee or water do not make driving while drowsy safe. Once you're safely stopped, we can keep talking.";
+  return "I'm here with you. Please pull over somewhere safe first and rest. Conversation, music, coffee or water do not make driving while drowsy safe.";
 }
 
 function pickIndex(poolSize: number, seed: number): number {

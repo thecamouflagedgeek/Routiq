@@ -105,7 +105,8 @@ from app.services.place_selection import (
 from app.services.assistant_search import place_query_text, run_assistant_search
 from app.services.companion import (
     companionship_fallback,
-    companionship_safety_reminder,
+    supportive_opening,
+    supportive_reply,
     recent_unresolved_fatigue,
 )
 from app.services.medical_safety import (
@@ -860,10 +861,14 @@ def _medical_safety_repeat_instruction(
 
 
 def _medical_safety_gate_response(
-    language: str, journey_state: JourneyState
+    language: str, journey_state: JourneyState, driver_text: str = "", history: list | None = None
 ) -> FatigueChatResponse:
     """Block unrelated conversational turns and place searches while the driver
     has not confirmed they are safely stopped."""
+    reply = awaiting_safe_stop_reminder(language)
+    if is_companionship_request(driver_text):
+        # Company is welcome while they stop; it opens nothing and confirms nothing.
+        reply = f"{supportive_opening(driver_text, history, language)} {reply}"
     action = _medical_safety_action(
         journey_state,
         navigation_unlocked=False,
@@ -872,7 +877,7 @@ def _medical_safety_gate_response(
         hospitals=[h.model_dump() for h in journey_state.medical_safety_hospitals],
     )
     return FatigueChatResponse(
-        reply=awaiting_safe_stop_reminder(language),
+        reply=reply,
         source="scripted",
         intent="MEDICAL_SAFETY",
         language=language,
@@ -1383,7 +1388,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             if intent == "MEDICAL_SAFETY" or is_medical_safety(driver_text):
                 return _medical_safety_repeat_instruction(language, journey_state)
             # Unrelated conversation, place search or navigation cannot bypass the gate.
-            return _medical_safety_gate_response(language, journey_state)
+            return _medical_safety_gate_response(language, journey_state, driver_text, req.messages)
         if driver_text and intent == "MEDICAL_SAFETY":
             return await _medical_safety_chat(
                 req, intent, language, driver_text, journey_state, current
@@ -1628,7 +1633,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             # Engaging companionship: LLM first, deterministic facts/stories
             # when unavailable. Recent unresolved drowsiness always wins.
             if recent_unresolved_fatigue(history):
-                reply = companionship_safety_reminder(language)
+                reply = supportive_reply(driver_text, history, language)
                 source = "scripted"
             else:
                 reply = await groq_service.generate_response(
@@ -1644,7 +1649,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
             reply = reply or scripted
         # Never let ordinary chat override an earlier unresolved drowsiness.
         if intent == "GENERAL_CONVERSATION" and recent_unresolved_fatigue(history):
-            reply = companionship_safety_reminder(language)
+            reply = supportive_reply(driver_text, history, language)
             source = "scripted"
     else:
         reply, source = None, "scripted"

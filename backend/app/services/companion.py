@@ -56,15 +56,49 @@ def recent_unresolved_fatigue(history: list[dict[str, Any]] | None) -> bool:
 def companionship_safety_reminder(language: str | None = None) -> str:
     if _hi(language):
         return (
-            "इससे पहले कि हम बात करें: कृपया सुरक्षित जगह पर गाड़ी रोकें और आराम करें। "
-            "बातचीत, कहानियाँ या संगीत नींद में गाड़ी चलाने को सुरक्षित नहीं बनाते। "
-            "एक बार सुरक्षित रूप से रुक जाने पर मैं बात करता रहूँगा।"
+            "कृपया पहली सुरक्षित जगह पर गाड़ी रोकें और आराम करें। "
+            "बातचीत, संगीत या कॉफ़ी नींद में गाड़ी चलाने को सुरक्षित नहीं बनाते।"
         )
     return (
-        "Before we chat: please pull over safely and rest. "
-        "Conversation, stories, music, coffee or water do not make driving while sleepy safe. "
-        "Once you are safely stopped or waiting for help, I am glad to keep you company."
+        "Please pull over safely and rest at the first safe place. "
+        "Talking, music, coffee or water do not make driving while sleepy safe."
     )
+
+
+_TALK_RE = re.compile(r"\b(?:talk|talking|chat|company|with me)\b|बात", re.I)
+_FACT_RE = re.compile(r"\b(?:facts?|stor(?:y|ies)|trivia|interesting|something|another|more)\b|रोचक|कहानी|तथ्य", re.I)
+_NERVOUS_RE = re.compile(r"\b(?:nervous|scared|anxious|worried|afraid|stressed|panick\w*)\b|डर|घबरा", re.I)
+_SEVERE_RE = re.compile(
+    r"\b(?:falling asleep|fall asleep|nodding off)\b"
+    r"|\b(?:can'?t|cannot|struggling to)\s+(?:keep|hold|stay)\s+(?:my\s+)?(?:eyes open|awake)\b", re.I)
+
+
+def supportive_opening(
+    text: str, history: list[dict[str, Any]] | None = None, language: str | None = None
+) -> str:
+    """A few calm words for a driver who still has to stop: company, one short
+    fact or reassurance. Never a question, a game or a reason to drive on."""
+    hi = _hi(language)
+    drowsy = [str(m.get("content") or "") for m in (history or [])[-8:]
+              if str(m.get("role") or "").lower() in ("user", "driver")]
+    if any(_SEVERE_RE.search(said) for said in drowsy):
+        return "मैं आपके साथ हूँ।" if hi else "I'm here with you."
+    if _NERVOUS_RE.search(text or ""):
+        return ("घबराना स्वाभाविक है। मैं आपके साथ हूँ, कोई जल्दी नहीं है।" if hi
+                else "That's understandable. I'm here with you, and there's no rush.")
+    if _FACT_RE.search(text or "") and not (_TALK_RE.search(text or "")):
+        facts = _FACTS_HI if hi else _FACTS_EN
+        seed = sum(1 for m in history or [] if str(m.get("role") or "").lower() in ("assistant", "routiq"))
+        fact = _pick(facts.get(_topic_of(text) or "general") or facts["general"], history, seed)
+        return f"ज़रूर। {fact}" if hi else f"Of course. {fact}"
+    return "ज़रूर, मैं आपके साथ हूँ।" if hi else "Of course. I'm here with you."
+
+
+def supportive_reply(
+    text: str, history: list[dict[str, Any]] | None = None, language: str | None = None
+) -> str:
+    """Company while a sleepy driver looks for a place to stop. Stopping stays the advice."""
+    return f"{supportive_opening(text, history, language)} {companionship_safety_reminder(language)}"
 
 
 # ---------------------------------------------------------------------------

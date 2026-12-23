@@ -20,6 +20,7 @@ import {
 } from '../../lib/voiceVocabulary.ts'
 import { companionshipFallback } from '../../lib/companionship.ts'
 import { parseJourneyCommand } from '../../lib/journeyCommand.ts'
+import { supportRequest } from '../../lib/supportTalk.ts'
 
 export const INTRO =
   "Hi, I'm Routiq, your driving companion. I'll check in with you from time to time during the drive. If you start feeling tired, just tell me."
@@ -424,6 +425,7 @@ export function isCompanionshipRequestClient(text: string): boolean {
   const t = (text || '').trim()
   if (!t) return false
   return [
+    /\b(?:keep|continue)\s+(?:talking|chatting)\b/i,
     /\b(?:talk|chat)\b.*\b(?:to me|with me|more|a bit|a little|something|anything)\b/i,
     /\b(?:tell|share|give)\b.*\b(?:something|anything|some|a|fun)\b.*\b(?:interesting|facts?|stor(?:y|ies)|trivia|joke)\b/i,
     /\b(?:tell|share|give)\b.*\b(?:a\s+)?(?:short\s+)?(?:story|tale|kahani)\b/i,
@@ -465,6 +467,10 @@ export function classifyIntentClient(text: string): string {
   if (guardedPatternMatch([FATIGUE_RE], t)) {
     return 'FATIGUE_DISCLOSURE'
   }
+  // "Keep talking while I find somewhere to stop" asks for company, not a search.
+  if (/\b(?:talk|talking|chat|chatting|stay with me|keep me company)\b.*\b(?:while|until|till)\b/.test(t)) return 'COMPANIONSHIP'
+  // "How far is the nearest safe place to stop?" is a search, not a road-safety question.
+  if (supportRequest(t) === 'stop') return 'PLACE_SEARCH'
   if (/\b(safer|alternative|different|another|better)\b.*\broute\b/.test(t) || /\breroute\b/.test(t) || /\b(change|switch)\b.*\broute\b/.test(t) || /\broute\b.*\b(change|switch)\b/.test(t) || /\bavoid\b.*\b(road|route|area|traffic)\b/.test(t) || /\b(doosra|dusra|safer)\b.*\b(rasta|road)\b/.test(t)) {
     return 'ROUTE_REQUEST'
   }

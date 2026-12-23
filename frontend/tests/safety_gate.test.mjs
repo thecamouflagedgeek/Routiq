@@ -528,15 +528,6 @@ test('ordinary fatigue, companionship and navigation remain unaffected without d
   const { manager, getState, emergencyCalls } = makeManager(transport)
   await reachQuiet(transport, manager)
 
-  // Ordinary sleepiness keeps the existing fatigue flow, not the dizziness gate.
-  transport.emitSpeech({ kind: 'result', finalText: "I'm feeling sleepy" })
-  await delay(30)
-  assert.equal(getState().lastIntent, 'FATIGUE_DISCLOSURE')
-  assert.equal(getState().lastAction?.type, 'fatigue_check')
-  assert.equal(getState().journey, null)
-  transport._pendingOnEnd?.()
-  await delay(30)
-
   let chatCalls = 0
   api.fatigueChat = async () => {
     chatCalls += 1
@@ -551,6 +542,25 @@ test('ordinary fatigue, companionship and navigation remain unaffected without d
   assert.equal(getState().lastIntent, 'COMPANIONSHIP')
   assert.equal(getState().lastAction, null)
   assert.match(getState().history.filter((h) => h.role === 'routiq').at(-1).text, /interesting/i)
+  transport._pendingOnEnd?.()
+  await delay(30)
+
+  // Ordinary sleepiness keeps the existing fatigue flow, not the dizziness gate.
+  transport.emitSpeech({ kind: 'result', finalText: "I'm feeling sleepy" })
+  await delay(30)
+  assert.equal(getState().lastIntent, 'FATIGUE_DISCLOSURE')
+  assert.equal(getState().lastAction?.type, 'fatigue_check')
+  assert.equal(getState().journey, null)
+  transport._pendingOnEnd?.()
+  await delay(30)
+
+  // Until they stop, company is brief, on the phone, and ends with stopping.
+  transport.emitSpeech({ kind: 'result', finalText: 'Tell me something interesting.' })
+  await delay(30)
+  assert.equal(chatCalls, 1, 'not handed to the AI while the driver should be stopping')
+  assert.equal(getState().lastIntent, 'COMPANIONSHIP')
+  assert.equal(getState().lastAction, null)
+  assert.match(getState().history.filter((h) => h.role === 'routiq').at(-1).text, /^Of course\. .*stop/i)
   assert.equal(getState().journeyRoute, null)
   assert.equal(emergencyCalls.length, 0)
   transport._pendingOnEnd?.()
