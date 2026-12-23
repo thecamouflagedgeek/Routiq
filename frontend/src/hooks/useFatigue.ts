@@ -7,18 +7,21 @@
  * into React for the UI. The fatigue engine itself is untouched.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { DEFAULT_THRESHOLDS } from '../config'
 import { api } from '../services/api'
 import { classifyRecognitionError, createAudioTransport } from '../services/audio/transport'
 import type { AudioTransport } from '../services/audio/transport'
 import { ConversationManager } from '../services/conversation/manager'
 import type { LatencyResult, ManagerState, SleepPhase } from '../services/conversation/types'
-import { applyEvent, createEngineState, nextPrompt, toDriverState } from '../services/fatigue/engine'
-import type { EngineState } from '../services/fatigue/engine'
+import { nextTopic } from '../lib/driveTalk'
+import type { TalkLanguage } from '../lib/talkLanguage'
+import { preferences, setPreference, usePreferences } from '../services/preferences'
+import { checkInQuestion } from '../lib/checkInTalk'
+import { Attention, type StopAhead } from '../services/fatigue/attention'
+import { DriveClock, type DriveReading } from '../services/fatigue/driveClock'
+import { SLEEP_DRIVE } from '../config/sleepDrive'
 import type {
   DriverState,
   FatigueEventType,
-  FatigueThresholds,
   RoadContext,
 } from '../types'
 
@@ -79,6 +82,27 @@ const INITIAL_MANAGER_STATE: ManagerState = {
   journeyRoute: null,
 }
 
+export type LocalAnswer = (text: string, language: string) => Promise<string> | null
+
+const CLOCK_KEY = 'routiq.driveClock'
+
+/** Driving time so far, so that a reload does not hide a long drive. */
+function savedClock(): DriveClock {
+  const clock = new DriveClock(SLEEP_DRIVE)
+  try {
+    clock.restore(JSON.parse(localStorage.getItem(CLOCK_KEY) ?? 'null'))
+  } catch {
+    /* start from zero */
+  }
+  return clock
+}
+
+export interface DriveSituation extends DriveReading {
+  /** Seconds to the next turn or merge. */
+  turnInS?: number | null
+  stop?: StopAhead
+}
+
 export interface EmergencyActivationOptions {
   /** Automatically open the clearly-labelled simulated 112 calling screen. */
   autoDemoCall?: boolean
@@ -88,6 +112,8 @@ export interface EmergencyActivationOptions {
 
 export function useFatigue(
   onGoEmergency?: (opts?: EmergencyActivationOptions) => void,
+  /** The driver asked, out loud, for Sleep Drive to be switched off. */
+  onSwitchOff?: () => void,
 ) {
   const [mode, setMode] = useState<SleepMode>('live')
   const [driver, setDriver] = useState<DriverState>(EMPTY_DRIVER)
@@ -96,15 +122,6 @@ export function useFatigue(
   const [sttSource, setSttSource] = useState<'browser' | 'sarvam' | 'none'>('none')
   const [audioError, setAudioError] = useState<string | null>(null)
   const [audioSupported, setAudioSupported] = useState(true)
-  const [thresholds, setThresholds] = useState<FatigueThresholds>(() => {
-    try {
-      const saved = localStorage.getItem('roadsafe.thresholds')
-      if (saved) return { ...DEFAULT_THRESHOLDS, ...JSON.parse(saved) }
-    } catch {
-      /* noop */
-    }
-    return DEFAULT_THRESHOLDS
-  })
   const [ttsEnabled, setTtsEnabled] = useState(true)
   const [aiEnabled, setAiEnabled] = useState(() => {
     try {
@@ -119,15 +136,18 @@ export function useFatigue(
   const activeRef = useRef(false)
   const sessionIdRef = useRef('')
   const sessionStartRef = useRef<number | null>(null)
-  const thresholdsRef = useRef(thresholds)
   const transportRef = useRef<AudioTransport | null>(null)
-  const localEngineRef = useRef<EngineState>(createEngineState())
+  const attentionRef = useRef<Attention | null>(null)
+  if (!attentionRef.current) attentionRef.current = new Attention(SLEEP_DRIVE, savedClock())
+  const attention = attentionRef.current
   const driverRef = useRef<DriverState>(EMPTY_DRIVER)
   const roadContextRef = useRef<RoadContext | null>(null)
   const managerRef = useRef<ConversationManager | null>(null)
   const modeRef = useRef<'live' | 'demo'>('live')
   const deafUntilRef = useRef(0)
-  const wakeRef = useRef<((text: string) => boolean) | null>(null)
+  const localAnswerRef = useRef<LocalAnswer | null>(null)
+  const onOffRef = useRef(onSwitchOff)
+  useEffect(() => { onOffRef.current = onSwitchOff })
   const onEmergencyRef = useRef(onGoEmergency)
   onEmergencyRef.current = onGoEmergency
 
@@ -163,38 +183,22 @@ export function useFatigue(
       intent?: string | null
       simulated?: boolean
     }): Promise<DriverState> => {
-      // Demo mode simulates a healthy audio path: the host's real microphone
-      // state is environmental noise, so mic/ASR failures never reach the
-      // engine — otherwise a blocked host mic would derail the demo arc.
-      const isMicFailure =
-        ev.event_type === 'microphone_error' ||
-        ev.event_type === 'audio_failure' ||
-        ev.event_type === 'asr_error'
-      if (modeRef.current === 'demo' && isMicFailure) {
-        return toDriverState(
-          localEngineRef.current,
-          sessionIdRef.current || 'local',
-          'demo',
-          null,
-        )
-      }
-      // Always advance the local engine as a continuously-synced shadow: it
-      // powers scripted prompt selection and offline fallback.
-      localEngineRef.current = applyEvent(localEngineRef.current, ev, thresholdsRef.current)
+      // The phone judges; the server only keeps a record and is never waited for.
       const sid = sessionIdRef.current
-      if (sid) {
-        try {
-          return await api.fatigueEvent({ session_id: sid, ...ev })
-        } catch {
-          /* backend unavailable — use the local shadow */
-        }
+      const now = driverRef.current
+      if (sid && modeRef.current === 'live') {
+        void api.fatigueEvent({
+          session_id: sid,
+          ...ev,
+          assessed: {
+            state: now.state,
+            fatigue_risk: now.fatigue_risk,
+            engagement: now.engagement,
+            confidence: now.confidence,
+          },
+        }).catch(() => {})
       }
-      return toDriverState(
-        localEngineRef.current,
-        sid || 'local',
-        modeRef.current,
-        null,
-      )
+      return now
     },
     [],
   )
@@ -205,13 +209,17 @@ export function useFatigue(
   if (!managerRef.current) {
     managerRef.current = new ConversationManager({
       emitEvent,
-      thresholds: () => thresholdsRef.current,
+      attention,
       getDriver: () => driverRef.current,
       applyDriver: (d) => {
         driverRef.current = d
         setDriver(d)
       },
-      scriptedNextPrompt: () => nextPrompt(localEngineRef.current),
+      // Friendly talk between check-ins; a tiring driver is asked how they are instead.
+      scriptedNextPrompt: (language, asked) =>
+        (driverRef.current.state === 'NORMAL' ? nextTopic(language, asked) : null) ?? checkInQuestion(language, asked),
+      localAnswer: (text, language) => localAnswerRef.current?.(text, language) ?? null,
+      onSwitchOff: () => { if (onOffRef.current) onOffRef.current(); else managerRef.current?.stop() },
       mode: () => modeRef.current,
       setMode: (m) => {
         modeRef.current = m
@@ -260,11 +268,6 @@ export function useFatigue(
         manager.onSpeechEvent({ kind: 'result', finalText: '' })
         return
       }
-      // "Hey Routiq" is for the assistant, not an answer to a check-in.
-      if (e.finalText && wakeRef.current?.(e.finalText)) {
-        manager.onSpeechEvent({ kind: 'result', finalText: '' })
-        return
-      }
       manager.onSpeechEvent({
         kind: e.kind,
         finalText: e.finalText,
@@ -292,7 +295,7 @@ export function useFatigue(
 
   // ------------------------------------------------------- public surface
   const start = useCallback(
-    (m?: SleepMode, notice?: string, pendingText?: string) => {
+    (m?: SleepMode, notice?: string, pendingText?: string, command?: string) => {
       // PillButton's onClick is typed `() => void`, but React passes the
       // MouseEvent through at runtime — so `onClick={f.start}` delivers the
       // event as the first argument. Treating that object as the mode sent
@@ -303,11 +306,12 @@ export function useFatigue(
       const useMode = (typeof m === 'string' ? m : modeRef.current) as SleepMode
       modeRef.current = useMode
       setMode(useMode)
-      manager.start(useMode, notice, pendingText)
+      manager.start(useMode, notice, pendingText, command)
     },
     [manager],
   )
 
+  const disclosed = useCallback((reason: 'sleepy' | 'unwell') => manager.disclosed(reason), [manager])
   const announceSafety = useCallback((text: string) => manager.announceSafety(text), [manager])
 
   const stop = useCallback(() => {
@@ -328,10 +332,11 @@ export function useFatigue(
     deafUntilRef.current = performance.now() + forMs
   }, [])
 
-  /** Called with everything the driver says; returns true when it took the words. */
-  const setWakeHandler = useCallback((handler: ((text: string) => boolean) | null) => {
-    wakeRef.current = handler
+  /** Questions the app can answer by itself: time left, warnings ahead, saved places. */
+  const setLocalAnswer = useCallback((answer: LocalAnswer | null) => {
+    localAnswerRef.current = answer
   }, [])
+  const listenNow = useCallback(() => manager.listenNow(), [manager])
 
   const pause = useCallback(() => manager.pause(), [manager])
   const resume = useCallback(() => manager.resume(), [manager])
@@ -366,23 +371,47 @@ export function useFatigue(
     manager.setLanguage(code)
     transportRef.current?.setLanguage(code)
   }, [manager])
+  // One choice for the whole app: made by voice it reaches Settings and the turn directions,
+  // and made in Settings it reaches a drive that is under way.
+  const spokenLanguage = managerState.language
+  const chosenLanguage = usePreferences().language
+  useEffect(() => {
+    if (spokenLanguage !== 'auto' && spokenLanguage !== preferences().language) setPreference('language', spokenLanguage as TalkLanguage)
+  }, [spokenLanguage])
+  useEffect(() => {
+    if (activeRef.current && chosenLanguage && chosenLanguage !== manager.language) setLanguage(chosenLanguage)
+  }, [chosenLanguage, manager, setLanguage])
   const setRoadContext = useCallback((ctx: RoadContext | null) => {
     roadContextRef.current = ctx
   }, [])
   const sessionSeconds = useCallback(() => manager.sessionSeconds(), [manager])
 
-  const updateThresholds = useCallback(
-    (t: FatigueThresholds) => {
-      thresholdsRef.current = t
-      setThresholds(t)
-      try {
-        localStorage.setItem('roadsafe.thresholds', JSON.stringify(t))
-      } catch {
-        /* noop */
-      }
-    },
-    [],
-  )
+  /** What the car is doing. Fed on every position, whether or not Sleep Drive is on yet. */
+  const savedAt = useRef(0)
+  /** The real driving time, set aside while a demo drive plays. */
+  const realClock = useRef<ReturnType<DriveClock['save']> | null>(null)
+  const setDemoDrive = useCallback((on: boolean) => {
+    if (on && !realClock.current) {
+      realClock.current = attention.clock.save()
+      attention.clock.rested()
+    } else if (!on && realClock.current) {
+      attention.clock.restore(realClock.current)
+      realClock.current = null
+    }
+  }, [attention])
+  const setSituation = useCallback(({ turnInS, stop, ...reading }: DriveSituation) => {
+    const now = Date.now()
+    attention.clock.update(now, reading)
+    attention.turnInS = turnInS ?? null
+    attention.stop = stop
+    if (realClock.current || now - savedAt.current < 15_000) return
+    savedAt.current = now
+    try {
+      localStorage.setItem(CLOCK_KEY, JSON.stringify(attention.clock.save()))
+    } catch {
+      /* noop */
+    }
+  }, [attention])
 
   const changeMode = useCallback(
     (m: SleepMode) => {
@@ -412,9 +441,7 @@ export function useFatigue(
     audioSupported,
     transcript: managerState.transcript,
     lastLatency: managerState.lastLatency,
-    thresholds,
     micSupported,
-    maxWait: thresholds.max_wait_seconds,
     ttsEnabled,
     aiEnabled,
     aiAvailable: managerState.aiAvailable,
@@ -442,7 +469,8 @@ export function useFatigue(
     stop,
     pause,
     ignoreSpeech,
-    setWakeHandler,
+    setLocalAnswer,
+    listenNow,
     yieldMicrophone,
     resume,
     recover,
@@ -451,7 +479,9 @@ export function useFatigue(
     demoReply,
     simulateDelayedReply,
     forceTimeout,
-    updateThresholds,
+    setSituation,
+    setDemoDrive,
+    disclosed,
     setTts,
     setMusicVolume,
     setAi,

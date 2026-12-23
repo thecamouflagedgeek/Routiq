@@ -73,9 +73,11 @@ test('the language is asked for, answered and changed', () => {
   assert.equal(languageRequest('switch to Hindi'), 'hi-IN')
   assert.equal(languageRequest('अंग्रेजी में बोलो'), 'en-IN')
   assert.equal(languageRequest('change the language'), 'ask')
+  assert.equal(languageRequest('converse in Tamil'), 'ta-IN')
+  assert.equal(languageRequest('मराठी में बात करो'), 'mr-IN')
   assert.equal(languageRequest('स्विच टू इंग्लिश।'), 'en-IN')
   assert.equal(localCommand('एनी हैज\u093cार्ड्स अहेड?')?.kind, 'hazards')
-  for (const s of ['find an English medium school', 'switch to the other route', 'change my destination']) assert.equal(languageRequest(s), null, s)
+  for (const s of ['find an English medium school', 'switch to the other route', 'change my destination', 'play Hindi songs please', 'talk about my Hindi exam', 'don’t speak in Hindi']) assert.equal(languageRequest(s), null, s)
 })
 
 test('requests are told apart', () => {

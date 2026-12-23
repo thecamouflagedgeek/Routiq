@@ -27,18 +27,6 @@ const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const { SarvamVadCapture } = await import('../src/services/audio/sarvamCapture.ts')
 
-test('Sarvam capture normalizes language codes before sending them', () => {
-  const capture = new SarvamVadCapture({ onEvent: () => {} })
-  capture.setLanguage('hi')
-  assert.equal(capture.getLanguageHint(), 'hi-IN')
-  capture.setLanguage('en')
-  assert.equal(capture.getLanguageHint(), 'en-IN')
-  capture.setLanguage('auto')
-  assert.equal(capture.getLanguageHint(), 'auto')
-  capture.setLanguage('mr-IN')
-  assert.equal(capture.getLanguageHint(), 'mr-IN')
-})
-
 // --- provider fallback: browser ASR -> Sarvam -> browser --------------------
 
 class FakeAudioNode {
@@ -120,7 +108,7 @@ async function waitFor(fn, label, timeout = 4000) {
   }
 }
 
-test('browser ASR failure falls back to Sarvam, and repeated Sarvam failures fall back to browser', async () => {
+test('Sarvam listens first, as it knows every language; the browser takes over when it fails, and gives back', async () => {
   globalThis.SpeechRecognition = FakeRecognition
   FakeRecognition.instances = []
   FakeAudioContext.instances = []
@@ -136,12 +124,8 @@ test('browser ASR failure falls back to Sarvam, and repeated Sarvam failures fal
   transport.start()
   transport.ask()
   await tick(20)
-  const first = FakeRecognition.instances[0]
-  assert.ok(first)
-
-  // Browser recognizer breaks: switch to Sarvam capture without losing the mic.
-  first.emitError('asr_error')
-  await tick(20)
+  transport.setLanguage('hi-IN')
+  assert.equal(FakeRecognition.instances.length, 0)
   assert.equal(statuses.at(-1)?.sttSource, 'sarvam')
   assert.ok(FakeAudioContext.instances.length > 0)
   const processor = FakeAudioContext.instances.at(-1).processors[0]
@@ -161,8 +145,11 @@ test('browser ASR failure falls back to Sarvam, and repeated Sarvam failures fal
     await tick(60)
   }
   await waitFor(() => statuses.at(-1)?.sttSource === 'browser', 'browser fallback')
-  assert.ok(FakeRecognition.instances.length >= 2, 'a fresh browser recognizer is armed')
+  assert.equal(FakeRecognition.instances.at(-1).lang, 'hi-IN', 'in the chosen language')
   assert.equal(statuses.at(-1)?.listening, true)
+  // The browser's breaks as well: back to Sarvam without losing the mic.
+  FakeRecognition.instances.at(-1).emitError('asr_error')
+  await waitFor(() => statuses.at(-1)?.sttSource === 'sarvam', 'back to Sarvam')
   transport.stop()
   api.fatigueTranscribe = original
 })

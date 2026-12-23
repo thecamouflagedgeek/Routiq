@@ -1,24 +1,41 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Mic, MicOff, Pause, Play, Square } from "lucide-react";
 import { CriticalAlert } from "../components/CriticalAlert";
-import { Button, IconButton, RiskBadge, ScoreGauge, Switch } from "../components/ui";
-import { LANGUAGES } from "../config";
+import { Button, IconButton, ScoreGauge, Switch } from "../components/ui";
+import { LANGUAGES, RISK_META } from "../config";
 import { useFatigue, type EmergencyActivationOptions } from "../hooks/useFatigue";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { assessFix } from "../lib/geolocation";
-import type { RiskLevel, RoadContext } from "../types";
+import { nextStopFrom } from "../lib/safeStops";
+import type { DriverState, LatLng, RoadContext } from "../types";
 
-const DRIVER_RISK: Record<string, RiskLevel> = {
-  NORMAL: "SAFE",
-  ATTENTION: "MODERATE",
-  ELEVATED: "HIGH",
-  HIGH_CONCERN: "CRITICAL",
+type Level = NonNullable<DriverState["attention_level"]>;
+/** Describes the answers, never the driver: nothing here may read as "safe to drive". */
+const LEVEL_TEXT: Record<Level, string> = {
+  NORMAL: "Your answers come at your usual speed",
+  HIGHER_RISK: "Checking in more often",
+  WARNING: "Stop at the first safe place",
+  NO_RESPONSE: "No answer. Stop at the first safe place",
 };
-const ATTENTION_TEXT: Record<RiskLevel, string> = {
-  SAFE: "You sound alert",
-  MODERATE: "Your answers are slowing down",
-  HIGH: "You sound tired. Plan a break soon",
-  CRITICAL: "Stop and rest as soon as it is safe",
+const LEVEL_COLOR: Record<Level, string> = {
+  NORMAL: "var(--text-3)",
+  HIGHER_RISK: RISK_META.MODERATE.color,
+  WARNING: RISK_META.HIGH.color,
+  NO_RESPONSE: RISK_META.CRITICAL.color,
+};
+const REASON_TEXT: Record<string, string> = {
+  night: "It’s late at night.",
+  afternoon: "Early afternoon is a sleepy time.",
+  long_drive: "You’ve been driving for almost 2 hours or more.",
+  monotonous: "The road has been the same for a while.",
+  after_warning: "There was a warning a short while ago.",
+  slowing: "Some answers were slow or missing.",
+  cannot_tell: "I can’t hear you well enough to tell.",
+  slow: "Your answers are slower than usual.",
+  unclear: "I can’t make out your answers.",
+  missed: "You didn’t answer.",
+  sleepy: "You said you’re sleepy.",
+  unwell: "You said you’re not feeling well.",
 };
 const QUICK_REPLIES = ["I’m fine", "I’m getting tired", "I need a break"];
 
@@ -74,12 +91,35 @@ export function SleepDrive({
     setRoadContext(merged);
   }, [geo.position, geo.status, geo.liveness, setRoadContext]);
 
+  // Speed, and the next place to stop when a route is under way.
+  const setSituation = f.setSituation;
+  const active = f.phase !== "idle";
+  const position = useRef(geo.position);
+  useEffect(() => { position.current = geo.position; });
+  useEffect(() => {
+    if (!active) return;
+    const feed = () => {
+      const here = position.current && assessFix(position.current).usable ? position.current : null;
+      const speed = here?.speed ?? null;
+      const route = storedCtxRef.current as { route_start?: LatLng; route_end?: LatLng; route_geometry?: LatLng[] } | null;
+      setSituation({
+        moving: speed == null ? null : speed > 0.8,
+        speed,
+        heading: here?.heading,
+        stop: here && route ? nextStopFrom([here.lat, here.lon], route) : undefined,
+      });
+    };
+    feed();
+    const timer = window.setInterval(feed, 2000);
+    return () => window.clearInterval(timer);
+  }, [active, setSituation]);
+
   const [typed, setTyped] = useState("");
   const idle = f.phase === "idle";
   const waiting = f.phase === "waiting";
   const settling = f.phase === "starting" || f.phase === "intro";
-  const measured = !idle && f.driver.baseline_samples + f.driver.missed_responses > 0;
-  const risk = DRIVER_RISK[f.driver.state] ?? "SAFE";
+  const score = idle ? null : f.driver.attention_score ?? null;
+  const level: Level = idle ? "NORMAL" : f.driver.attention_level ?? "NORMAL";
 
   const status = f.phase === "paused"
     ? "Paused"
@@ -213,15 +253,20 @@ export function SleepDrive({
 
           <section className="rounded-[24px] border p-5" style={card} aria-label="Attention">
             <div className="flex items-center gap-5">
-              <ScoreGauge score={measured ? Math.round(f.driver.engagement * 100) : null} caption="Attention" size={96} />
+              <ScoreGauge score={score} caption="Attention" size={96} color={LEVEL_COLOR[level]} />
               <div>
                 <h2 className="text-base font-semibold">Attention</h2>
-                <p className="mt-0.5 text-sm leading-relaxed" style={{ color: "var(--text-3)" }}>
-                  {measured ? `${ATTENTION_TEXT[risk]}.` : idle ? "Starts with your first answer." : "Waiting for your first answer."}
+                <p className="mt-0.5 text-sm leading-relaxed" style={{ color: level === "NORMAL" ? "var(--text-2)" : "var(--text)" }}>
+                  {score == null && level === "NORMAL" ? idle ? "Starts with your first answers." : "Learning how fast you usually answer." : `${LEVEL_TEXT[level]}.`}
                 </p>
-                {measured && <RiskBadge level={risk} className="mt-2" />}
+                {!idle && f.driver.attention_reasons?.[0] && (
+                  <p className="mt-0.5 text-sm leading-relaxed" style={{ color: "var(--text-3)" }}>{REASON_TEXT[f.driver.attention_reasons[0]]}</p>
+                )}
               </div>
             </div>
+            <p className="mt-3 text-sm leading-relaxed" style={{ color: "var(--text-3)" }}>
+              This only compares your answers. A high number doesn’t mean it’s safe to drive.
+            </p>
             {(f.lastAction?.type === "fatigue_check" || f.lastAction?.fatigue_severity) && (
               <p role="alert" className="mt-4 rounded-2xl p-3 text-sm font-medium leading-relaxed" style={{ background: "var(--surface-2)", color: reportedSeverity === "severe" ? "var(--ink-critical)" : "var(--ink-moderate)" }}>
                 {reportedSeverity === "severe" ? "You said you are very tired. Pull over safely and stop driving." : "You said you are tired. Plan a break soon."}
@@ -247,8 +292,8 @@ export function SleepDrive({
           )}
 
           <section className="rounded-[24px] border px-5 py-2" style={card} aria-label="Voice settings">
-            <Switch checked={f.ttsEnabled} onChange={f.setTts} label="Speak out loud" hint="Off shows check-ins as text only" />
-            <Switch checked={f.aiEnabled} onChange={f.setAi} label="AI conversation" hint="Off uses built-in check-ins only" />
+            <Switch checked={f.ttsEnabled} onChange={f.setTts} label="Speak out loud" hint="Off stops check-ins. Safety warnings still speak" />
+            <Switch checked={f.aiEnabled} onChange={f.setAi} label="AI conversation" hint="Friendly talk between check-ins. Off uses built-in check-ins only" />
           </section>
         </div>
       </div>

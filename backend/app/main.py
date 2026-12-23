@@ -19,7 +19,9 @@ is left out or treated as neutral, never made up.
 
 from __future__ import annotations
 
+import asyncio
 import os
+from collections import OrderedDict
 from typing import Optional
 import re
 import time
@@ -55,6 +57,8 @@ from app.models import (
     RouteAlternative,
     RouteResponse,
     RouteSnapshot,
+    RouteStop,
+    RouteStopsRequest,
     SafetyScoreRequest,
     TrafficRequest,
     TrafficResponse,
@@ -64,6 +68,7 @@ from app.models import (
     TTSRequest,
     TTSResponse,
 )
+from app.services.safe_stops import stops_along
 from app.providers.hazards import HazardService
 from app.providers.hospitals import (
     HospitalProvider,
@@ -175,7 +180,7 @@ def _limiter_for(path: str) -> RateLimiter | None:
         return _tts_limiter
     if path == "/api/elevenlabs/token":
         return _token_limiter
-    if path in ("/api/route/traffic", "/api/route/traffic/routes"):
+    if path in ("/api/route/traffic", "/api/route/traffic/routes", "/api/route/stops"):
         return _traffic_limiter
     if path == "/api/assistant/search":
         return _search_limiter
@@ -426,6 +431,15 @@ async def route_traffic_routes(req: TrafficRoutesRequest) -> TrafficRoutesRespon
     kept = [(route, reading) for route, reading in scored if route]
     return TrafficRoutesResponse(source=source, checked_at=checked_at, routes=[r for r, _ in kept],
                                  traffic=[t for _, t in kept], shown=shown)
+
+
+@app.post("/api/route/stops", response_model=list[RouteStop])
+async def route_stops(req: RouteStopsRequest) -> list[RouteStop]:
+    """Petrol pumps and car parks beside this route, in driving order."""
+    stops = await stops_along(req.geometry)
+    if stops is None:
+        raise HTTPException(status_code=503, detail="Stops could not be looked up")
+    return stops
 
 
 @app.get("/api/route/alternatives", response_model=list[RouteAlternative])
@@ -1262,7 +1276,8 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
     # -------------------------------------------------- language switching
     # Natural switching mid-session — never restarts the session.
     new_language = None
-    if intent == "LANGUAGE_SWITCH" and driver_text:
+    # The app decides this itself and says so in req.language; that choice stands.
+    if intent == "LANGUAGE_SWITCH" and driver_text and req.language in (None, "", "auto"):
         new_language = target_language_for(driver_text)
     if new_language and session:
         if new_language != session.language:
@@ -1579,7 +1594,7 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
 
     if req.intent == "question":
         reply = await groq_service.generate_response(
-            history, driver_state, req.road_context, language, "PROACTIVE_CHECKIN"
+            history, driver_state, req.road_context, language, "PROACTIVE_CHECKIN", req.companion
         )
         source: str = "groq" if reply else "scripted"
         reply = reply or scripted
@@ -1609,13 +1624,13 @@ async def fatigue_chat(req: FatigueChatRequest) -> FatigueChatResponse:
                 source = "scripted"
             else:
                 reply = await groq_service.generate_response(
-                    history, driver_state, req.road_context, language, "COMPANIONSHIP"
+                    history, driver_state, req.road_context, language, "COMPANIONSHIP", req.companion
                 )
                 source = "groq" if reply else "scripted"
                 reply = reply or companionship_fallback(driver_text, history, language)
         else:
             reply = await groq_service.generate_response(
-                history, driver_state, req.road_context, language, intent
+                history, driver_state, req.road_context, language, intent, req.companion
             )
             source = "groq" if reply else "scripted"
             reply = reply or scripted
@@ -1991,6 +2006,21 @@ def _action_for(intent: str, driver_text: str = "") -> dict | None:
     return None
 
 
+_TRANSLATE_WAIT_S = 2.5
+
+
+async def _understood(audio: bytes, heard: dict) -> str | None:
+    """The driver may speak any language. The app's safety words are in English
+    and Hindi, so anything else is passed on in English."""
+    if (heard.get("language_code") or "en")[:2].lower() in ("en", "hi") or not heard.get("transcript"):
+        return heard.get("transcript")
+    try:
+        english = await asyncio.wait_for(sarvam_service.transcribe(audio, mode="translate"), _TRANSLATE_WAIT_S)
+    except asyncio.TimeoutError:
+        english = None
+    return (english or {}).get("transcript") or heard["transcript"]
+
+
 @app.post("/api/fatigue/audio/transcribe", response_model=TranscribeResponse)
 async def fatigue_transcribe(
     file: UploadFile = File(...),
@@ -2024,12 +2054,67 @@ async def fatigue_transcribe(
             http_status=http_status,
         )
     return TranscribeResponse(
-        transcript=result.get("transcript"),
+        transcript=await _understood(audio, result),
         language_code=result.get("language_code") or (language_hint if language_hint and language_hint != "auto" else "auto"),
         source="sarvam",
         provider="sarvam",
         fallback=False,
     )
+
+
+# Checked by listening back: ElevenLabs is clear in these and garbles Tamil and Telugu.
+_ELEVENLABS_LANGUAGES = ("en", "hi", "mr")
+# The app gives up after 12 s, so both voices have to get their turn before that.
+_VOICE_WAIT_S = 5.5
+# Directions repeat; saying them again should not cost credits.
+_spoken: OrderedDict[tuple[str, str], dict] = OrderedDict()
+
+
+_ENGLISH_WORDS = re.compile(
+    r"\b(?:the|to|on|onto|at|in|is|are|and|of|for|you|your|i|i'm|i’m|it|turn|stop|left|right|have|arrived|metres?|okay|yes|no)\b", re.I)
+
+
+async def _in_language(text: str, language: str) -> str | None:
+    """Most of the app's lines are written in English only. Put those in the
+    language the driver chose; None when that was needed but failed."""
+    if language.lower().startswith("en"):
+        return text
+    if any(ord(c) >= 0x900 and c.isalpha() for c in text) and not _ENGLISH_WORDS.search(text):
+        return text
+    try:
+        return await asyncio.wait_for(sarvam_service.translate(text, language), _TRANSLATE_WAIT_S)
+    except asyncio.TimeoutError:
+        return None
+
+
+async def _speech(text: str, language: str) -> tuple[str, dict | None]:
+    """The first choice of voice for a language, and speech from it or from the other one."""
+    services = {"elevenlabs": elevenlabs_service, "sarvam": sarvam_service}
+    first = ("elevenlabs" if settings.tts_provider == "elevenlabs"
+             and language.lower().startswith(_ELEVENLABS_LANGUAGES) else "sarvam")
+    key = (text.strip(), language)
+    if key in _spoken:
+        _spoken.move_to_end(key)
+        return first, {**_spoken[key], "cached": True}
+    words = await _in_language(text, language)
+    if words is None:
+        # Better said in English than not at all, and tried again next time.
+        return await _speech(text, "en-IN")
+    for name in (first, *(n for n in services if n != first)):
+        if not services[name].available:
+            continue
+        try:
+            result = await asyncio.wait_for(services[name].synthesize(words, language), _VOICE_WAIT_S)
+        except asyncio.TimeoutError:
+            Log.warn("tts", f"{name} took longer than {_VOICE_WAIT_S}s, trying the next voice")
+            continue
+        if result:
+            if name == first and len(text) <= 200:
+                _spoken[key] = result
+                if len(_spoken) > 64:
+                    _spoken.popitem(last=False)
+            return first, result
+    return first, None
 
 
 @app.post("/api/fatigue/tts", response_model=TTSResponse)
@@ -2040,26 +2125,7 @@ async def fatigue_tts(req: TTSRequest) -> TTSResponse:
     if not req.text or not req.text.strip():
         return TTSResponse(message="empty text")
 
-    preferred = "elevenlabs" if settings.tts_provider == "elevenlabs" else "sarvam"
-    order = (
-        ["elevenlabs", "sarvam"] if preferred == "elevenlabs" else ["sarvam", "elevenlabs"]
-    )
-    language = req.language or "en-IN"
-    result = None
-    used_provider = preferred
-    for provider in order:
-        if provider == "elevenlabs":
-            if not elevenlabs_service.available:
-                continue
-            result = await elevenlabs_service.synthesize(req.text, language)
-        else:
-            if not sarvam_service.available:
-                continue
-            result = await sarvam_service.synthesize(req.text, language)
-        if result:
-            used_provider = provider
-            break
-
+    preferred, result = await _speech(req.text, req.language or "en-IN")
     if not result:
         return TTSResponse(
             source="browser",
@@ -2071,8 +2137,8 @@ async def fatigue_tts(req: TTSRequest) -> TTSResponse:
     return TTSResponse(
         audio_base64=result.get("audio_base64"),
         format=result.get("format", "mp3" if result.get("format") == "mp3" else "wav"),
-        source=result.get("source", used_provider),
-        provider=result.get("provider", used_provider),
+        source=result.get("source", preferred),
+        provider=result.get("provider", preferred),
         cached=bool(result.get("cached")),
         fallback=False,
     )
@@ -2127,7 +2193,7 @@ async def assist_turn(turn: Turn):
 
 @app.post("/api/assist/tts")
 async def assist_tts(req: TTSRequest):
-    audio = await sarvam_service.synthesize(req.text, req.language or "en-IN")
+    _, audio = await _speech(req.text, req.language or "en-IN")
     if not audio:
         raise HTTPException(503, "Voice unavailable")
     return audio

@@ -23,24 +23,6 @@ export const RISK_META: Record<RiskLevel, { color: string; ink: string; label: s
 // session creation).
 // normal ≤3s · mild ≤6s · elevated ≤10s · severe >10s · max wait 12s
 // ---------------------------------------------------------------------------
-export const DEFAULT_THRESHOLDS = {
-  normal_max: 3,
-  mild_max: 6,
-  elevated_max: 10,
-  max_wait_seconds: 12,
-  min_response_duration: 0.8,
-}
-
-export function latencyBand(
-  latency: number,
-  t: typeof DEFAULT_THRESHOLDS,
-): { band: 'NORMAL' | 'MILD' | 'ELEVATED' | 'SEVERE'; color: string; label: string } {
-  if (latency <= t.normal_max) return { band: 'NORMAL', color: '#22c55e', label: 'Normal response' }
-  if (latency <= t.mild_max) return { band: 'MILD', color: '#eab308', label: 'Mild concern' }
-  if (latency <= t.elevated_max) return { band: 'ELEVATED', color: '#f97316', label: 'Elevated concern' }
-  return { band: 'SEVERE', color: '#ef4444', label: 'Severe concern' }
-}
-
 // ---------------------------------------------------------------------------
 // Demo places for the start/destination picker (defaults match the reference
 // design: Beverly Hills -> Santa Monica)

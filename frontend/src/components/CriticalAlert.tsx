@@ -17,7 +17,7 @@ export function CriticalAlert({ onRecover, onEmergency, onEnd }: { onRecover: ()
         <Siren size={44} className="pulse-dot text-red-300" />
         <h2 id="critical-title" className="mt-5 text-4xl font-semibold leading-tight">Pull over when it is safe</h2>
         <p className="mt-3 text-lg leading-relaxed text-red-100">
-          You are showing signs of severe fatigue. Stop, rest, and do not drive on until you feel alert.
+          You didn’t answer. Say anything to stop the alarm, then stop and rest at the first safe place.
         </p>
       </div>
       <div className="mx-auto w-full max-w-md space-y-3">

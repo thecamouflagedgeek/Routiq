@@ -88,11 +88,9 @@ export function languagePrompt(current: string): string {
   return `${LANG_ASK[current] ?? LANG_ASK['en-IN']} ${LANG_OPTIONS}`
 }
 
-/** Opening turn: Routiq introduces itself proactively, then asks which
- *  language to use for the rest of the drive. */
+/** The first thing said on a drive. The list of languages follows only if the answer was not understood. */
 export function openingPrompt(current: string): string {
-  const intro = current === 'auto' ? INTRO : introFor(current)
-  return `${intro} ${languagePrompt(current)}`
+  return current in LANG_ASK && current !== 'en-IN' ? LANG_ASK[current] : `Hi, I’m Routiq. ${LANG_ASK['en-IN']}`
 }
 
 /** Confirmation spoken in the NEWLY chosen language. */
@@ -155,19 +153,7 @@ export function languageEnglishName(code: string): string {
 
 /** Recognizable names per language — English names plus native script, so
  *  "Hindi", "हिंदी", "தமிழ்" or "English please" all resolve. */
-const LANG_DETECT: Record<string, string[]> = {
-  'en-IN': [...LANGUAGE_ANSWERS['en-IN']],
-  'hi-IN': [...LANGUAGE_ANSWERS['hi-IN']],
-  'ta-IN': ['tamil', 'தமிழ்'],
-  'te-IN': ['telugu', 'తెలుగు'],
-  'kn-IN': ['kannada', 'ಕನ್ನಡ'],
-  'ml-IN': ['malayalam', 'മലയാളം'],
-  'mr-IN': ['marathi', 'मराठी'],
-  'bn-IN': ['bengali', 'bangla', 'বাংলা'],
-  'gu-IN': ['gujarati', 'ગુજરાતી'],
-  'pa-IN': ['punjabi', 'ਪੰਜਾਬੀ'],
-  'od-IN': ['odia', 'oriya', 'ଓଡ଼ିଆ'],
-}
+const LANG_DETECT: Record<string, readonly string[]> = LANGUAGE_ANSWERS
 
 /** Extract the language a driver named in their reply. Returns the BCP-47
  *  code, or null when no language name is present. */
@@ -219,18 +205,13 @@ const ACK_PHRASES = [
   'Got you.',
   "Okay, take it easy.",
   "Nice, I'm with you.",
-  "Good stuff.",
   "Understood.",
   "Fair enough.",
   "Alright, noted.",
   "Good to know.",
   "Got it, thanks.",
-  "Okay, you're doing fine.",
-  "Perfect, keep it steady.",
   "Cool, I'm here if you need me.",
-  "Nice and calm up there, good.",
   "Okay, I'll stay quiet and keep watching.",
-  "Alright, all good on my end too.",
 ]
 
 const ATTENTION_REPLIES = [
@@ -683,32 +664,4 @@ export function isTtsEcho(driverText: string, ttsText: string): boolean {
  */
 export function isInterimTtsEcho(interimText: string, ttsText: string): boolean {
   return classifyTtsEcho(interimText, ttsText) === 'echo'
-}
-
-/** BCP-47 target when the utterance is a language switch. */
-const LANGUAGE_ALIASES: Record<string, string> = {
-  english: 'en-IN',
-  hindi: 'hi-IN',
-  tamil: 'ta-IN',
-  telugu: 'te-IN',
-  kannada: 'kn-IN',
-  malayalam: 'ml-IN',
-  marathi: 'mr-IN',
-  bengali: 'bn-IN',
-  gujarati: 'gu-IN',
-  punjabi: 'pa-IN',
-  odia: 'od-IN',
-}
-
-export function targetLanguage(text: string): string | null {
-  const t = (text || '').toLowerCase()
-  for (const [alias, code] of Object.entries(LANGUAGE_ALIASES)) {
-    if (
-      new RegExp(`\\b(switch|speak|talk|bolo|batao|baat)\\b.*\\b${alias}\\b`).test(t) ||
-      new RegExp(`\\b${alias}\\b.*\\b(mein|me|la|il|le|please)\\b`).test(t)
-    ) {
-      return code
-    }
-  }
-  return null
 }

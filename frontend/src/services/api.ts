@@ -6,7 +6,6 @@ import type {
   FatigueChatResponse,
   FatigueEventType,
   FatigueState,
-  FatigueThresholds,
   GeocodeResult,
   Hazard,
   Hospital,
@@ -15,6 +14,7 @@ import type {
   LogEntry,
   LatLng,
   RouteResponse,
+  RouteStop,
   TrafficResponse,
   TrafficRoutesResponse,
   TranscribeResponse,
@@ -133,6 +133,11 @@ export const api = {
     }, 45000)
   },
 
+  /** Petrol pumps and car parks beside a route, in driving order. */
+  getRouteStops(geometry: LatLng[]): Promise<RouteStop[]> {
+    return request<RouteStop[]>('/route/stops', { method: 'POST', body: JSON.stringify({ geometry }) }, 30000)
+  },
+
   getHazards(lat: number, lon: number, radiusM = 5000, limit = 60): Promise<Hazard[]> {
     return request<Hazard[]>(`/hazards?lat=${lat}&lon=${lon}&radius_m=${radiusM}&limit=${limit}`)
   },
@@ -202,21 +207,8 @@ export const api = {
     return request<EmergencyRoute>(`/emergency/route?${buildRouteQuery(start, end)}${h}`)
   },
 
-  /**
-   * FIX: this previously took a single `thresholds` parameter but referenced
-   * a nonexistent `opts` variable in its body — a ReferenceError thrown
-   * synchronously (before any Promise was returned) every time this was
-   * called as `createFatigueSession({ mode, thresholds, language })` from
-   * ConversationManager.start(). Because the throw happened synchronously,
-   * it was NOT caught by the `.catch()` chained onto the call site — it blew
-   * straight up through start() as an uncaught exception, aborting session
-   * creation entirely. `sessionId` was then never set, so every later
-   * `/fatigue/event` call went out with an empty/invalid session_id, which
-   * is what the backend's 422 was actually rejecting.
-   */
   createFatigueSession(opts?: {
     mode?: 'live' | 'demo'
-    thresholds?: Record<string, number> | Partial<FatigueThresholds>
     language?: string
   }): Promise<FatigueState> {
     return request<FatigueState>('/fatigue/session', {
@@ -224,7 +216,6 @@ export const api = {
       body: JSON.stringify({
         driver_name: 'Demo Driver',
         mode: opts?.mode ?? 'live',
-        thresholds: opts?.thresholds,
         language: opts?.language ?? 'en-IN',
       }),
     })
@@ -233,6 +224,8 @@ export const api = {
   fatigueEvent(event: {
     session_id: string
     event_type: FatigueEventType
+    /** What the phone made of it. The server records this and does not judge for itself. */
+    assessed?: Pick<FatigueState, 'state' | 'fatigue_risk' | 'engagement' | 'confidence'>
     latency_ms?: number | null
     response_duration_ms?: number | null
     speech_confidence?: number | null

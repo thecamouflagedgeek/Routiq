@@ -373,11 +373,32 @@ FatigueEventType = Literal[
 ]
 
 
+class RouteStop(BaseModel):
+    name: str
+    kind: Literal["fuel", "parking"]
+    lat: float
+    lon: float
+    along_m: float
+
+
+class RouteStopsRequest(BaseModel):
+    geometry: list[tuple[Latitude, Longitude]] = Field(min_length=2, max_length=20000)
+
+
 class FatigueSessionCreate(BaseModel):
     driver_name: str = ""
     mode: Literal["live", "demo"] = "live"
     thresholds: Optional[dict] = None
     language: str = "en-IN"
+
+
+class FatigueAssessment(BaseModel):
+    """What the phone made of the driver's answers."""
+
+    state: DriverRiskState
+    fatigue_risk: float = Field(ge=0, le=1)
+    engagement: float = Field(ge=0, le=1)
+    confidence: float = Field(ge=0, le=1)
 
 
 class FatigueEvent(BaseModel):
@@ -399,6 +420,9 @@ class FatigueEvent(BaseModel):
     language: Optional[str] = None              # BCP-47, e.g. "hi-IN"
     intent: Optional[str] = None                # e.g. "SAFETY_QUERY"
     simulated: bool = False
+    # The phone decides, so scoring is the same with and without internet.
+    # When present it replaces the server's own estimate.
+    assessed: Optional[FatigueAssessment] = None
 
 
 class InteractionRecord(BaseModel):
@@ -653,6 +677,7 @@ class FatigueChatRequest(BaseModel):
     session_id: str = ""
     # question | reply | freeform | driver_initiated
     intent: str = "freeform"
+    companion: bool = False  # Sleep Drive: keep the driver talking
     messages: list[dict] = Field(default_factory=list)  # [{"role", "content"}]
     driver_text: str = ""  # what the driver just said (may be empty)
     language: str = "en-IN"

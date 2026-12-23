@@ -11,6 +11,7 @@
  *         ├── BrowserAudioTransport   (web prototype — this file)
  *         └── CarBluetoothTransport   (future native/automotive adapter)
  */
+import { sharesVoice } from './directions'
 import {
   DemoMusic,
   createRecognition,
@@ -54,8 +55,9 @@ export interface AudioTransport {
   start(): void
   /** tear everything down (stops any consented music too) */
   stop(): void
-  /** begin listening for a spoken response */
-  ask(): void
+  /** begin listening for a spoken response. `revive` also reopens a microphone
+   *  that was closed for a turn in which nothing was then spoken. */
+  ask(revive?: boolean): void
   setLanguage(language: string): void
   stopListening(): void
   speak(text: string, opts?: { rate?: number; onEnd?: () => void; lang?: string }): void
@@ -116,6 +118,23 @@ export class AudioPlaybackManager {
   } | null = null
   private audioContext: AudioContext | null = null
   private started = false
+  /** Paused while a turn direction is spoken. */
+  private held = false
+  private leave = () => {}
+
+  private hold = () => {
+    if (this.active?.kind !== 'remote' || !(this.active.handle instanceof HTMLAudioElement)) return
+    this.held = true
+    this.active.handle.pause()
+  }
+
+  private release = () => {
+    if (!this.held) return
+    this.held = false
+    const current = this.active
+    if (current?.kind !== 'remote' || !(current.handle instanceof HTMLAudioElement)) return
+    current.handle.play().catch(() => { if (this.active === current && !this.held) this.finishCurrent('error') })
+  }
 
   ensureAudioContext() {
     if (typeof window === 'undefined') return null
@@ -130,6 +149,8 @@ export class AudioPlaybackManager {
 
   start() {
     this.started = true
+    this.leave()
+    this.leave = sharesVoice({ hold: this.hold, release: this.release })
     // Must be called from the user's Start gesture so later TTS playback is
     // allowed by autoplay policies.
     const ctx = this.ensureAudioContext()
@@ -141,6 +162,8 @@ export class AudioPlaybackManager {
 
   stop() {
     this.started = false
+    this.leave()
+    this.held = false
     this.queue = []
     const current = this.active
     this.active = null
@@ -231,7 +254,8 @@ export class AudioPlaybackManager {
     try {
       const p = audio.play()
       if (p && typeof p.catch === 'function') {
-        p.catch(() => finish('error'))
+        // Pausing for a direction also rejects play(); that is not a failure.
+        p.catch(() => { if (!this.held) finish('error') })
       }
     } catch {
       finish('error')
@@ -274,9 +298,9 @@ export class AudioPlaybackManager {
 export function createBrowserAudioTransport(): AudioTransport {
   const music = new DemoMusic()
   const playback = new AudioPlaybackManager()
-  // Driver voice-in: Chromium's SpeechRecognition (low latency, interim
-  // results) OR the Sarvam Saaras v3 capture (works in every browser).
-  let useSarvamStt = !hasSpeechRecognition()
+  // Sarvam understands whichever language the driver speaks. The browser's own
+  // recognition knows one at a time, so it is only the backup.
+  let useSarvamStt = Boolean(navigator.mediaDevices?.getUserMedia) || !hasSpeechRecognition()
   let sarvam: SarvamVadCapture | null = null
   let status: AudioStatus = {
     supported: hasSpeechRecognition() || Boolean(navigator.mediaDevices?.getUserMedia),
@@ -292,8 +316,6 @@ export function createBrowserAudioTransport(): AudioTransport {
   let started = false
   let sessionSeq = 0
   let currentLang = 'en-IN'
-  /** Language hint for Sarvam; re-applied whenever the capture is recreated. */
-  let sarvamLanguage = 'auto'
   let sarvamFailures = 0
   /** Chrome can re-deliver the same final result when a recognizer restarts.
    *  Ignore an identical normalized final result within this window. */
@@ -376,10 +398,7 @@ export function createBrowserAudioTransport(): AudioTransport {
       sarvam.stop()
       sarvam = null
     }
-    if (sarvam) {
-      sarvam.setLanguage(sarvamLanguage)
-      return
-    }
+    if (sarvam) return
     const seq = sessionSeq
     sarvam = new SarvamVadCapture({
       onEvent: (e) => {
@@ -413,7 +432,6 @@ export function createBrowserAudioTransport(): AudioTransport {
         }
       },
     })
-    sarvam.setLanguage(sarvamLanguage)
     void sarvam.start().then((ok) => {
       if (seq !== sessionSeq || !started) return
       if (ok) setStatus({ sttSource: 'sarvam', listening: true })
@@ -554,9 +572,10 @@ export function createBrowserAudioTransport(): AudioTransport {
     },
     playMusic: () => music.start(),
     stopMusic: () => music.stop(),
-    ask() {
-      if (!started) return
-      if (micSuppressed || status.speaking) return
+    ask(revive = false) {
+      if (!started || status.speaking) return
+      if (revive && settlingTimer == null) micSuppressed = false
+      if (micSuppressed) return
       if (useSarvamStt) {
         ensureSarvamCapture()
         return
@@ -572,16 +591,11 @@ export function createBrowserAudioTransport(): AudioTransport {
     },
     setLanguage(language) {
       const requested = language || 'en-IN'
-      sarvamLanguage = requested === 'auto' ? 'auto' : requested
-      if (useSarvamStt) {
-        ensureSarvamCapture()
-        sarvam?.setLanguage(sarvamLanguage)
-        return
-      }
       // The browser recognizer has one language at a time; "auto" uses English.
-      const browserLang = requested === 'auto' ? 'en-IN' : requested
       const wasListening = status.listening
-      currentLang = browserLang
+      currentLang = requested === 'auto' ? 'en-IN' : requested
+      // Sarvam recognises whatever language is spoken, so it is told nothing.
+      if (useSarvamStt) return
       if (rec) {
         ensureRecognition()
         if (wasListening && !micSuppressed && rec?.isSupported) {

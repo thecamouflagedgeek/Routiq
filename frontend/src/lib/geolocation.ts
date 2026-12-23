@@ -1054,3 +1054,12 @@ export class GeoAcquirer {
     })
   }
 }
+
+/** A report's GPS evidence. An old or rough fix still marks the place, so the
+ *  report is sent as a plain point instead of being refused by the server. */
+export function reportLocation(at: { lat: number; lon: number; accuracy_m?: number; location_timestamp?: number }, now = Date.now()) {
+  const { lat, lon, accuracy_m, location_timestamp } = at
+  // The server accepts 45 s and 100 m; leave time for the request to arrive.
+  const fresh = accuracy_m != null && accuracy_m <= 100 && location_timestamp != null && now - location_timestamp <= 35_000
+  return fresh ? { lat, lon, accuracy_m, location_timestamp } : { lat, lon }
+}

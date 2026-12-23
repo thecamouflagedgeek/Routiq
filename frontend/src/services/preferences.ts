@@ -8,8 +8,8 @@ export interface Preferences {
   voiceMode: 'wake' | 'manual'
   /** Off: nothing listens during navigation unless the driver taps Ask Routiq. */
   drivingAssistant: boolean
-  /** Start Sleep Drive's spoken check-ins with every journey. */
-  sleepDriveAuto: boolean
+  /** Routiq starts talking, and listening for answers, with every drive. Replaces sleepDriveAuto, which was off by default. */
+  talkOnDrive: boolean
   /** 0 to 1. */
   voiceVolume: number
   /** Notice stops and saved places nearby. */
@@ -27,10 +27,10 @@ export interface Preferences {
 
 const DEFAULTS: Preferences = {
   language: '',
-  // Nothing listens, follows or records until the driver asks for it.
+  // Nothing listens for "Hey Routiq", follows or records until the driver asks for it.
   voiceMode: 'manual',
   drivingAssistant: true,
-  sleepDriveAuto: false,
+  talkOnDrive: true,
   voiceVolume: 0.9,
   placeSuggestions: false,
   journeySuggestions: true,
@@ -71,6 +71,8 @@ export function setPreference<K extends keyof Preferences>(key: K, value: Prefer
   current = { ...current, [key]: value }
   try {
     localStorage.setItem(KEY, JSON.stringify(current))
+    // Sleep Drive talks in the language chosen last, wherever that was.
+    if (key === 'language' && value) localStorage.setItem('roadsafe.language', String(value))
   } catch {
     /* storage unavailable: the choice lasts until reload */
   }

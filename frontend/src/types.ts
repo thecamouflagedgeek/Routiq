@@ -95,6 +95,9 @@ export interface RiskLocationMatch {
 }
 
 /** One manoeuvre from the routing provider, placed on the route geometry. */
+/** A petrol pump or car park beside the route. `name` is empty when it has none. */
+export interface RouteStop { name: string; kind: 'fuel' | 'parking'; lat: number; lon: number; along_m: number }
+
 export interface RouteStepDetail {
   maneuver: string
   instruction: string
@@ -317,40 +320,15 @@ export interface DriverState {
   questions_asked: number
   recent_log: LogEntry[]
   simulated: boolean
+  /** Judged on the phone (services/fatigue/attention.ts). */
+  attention_level?: 'NORMAL' | 'HIGHER_RISK' | 'WARNING' | 'NO_RESPONSE'
+  /** null until an answer could be scored. */
+  attention_score?: number | null
+  attention_reasons?: string[]
 }
 
 // Backwards-compatible alias — the UI previously called this FatigueState.
 export type FatigueState = DriverState
-
-export interface FatigueThresholds {
-  // absolute latency floors (seconds)
-  normal_max: number
-  mild_max: number
-  elevated_max: number
-  max_wait_seconds: number
-  min_response_duration: number
-  // personal baseline
-  baseline_window: number
-  min_baseline_samples: number
-  min_baseline_seconds: number
-  baseline_max_score: number
-  // relative deviation vs. baseline
-  slow_ratio: number
-  severe_ratio: number
-  // temporal aggregation / hysteresis
-  risk_decay_seconds: number
-  risk_attention: number
-  risk_elevated: number
-  risk_high: number
-  // conversational pacing — how long until the NEXT proactive prompt.
-  // Healthy drivers get long, slightly randomized quiet periods; the interval
-  // shortens as risk rises (risk-adaptive prompting).
-  healthy_min_prompt_interval: number
-  healthy_max_prompt_interval: number
-  attention_prompt_interval: number
-  elevated_prompt_interval: number
-  critical_prompt_interval: number
-}
 
 // --------------------------------------------------------------------------
 // Bidirectional conversation — chat / TTS / STT contracts
@@ -496,6 +474,8 @@ export interface JourneyUpdateResponse {
 
 export interface FatigueChatRequest {
   intent: 'question' | 'reply' | 'freeform' | 'driver_initiated'
+  /** Sleep Drive is on: keep the driver talking instead of only answering. */
+  companion?: boolean
   session_id?: string
   messages: { role: string; content: string }[]
   driver_text?: string

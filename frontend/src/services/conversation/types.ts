@@ -26,9 +26,6 @@ export type QuestionSource = 'ai' | 'scripted'
 
 export interface LatencyResult {
   latency: number
-  band: 'NORMAL' | 'MILD' | 'ELEVATED' | 'SEVERE'
-  color: string
-  label: string
   transcript: string
 }
 

@@ -348,26 +348,34 @@ export class DemoMusic {
   }
 }
 
-// Alert sound (WebAudio beeps) for critical fatigue / crash detection
+/** The Sleep Drive alarm: about 2.4 s of rising two-tone sirens, as loud as the page can make it. */
 export function playAlertSound() {
   const Ctor = window.AudioContext || (window as any).webkitAudioContext
   if (!Ctor) return
   const ctx = new Ctor()
-  const notes = [880, 660, 880, 660]
-  notes.forEach((freq, i) => {
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = 'square'
-    osc.frequency.value = freq
-    const t = ctx.currentTime + i * 0.28
-    gain.gain.setValueAtTime(0.18, t)
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24)
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-    osc.start(t)
-    osc.stop(t + 0.26)
-  })
-  setTimeout(() => ctx.close().catch(() => {}), 2000)
+  void ctx.resume?.()
+  // Evens out the two voices, so they can be loud without crackling.
+  const limiter = ctx.createDynamicsCompressor()
+  limiter.connect(ctx.destination)
+  for (let i = 0; i < 6; i++) {
+    const t = ctx.currentTime + 0.05 + i * 0.4
+    for (const [type, from, to, level] of [['square', 900, 1500, 0.7], ['sawtooth', 1800, 3000, 0.35]] as const) {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = type
+      osc.frequency.setValueAtTime(from, t)
+      osc.frequency.linearRampToValueAtTime(to, t + 0.3)
+      gain.gain.setValueAtTime(0, t)
+      gain.gain.linearRampToValueAtTime(level, t + 0.015)
+      gain.gain.setValueAtTime(level, t + 0.28)
+      gain.gain.linearRampToValueAtTime(0, t + 0.33)
+      osc.connect(gain)
+      gain.connect(limiter)
+      osc.start(t)
+      osc.stop(t + 0.34)
+    }
+  }
+  setTimeout(() => ctx.close().catch(() => {}), 3000)
 }
 
 export function hasSpeechRecognition(): boolean {

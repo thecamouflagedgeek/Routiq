@@ -94,7 +94,6 @@ export class SarvamVadCapture {
   private silenceTimer: number | null = null
   private segmentTimer: number | null = null
   private transcribeQueue: Promise<void> = Promise.resolve()
-  private language = 'auto'
   private phase: CapturePhase = 'idle'
   private mute: GainNode | null = null
   private firstAudioLogged = false
@@ -106,17 +105,6 @@ export class SarvamVadCapture {
 
   constructor(handlers: SarvamCaptureHandlers) {
     this.handlers = handlers
-  }
-
-  setLanguage(lang: string) {
-    const value = (lang || 'auto').trim()
-    if (!value || value === 'auto') {
-      this.language = 'auto'
-      return
-    }
-    // Sarvam expects BCP-47 codes such as en-IN / hi-IN.
-    const short: Record<string, string> = { en: 'en-IN', hi: 'hi-IN', ta: 'ta-IN', te: 'te-IN', kn: 'kn-IN', ml: 'ml-IN', mr: 'mr-IN', bn: 'bn-IN', gu: 'gu-IN', pa: 'pa-IN', od: 'od-IN', or: 'od-IN' }
-    this.language = short[value.toLowerCase()] ?? value
   }
 
   get isRunning(): boolean {
@@ -179,11 +167,6 @@ export class SarvamVadCapture {
       this.setPhase('listening')
       this.handlers.onStatus?.({ listening: true, micBlocked: this.micBlocked, phase: 'listening' })
     }
-  }
-
-  /** Current language hint sent to Sarvam (BCP-47 or "auto"). */
-  getLanguageHint(): string {
-    return this.language
   }
 
   getPhase(): CapturePhase {
@@ -430,7 +413,7 @@ export class SarvamVadCapture {
         inFlight = true
         const wav = encodeWav(this.collect(start, this.totalSamples), 16000)
         try {
-          const res = await api.fatigueTranscribe(wav, this.language, this.lifetime.signal)
+          const res = await api.fatigueTranscribe(wav, 'auto', this.lifetime.signal)
           if (this.running && !this.paused && this.segmentStart === start && res.transcript) {
             this.handlers.onPartial?.(res.transcript)
           }
@@ -514,13 +497,12 @@ export class SarvamVadCapture {
     const started = performance.now()
     voiceDiag('stt:request_start', {
       provider: 'sarvam',
-      language: this.language,
       bytes: wav.size,
       durationMs: Math.round((pcm.length / 16000) * 1000),
     })
     try {
       const res = await this.withTimeout(
-        api.fatigueTranscribe(wav, this.language, this.lifetime.signal),
+        api.fatigueTranscribe(wav, 'auto', this.lifetime.signal),
         STT_TIMEOUT_MS,
         'transcribe',
       )
@@ -564,6 +546,8 @@ export class SarvamVadCapture {
           reason: 'empty_transcript',
           elapsedMs,
         })
+        // Still worth knowing: a sound that held no words.
+        this.handlers.onEvent({ kind: 'result', finalText: '' })
       } else {
         // Provider failure / fallback response: recover by re-arming rather
         // than wedging. The manager treats asr_error as a transient failure.

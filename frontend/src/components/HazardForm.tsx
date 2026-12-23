@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { reportLocation } from '../lib/geolocation'
 import { CheckCircle2, Crosshair, LoaderCircle, MapPin, Camera, X } from 'lucide-react'
 import { HAZARD_TYPES, SEVERITY_META } from '../config'
 import { api, friendlyError } from '../services/api'
@@ -53,7 +54,7 @@ export function HazardForm({ hidden, location, roadSegmentId, onClose, onPickFro
     setError('')
     try {
       onSubmitted(await api.submitHazard({
-        type, severity, ...location, description: description.trim(), road_segment_id: roadSegmentId,
+        type, severity, ...reportLocation(location), description: description.trim(), road_segment_id: roadSegmentId,
       }, photos))
       setDone(true)
     } catch (e) {

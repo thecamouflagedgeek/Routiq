@@ -18,6 +18,11 @@ from typing import Any
 from app.config import settings
 from app.services.http import Log, request_with_retry, safe_exc
 
+_LANGUAGE_NAMES = {
+    "en-IN": "English", "hi-IN": "Hindi", "ta-IN": "Tamil", "te-IN": "Telugu", "kn-IN": "Kannada", "ml-IN": "Malayalam",
+    "mr-IN": "Marathi", "bn-IN": "Bengali", "gu-IN": "Gujarati", "pa-IN": "Punjabi", "od-IN": "Odia",
+}
+
 SYSTEM_PROMPT = """You are Routiq, a calm conversational driving-safety assistant for India.
 
 You communicate naturally and briefly because the user is driving.
@@ -53,9 +58,8 @@ keep your reply brief and supportive.
 Never start music unless explicit permission has been obtained; if the driver
 asks for music, respond conversationally — the permission flow is handled by
 the app, not by you.
-Speak in the driver's language. If the driver code-switches (e.g. Hinglish),
-match their mix naturally. If they ask to switch language, switch and confirm
-in the new language.
+The driver may speak any language or mix several. Understand all of them, but
+ALWAYS reply in the language given as LANGUAGE, whatever they used.
 For casual conversation, behave like a calm, attentive passenger rather than
 a formal assistant. Acknowledge, then go quiet. Do not keep the conversation
 going unless the driver does.
@@ -122,6 +126,34 @@ If the driver both discloses fatigue/dizziness and asks for something else
 statements ("I'm not dizzy", "what if I felt dizzy?") are not disclosures.
 
 Reply with ONLY a JSON object: {"intent": "..."}.
+"""
+
+# Added while Sleep Drive is on. It takes the place of "acknowledge, then go quiet".
+COMPANION_PROMPT = """
+
+SLEEP DRIVE IS ON. The driver switched it on to stay alert by talking, so keep a
+real conversation going instead of going quiet:
+- PROACTIVE_CHECKIN: open one light subject with one short question that needs
+  more than yes or no (food, music, films, sport, family, travel, childhood,
+  plans, a small riddle, what they can see around them). Pick up something the
+  driver said earlier when you can. Do not ask how they feel or whether they are
+  tired every time. Never repeat a subject from RECENT CONVERSATION.
+- When they ask for something (a story, a joke, a fact, more about it), give it
+  first, in up to four short sentences. Do not answer a request with a question.
+  Keep it light: no disasters, accidents or deaths. Every story or legend
+  is invented, so its first words must say so, in their language ("Here is a
+  made-up story:"), and it must not claim that anything in it really exists. Give a real fact only if it is widely
+  known and you are certain of it; never invent events, dates or people.
+- Any other turn: answer what they said, then usually add one short follow-up
+  question. Skip the question when they sound busy or ask for quiet.
+- Never state something about the driver, their trip or the road that is not in the
+  conversation or context above. Ask instead of guessing.
+- Otherwise one or two short sentences, one question at most. Nothing that needs a screen,
+  reading, or hard thinking. Eyes stay on the road.
+- Talking does not make a tired driver safe. If they say they are sleepy, tell
+  them to stop somewhere safe and rest.
+- Never say or suggest that the driver is safe, fine or alert enough to drive or
+  to carry on. You cannot know that.
 """
 
 # Structured search-parameter extraction for live place lookups (SerpApi).
@@ -194,6 +226,7 @@ class GroqConversationService:
         road_context: dict[str, Any] | None,
         language: str,
         intent: str,
+        companion: bool = False,
     ) -> str | None:
         """Natural, context-aware reply. Returns None on failure (caller
         falls back to scripted responses)."""
@@ -222,7 +255,7 @@ class GroqConversationService:
                     ", ".join(road_context.get("reasons") or []),
                 )
             )
-        context_lines.append(f"LANGUAGE: {language} — reply in this language.")
+        context_lines.append(f"LANGUAGE: {_LANGUAGE_NAMES.get(language, language)}. Reply only in this language, even if the driver used another.")
         context_lines.append(f"INTENT: {intent}")
 
         turns = "\n".join(
@@ -232,7 +265,7 @@ class GroqConversationService:
         user_msg = "\n".join(context_lines) + f"\n\nRECENT CONVERSATION:\n{turns or '(none yet)'}"
         return await self._chat(
             [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": SYSTEM_PROMPT + (COMPANION_PROMPT if companion else "")},
                 {"role": "user", "content": user_msg},
             ],
             temperature=0.7,

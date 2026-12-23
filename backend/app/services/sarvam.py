@@ -206,6 +206,31 @@ class SarvamService:
             Log.warn("sarvam", f"tts failed ({safe_exc(exc)}) — browser TTS fallback")
             return None
 
+    # ------------------------------------------------------------ translation
+    async def translate(self, text: str, language: str) -> str | None:
+        """English text in another language, or None when that fails."""
+        if not self.available or not text.strip() or len(text) > 1900:
+            return None
+        try:
+            resp = await request_with_retry(
+                "POST",
+                f"{self.base}/translate",
+                headers=self._headers(),
+                json={
+                    "input": text,
+                    "source_language_code": "en-IN",
+                    "target_language_code": language,
+                    "model": "sarvam-translate:v1",
+                },
+                timeout=self.timeout,
+                tag="sarvam",
+            )
+            resp.raise_for_status()
+            return (resp.json().get("translated_text") or "").strip() or None
+        except Exception as exc:  # noqa: BLE001 — fail soft
+            Log.warn("sarvam", f"translation failed ({safe_exc(exc)})")
+            return None
+
     # ----------------------------------------------------------- language id
     async def detect_language(self, audio_bytes: bytes) -> str | None:
         """Language identification from an utterance via Saaras v3's detected

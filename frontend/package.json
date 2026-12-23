@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test:conversation": "node --test tests/phrases.test.mjs tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs tests/voice_pipeline.test.mjs tests/voice_sleep.test.mjs tests/voice_vocabulary.test.mjs tests/sleep_phrases.test.mjs tests/wake_word.test.mjs",
+    "test:conversation": "node --test tests/phrases.test.mjs tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs tests/voice_pipeline.test.mjs tests/voice_sleep.test.mjs tests/voice_vocabulary.test.mjs tests/sleep_phrases.test.mjs tests/wake_word.test.mjs tests/sleep_companion.test.mjs tests/assist_mic.test.mjs tests/directions.test.mjs tests/danger_talk.test.mjs tests/attention.test.mjs",
     "test:navigation": "node --test tests/navigation.test.mjs",
     "test:location": "node --test tests/geolocation.test.mjs tests/geolocation_persistence.test.mjs tests/shared_location.test.mjs tests/navigation_start.test.mjs",
     "test:routing": "node --test tests/traffic_options.test.mjs tests/live_traffic.test.mjs tests/assistant_location.test.mjs",
@@ -16,7 +16,7 @@
     "test:safety": "node --test tests/safety_emergency.test.mjs tests/safety_gate.test.mjs",
     "test:safety-gate": "node --test tests/safety_gate.test.mjs",
     "test:companion": "node --test tests/companion.test.mjs",
-    "test:voice": "node --test tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs tests/voice_pipeline.test.mjs tests/voice_sleep.test.mjs tests/voice_vocabulary.test.mjs tests/sleep_phrases.test.mjs tests/wake_word.test.mjs"
+    "test:voice": "node --test tests/voice_overhaul.test.mjs tests/audio_lifecycle.test.mjs tests/sarvam_capture.test.mjs tests/voice_pipeline.test.mjs tests/voice_sleep.test.mjs tests/voice_vocabulary.test.mjs tests/sleep_phrases.test.mjs tests/wake_word.test.mjs tests/sleep_companion.test.mjs tests/assist_mic.test.mjs tests/directions.test.mjs tests/danger_talk.test.mjs tests/attention.test.mjs"
   },
   "dependencies": {
     "@elevenlabs/client": "^1.18.0",

@@ -299,6 +299,13 @@ class FatigueEngine:
         elif t == "reset":
             self._on_reset(session)
 
+        if event.assessed:
+            session.state = event.assessed.state
+            session.fatigue_risk = event.assessed.fatigue_risk
+            session.engagement = event.assessed.engagement
+            session.confidence = event.assessed.confidence
+            session.state_reason = "Judged on the phone."
+
         self._last_event_at[session.session_id] = now
         return self.snapshot(session)
 

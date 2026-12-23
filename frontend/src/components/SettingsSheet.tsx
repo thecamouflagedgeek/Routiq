@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ChevronRight } from 'lucide-react'
-import { DISCLAIMER } from '../config'
+import { DISCLAIMER, LANGUAGES } from '../config'
 import { AREA_PHOTOS } from '../lib/areaPhotos'
 import { loadAvatar, saveAvatar } from '../lib/avatars'
+import type { TalkLanguage } from '../lib/talkLanguage'
 import { wakeWordSupported } from '../services/audio/wakeWord'
 import { clearHistory, useMemories } from '../services/memoryStore'
 import { clearPlaceHistory } from '../services/places'
@@ -117,27 +118,22 @@ export function SettingsSheet({ dark, onToggleDark, onOpenMemories, onClose }: {
         </fieldset>
         <fieldset className="py-3">
           <legend className="float-left mb-2 w-full text-sm font-semibold">Conversation language</legend>
-          <div className="clear-both grid grid-cols-2 gap-1 rounded-2xl p-1" style={{ background: 'var(--bg-2)' }}>
-            {([['en-IN', 'English'], ['hi-IN', 'हिंदी']] as const).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                lang={value}
-                aria-pressed={prefs.language === value}
-                onClick={() => setPreference('language', value)}
-                className="min-h-[44px] cursor-pointer rounded-xl text-sm font-semibold"
-                style={prefs.language === value ? { background: 'var(--surface)', boxShadow: 'var(--shadow-sm)' } : { color: 'var(--text-3)' }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <select
+            aria-label="Conversation language"
+            value={prefs.language}
+            onChange={e => setPreference('language', e.target.value as TalkLanguage)}
+            className="clear-both min-h-[44px] w-full cursor-pointer rounded-2xl px-3 text-sm font-semibold"
+            style={{ background: 'var(--bg-2)', color: 'var(--text)' }}
+          >
+            {!prefs.language && <option value="" disabled>Not chosen yet</option>}
+            {LANGUAGES.filter(l => l.code !== 'auto').map(l => <option key={l.code} value={l.code} lang={l.code}>{l.label}</option>)}
+          </select>
           <p className="mt-2 text-xs leading-relaxed" style={{ color: 'var(--text-3)' }}>
-            {prefs.language ? 'You can also say “switch to Hindi” or “switch to English”. Sleep Drive asks you separately.' : 'Routiq asks you the first time you talk to it.'}
+            Routiq always answers in this language. You can talk to it in any language. It asks at the start of each drive, and you can say “speak in Hindi” at any time.
           </p>
         </fieldset>
         {toggle('drivingAssistant', 'Driving assistant', 'When off, Routiq does not listen during navigation unless you tap Ask Routiq.')}
-        {toggle('sleepDriveAuto', 'Start Sleep Drive with every journey', 'Routiq starts talking to you during the drive to notice tiredness.')}
+        {toggle('talkOnDrive', 'Start Sleep Drive with every journey', 'Routiq starts talking as soon as you set off, and uses the microphone to hear your answers. Needs Driving assistant on.')}
         <label className="block py-3">
           <span className="flex justify-between text-sm font-semibold">Voice volume <span className="tabular-nums" style={{ color: 'var(--text-3)' }}>{prefs.voiceVolume === 0 ? 'Silent' : `${Math.round(prefs.voiceVolume * 100)}%`}</span></span>
           <input type="range" min={0} max={1} step={0.05} value={prefs.voiceVolume} onChange={e => setPreference('voiceVolume', Number(e.target.value))} className="h-11 w-full cursor-pointer accent-[var(--blue)]" />

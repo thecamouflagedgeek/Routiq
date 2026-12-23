@@ -31,7 +31,6 @@ const {
 const { sleepDisclosureReply } = await import('../src/services/conversation/phrases.ts')
 const { ConversationManager } = await import('../src/services/conversation/manager.ts')
 const { api } = await import('../src/services/api.ts')
-const { DEFAULT_THRESHOLDS } = await import('../src/config.ts')
 
 // --- manager integration ----------------------------------------------------
 
@@ -84,7 +83,6 @@ function makeManager(transport) {
   let lastState = null
   const manager = new ConversationManager({
     emitEvent: async () => driver,
-    thresholds: () => DEFAULT_THRESHOLDS,
     getDriver: () => driver,
     applyDriver: (d) => { driver = d },
     scriptedNextPrompt: () => 'Are you still with me?',

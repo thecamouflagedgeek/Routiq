@@ -1,8 +1,8 @@
 import { distance } from './soundsLike.ts'
 import { LANGUAGE_ANSWERS } from './voiceVocabulary.ts'
 
-/** The languages Ask Routiq can hold a whole conversation in. */
-export type TalkLanguage = 'en-IN' | 'hi-IN'
+/** What Routiq answers in. The driver may speak any language, whichever is chosen here. */
+export type TalkLanguage = 'en-IN' | 'hi-IN' | 'ta-IN' | 'te-IN' | 'kn-IN' | 'ml-IN' | 'mr-IN' | 'bn-IN' | 'gu-IN' | 'pa-IN' | 'od-IN'
 
 const NAMES: Record<string, TalkLanguage> = {}
 for (const [code, words] of Object.entries(LANGUAGE_ANSWERS) as [TalkLanguage, readonly string[]][]) {
@@ -33,6 +33,8 @@ export const languageAnswer = (text: string) => named(tokens(text), true)
 export function languageRequest(text: string): TalkLanguage | 'ask' | null {
   const words = tokens(text)
   if (words.length > 9) return null
+  // Only a request about how Routiq talks: not Hindi songs, an English exam, or "don't speak Hindi".
+  if (/\b(about|songs?|music|movies?|news|class|exam|gaan[ae]|don['’]?t|can['’]?t|not|mat)\b|गान|मत(?=\s|$)/i.test(text)) return null
   const language = named(words, false)
   if (language && (words.length === 1 || /\b(speak|talk|switch|change|reply|answer|converse|continue)\b|\b(baat|bolo|bol|mein)\b|में|बोल|बात|स्विच|चेंज|स्पीक|टॉक|प्लीज|प्लीज\u093c/i.test(text)
     || (words.length === 2 && /\b(please|in)\b/i.test(text)))) return language

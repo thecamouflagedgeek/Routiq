@@ -42,6 +42,15 @@ export const LANGUAGE_ANSWERS: Record<TalkLanguage, readonly string[]> = {
     'hindi', 'hindhi', 'hendi', 'hinndi', 'hindee', 'hindi', 'हिंदी', 'हिन्दी',
     'हिंदि', 'हिंदी', 'हिंदी',
   ],
+  'ta-IN': ['tamil', 'தமிழ்', 'तमिल'],
+  'te-IN': ['telugu', 'తెలుగు', 'तेलुगु', 'तेलुगू'],
+  'kn-IN': ['kannada', 'ಕನ್ನಡ', 'कन्नड़'],
+  'ml-IN': ['malayalam', 'മലയാളം', 'मलयालम'],
+  'mr-IN': ['marathi', 'मराठी'],
+  'bn-IN': ['bengali', 'bangla', 'বাংলা', 'बंगाली', 'बांग्ला'],
+  'gu-IN': ['gujarati', 'ગુજરાતી', 'गुजराती'],
+  'pa-IN': ['punjabi', 'ਪੰਜਾਬੀ', 'पंजाबी'],
+  'od-IN': ['odia', 'oriya', 'ଓଡ଼ିଆ', 'उड़िया'],
 }
 
 /** Words that answer "which language?" with a short reply. */

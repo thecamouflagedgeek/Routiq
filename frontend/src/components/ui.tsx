@@ -101,7 +101,8 @@ export function RiskRibbon({
   )
 }
 
-export function ScoreGauge({ score, size = 112, caption }: { score: number | null; size?: number; caption: string }) {
+/** `color` replaces the safe-to-critical colours, for scores that say nothing about being safe. */
+export function ScoreGauge({ score, size = 112, caption, color }: { score: number | null; size?: number; caption: string; color?: string }) {
   const level: RiskLevel = score == null || score >= 80 ? 'SAFE' : score >= 60 ? 'MODERATE' : score >= 45 ? 'HIGH' : 'CRITICAL'
   const r = (size - 12) / 2
   const circ = 2 * Math.PI * r
@@ -115,7 +116,7 @@ export function ScoreGauge({ score, size = 112, caption }: { score: number | nul
             cy={size / 2}
             r={r}
             fill="none"
-            stroke={RISK_META[level].color}
+            stroke={color ?? RISK_META[level].color}
             strokeWidth={9}
             strokeLinecap="round"
             strokeDasharray={`${(score / 100) * circ} ${circ}`}

@@ -2,19 +2,19 @@ import { useEffect, useRef, useState } from 'react'
 import { Mic, MicOff, RefreshCw, X } from 'lucide-react'
 import { LngLatBounds, Marker, type Map as MapLibreMap } from 'maplibre-gl'
 import { api, request } from '../services/api'
-import { SarvamVadCapture } from '../services/audio/sarvamCapture'
+import { AssistMic } from '../services/audio/assistMic'
+import { directionsDone, sharesVoice } from '../services/audio/directions'
 import { type CivicDraft, AssistSession, snapshot, fix, type Journey, type Target } from '../services/audio/assistSession'
 import { voiceDiag } from '../services/audio/diagnostics'
 import type { SttErrorInfo } from '../services/audio/sttErrors'
 import type { RouteHazard } from '../lib/geo'
 import { hazardsAnswer, isEcho, localCommand, timeAnswer } from '../lib/assistCommands'
 import { languageAnswer, languageOf, languageRequest, type TalkLanguage } from '../lib/talkLanguage'
-import { closest, sound } from '../lib/soundsLike'
+import { savedPlace } from '../lib/savedPlace'
 import { withoutName } from '../lib/wakePhrase'
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from '../lib/voiceVocabulary'
-import { emergencyReply } from '../services/conversation/phrases'
+import { emergencyReply, languageEnglishName } from '../services/conversation/phrases'
 import type { WakeState } from '../services/audio/wakeWord'
-import { memories } from '../services/memoryStore'
 import { preferences, setPreference, usePreferences } from '../services/preferences'
 import { speak, stopSpeaking } from '../services/speech'
 import type { JourneyState, RouteResponse, TTSResponse } from '../types'
@@ -24,7 +24,7 @@ const QUICK = [
   { ask: 'Find petrol nearby', hindi: 'पास का पेट्रोल पंप' },
   { ask: 'How much time is left', hindi: 'कितना समय बाकी है' },
 ]
-const WHICH_LANGUAGE = 'Which language do you want to talk in, English or Hindi?'
+const WHICH_LANGUAGE = 'Which language should I speak: English, Hindi, or another Indian language?'
 
 interface Props {
   journey: Journey
@@ -50,6 +50,8 @@ interface Props {
   setActive: (active: boolean) => void
   apply: (route: RouteResponse, target: Target) => void
   syncJourney: (state: JourneyState, route: RouteResponse | null) => void
+  /** While driving, Ask Routiq is Sleep Drive: it starts, or listens at once when already on. */
+  onAskWhileDriving: () => void
   /** Start Sleep Drive in the current screen from a spoken sleepiness phrase. */
   onSleepDrive?: (trigger: SleepTrigger, text?: string) => void
   /** Immediately open Emergency Mode with the simulated 112 call experience. */
@@ -143,6 +145,10 @@ export function RoutiqAssist(props: Props) {
       ttsTimeout = 0
     }
     const session = new AssistSession()
+    const leaveVoice = sharesVoice({
+      hold: () => { if (source) void output.suspend().catch(() => {}) },
+      release: () => { if (output.state === 'suspended') void output.resume().catch(() => {}) },
+    })
     const interrupt = () => {
       ttsSeq += 1
       clearTtsTimers()
@@ -219,12 +225,17 @@ export function RoutiqAssist(props: Props) {
         listen(seq)
       }, 20000)
       try {
-        if (output.state !== 'running') throw new Error('audio locked')
+        // The browser can pause sound by itself; wake it instead of changing voice.
+        if (output.state !== 'running') {
+          await Promise.race([output.resume(), new Promise(resolve => { setTimeout(resolve, 1500) })])
+          if ((output.state as AudioContextState) !== 'running') throw new Error('audio locked')
+        }
         const data = await request<TTSResponse>('/assist/tts', { method: 'POST', body: JSON.stringify({ text, language }), signal }, 25000)
         if (signal.aborted || disposed || seq !== ttsSeq) return
         if (!data.audio_base64) throw new Error('no audio')
         const bytes = Uint8Array.from(atob(data.audio_base64), c => c.charCodeAt(0))
         const buffer = await output.decodeAudioData(bytes.buffer)
+        await directionsDone()
         if (signal.aborted || disposed || seq !== ttsSeq) return
         source = output.createBufferSource()
         source.buffer = buffer
@@ -259,7 +270,6 @@ export function RoutiqAssist(props: Props) {
     const askLanguage = (held: string) => {
       choice = { held, tries: 0 }
       setChoosing(true)
-      // Either answer has to be understood, so the engine may not assume one.
       mic.setLanguage('auto')
       tell(WHICH_LANGUAGE)
     }
@@ -271,7 +281,7 @@ export function RoutiqAssist(props: Props) {
       setPreference('language', next)
       mic.setLanguage(next)
       if (held) void respond(held)
-      else tell(next === 'hi-IN' ? 'ठीक है, हिंदी में बात करते हैं। बताइए, क्या मदद चाहिए?' : 'Okay, English it is. What do you need?')
+      else tell(next === 'hi-IN' ? 'ठीक है, हिंदी में बात करते हैं। बताइए, क्या मदद चाहिए?' : `Okay, ${languageEnglishName(next)} it is. What do you need?`)
     }
 
     async function respond(said: string) {
@@ -311,7 +321,7 @@ export function RoutiqAssist(props: Props) {
         resetTimer()
         const picked = languageAnswer(text)
         if (picked) return talkIn(picked)
-        if (choice.tries++ === 0) return tell('Sorry, I missed that. English or Hindi?')
+        if (choice.tries++ === 0) return tell('Sorry, I missed that. Which language should I speak?')
         // Never hold a driver up: answer in what they are speaking and ask again next time.
         language = languageOf(text)
         mic.setLanguage(language)
@@ -472,7 +482,7 @@ export function RoutiqAssist(props: Props) {
       }
     }
 
-    const mic = new SarvamVadCapture({
+    const mic = new AssistMic({
       onLevel: rms => setLevel(Math.min(1, rms * 14)),
       onPartial: setHeard,
       onFinal: text => {
@@ -481,7 +491,6 @@ export function RoutiqAssist(props: Props) {
         voiceDiag('turn:transcript_received', {
           chars: text.length,
           ttsActive: speaking,
-          source: 'sarvam',
         })
         if (!text) {
           voiceDiag('turn:transcript_rejected', { reason: 'empty_transcript' })
@@ -496,6 +505,12 @@ export function RoutiqAssist(props: Props) {
         }
         voiceDiag('turn:transcript_accepted', { chars: text.length })
         void respond(text)
+      },
+      onSwitch: () => {
+        if (disposed) return
+        setHeard(language === 'hi-IN' ? 'सुनाई नहीं दिया। कृपया फिर से बोलिए।' : 'I missed that. Please say it again.')
+        setStatus('Listening')
+        resetTimer()
       },
       onTranscriptionError: (info?: SttErrorInfo) => {
         if (disposed) return
@@ -550,6 +565,7 @@ export function RoutiqAssist(props: Props) {
     window.addEventListener('pagehide', offline)
     return () => {
       disposed = true
+      leaveVoice()
       ask.current = () => {}
       choose.current = () => {}
       setChoosing(false)
@@ -581,8 +597,8 @@ export function RoutiqAssist(props: Props) {
     className={driving ? 'absolute right-3 z-[1070] lg:right-8' : 'absolute right-3 top-[max(12px,env(safe-area-inset-top))] z-[1210] md:top-4 lg:right-8 lg:top-8'}
     style={driving ? (open ? { top: driving.top } : { bottom: driving.bottom }) : undefined}>
     {!open ? driving ? (
-      <button disabled={blocked} onClick={() => start()} aria-label={waiting ? 'Ask Routiq. Listening for Hey Routiq' : 'Ask Routiq'} title="Ask Routiq"
-        className="nav-btn relative disabled:opacity-50" style={{ background: 'var(--blue)', color: 'var(--on-accent)' }}>
+      <button onClick={props.onAskWhileDriving} aria-label={waiting ? 'Ask Routiq. Listening for Hey Routiq' : 'Ask Routiq'} title="Ask Routiq"
+        className="nav-btn relative" style={{ background: 'var(--blue)', color: 'var(--on-accent)' }}>
         <Mic size={22}/>
         {waiting && <span className={`wake-dot ${wakeState === 'heard' ? 'wake-heard' : ''}`} />}
       </button>
@@ -633,19 +649,3 @@ export function RoutiqAssist(props: Props) {
 }
 
 const LABEL: Record<string, string> = { Connecting: 'Opening the microphone', Thinking: 'One moment', Disconnected: 'Stopped' }
-
-/** A place the driver saved, by name; "unset" for a home or work they never set. */
-function savedPlace(name: string): Target | 'unset' | null {
-  const wanted = name.toLowerCase().replace(/[.,!?]/g, '').replace(/^(the|my) /, '').replace(/ (please|now)$/, '').trim()
-  const { places } = memories()
-  const isHome = wanted === 'home' || wanted === 'work'
-  let found = places.find(p => isHome ? p.category === wanted : p.name.toLowerCase() === wanted)
-  if (!found && !isHome) {
-    // A name can be misheard. The driver is asked before the route changes, so a near match is safe.
-    const near = closest(wanted, places.map(p => p.name.toLowerCase()))
-    const alike = places.filter(p => sound(wanted).length >= 3 && sound(p.name) === sound(wanted))
-    found = near ? places.find(p => p.name.toLowerCase() === near) : alike.length === 1 ? alike[0] : undefined
-  }
-  if (found) return { name: found.name, lat: found.lat, lon: found.lon }
-  return wanted === 'home' || wanted === 'work' ? 'unset' : null
-}

@@ -37,7 +37,6 @@ const {
 } = await import('../src/lib/emergencyDemo.ts')
 const { ConversationManager } = await import('../src/services/conversation/manager.ts')
 const { api } = await import('../src/services/api.ts')
-const { DEFAULT_THRESHOLDS } = await import('../src/config.ts')
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -89,7 +88,6 @@ function makeManager(transport, roadContext = { lat: 19.05, lon: 72.87, gps_stat
   const emergencyCalls = []
   const manager = new ConversationManager({
     emitEvent: async () => driver,
-    thresholds: () => DEFAULT_THRESHOLDS,
     getDriver: () => driver,
     applyDriver: (d) => { driver = d },
     scriptedNextPrompt: () => 'Are you still with me?',

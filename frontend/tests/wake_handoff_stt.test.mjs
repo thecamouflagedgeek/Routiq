@@ -215,6 +215,9 @@ test('BrowserAudioTransport keeps recognizer reusable across turns and blocks st
   globalThis.SpeechRecognition = FakeRecognition
   FakeRecognition.instances = []
   const events = []
+  // Without recorded sound only the browser's recognition is left.
+  const { getUserMedia } = navigator.mediaDevices
+  navigator.mediaDevices.getUserMedia = undefined
   const transport = createBrowserAudioTransport()
   transport.onSpeech((e) => events.push(e))
   transport.start()
@@ -258,6 +261,7 @@ test('BrowserAudioTransport keeps recognizer reusable across turns and blocks st
   assert.equal(rec.started, true)
 
   transport.stop()
+  navigator.mediaDevices.getUserMedia = getUserMedia
 })
 
 test('STT error classification separates HTTP 400, 401/403, 404, 429, 500/502, timeout, and empty transcript', () => {

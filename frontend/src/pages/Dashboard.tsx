@@ -28,7 +28,9 @@ import { RoutiqAssist } from "../components/RoutiqAssist";
 import { Button, Modal, SafetyLegend } from "../components/ui";
 import { CIVIC_ALERT_METERS, DEFAULT_END, DEFAULT_START } from "../config";
 import { useEdges } from "../hooks/useEdges";
-import { useFatigue, type EmergencyActivationOptions } from "../hooks/useFatigue";
+import { useFatigue, type DriveSituation, type EmergencyActivationOptions } from "../hooks/useFatigue";
+import { useSafeStops } from "../hooks/useSafeStops";
+import { nextStop } from "../lib/safeStops";
 import { useGeolocation } from "../hooks/useGeolocation";
 import { assessFix, locationStatusMessage, type GeoPosition, type GeoStatus } from "../lib/geolocation";
 import { evaluateDriveStart, savedJourneyStart, type SavedJourneyStart } from "../lib/navStart";
@@ -49,10 +51,12 @@ import { loadAvatar, saveAvatar } from "../lib/avatars";
 import { cumulativeM, distanceM, formatDistance, hazardsAlongRoute } from "../lib/geo";
 import { findAt, toPlace, type Journey, type SavedPlace } from "../lib/memories";
 import { headingAlong, type NavFix } from "../lib/navigation";
-import { afterWakePhrase } from "../lib/wakePhrase";
+import { hazardsAnswer, localCommand, timeAnswer } from "../lib/assistCommands";
+import { savedPlace } from "../lib/savedPlace";
 import { detectSleepTrigger, isEmergencyDisclosure, sleepTriggerNotice, type SleepTrigger } from "../lib/voiceVocabulary";
 import { emergencyReply } from "../services/conversation/phrases";
-import { roadAt, warningLabel } from "../lib/warnings";
+import { dangerWarning, riskyRoad } from "../lib/dangerTalk";
+import { roadAt } from "../lib/warnings";
 import { api, friendlyError } from "../services/api";
 import { locationDiag } from "../services/location/diagnostics";
 import { voiceDiag } from "../services/audio/diagnostics";
@@ -284,7 +288,7 @@ export function Dashboard({
     acquire,
   } = geo;
 
-  const fatigue = useFatigue(onOpenEmergency);
+  const fatigue = useFatigue(onOpenEmergency, () => setSleepOn(false));
   const civic = useCivicPulse(baseRoute, baseOptions, geoPosition,
     fatigue.phase === "idle" ? undefined : fatigue.driver.state);
   const route = civic.route;
@@ -502,7 +506,8 @@ export function Dashboard({
     resume: resumeFatigue,
     announceSafety,
     ignoreSpeech,
-    setWakeHandler,
+    setLocalAnswer,
+    listenNow,
     setRoadContext,
   } = fatigue;
   const [assisting, setAssisting] = useState(false);
@@ -521,26 +526,63 @@ export function Dashboard({
     arrived: drivePhase === "finished",
     busy: fatigue.speaking || assisting,
     fallbackSpeed: 8,
+    language: prefs.language || "en-IN",
     onSpeak: ignoreSpeech,
   });
 
-  const { announce } = voice;
+  // ── what Sleep Drive needs to know about the drive ──
+  const { setSituation, setDemoDrive, disclosed } = fatigue;
+  useEffect(() => { setDemoDrive(navMode === "demo"); }, [navMode, setDemoDrive]);
+  const stops = useSafeStops(baseRoute?.geometry, navMode !== null);
+  const situation = useRef<DriveSituation>({ moving: null });
   useEffect(() => {
-    if (!hazardAlert || hazardAlert.hazard.severity === "low") return;
-    if (hazardAlert.hazard.source === 'user') {
-      if (safetyPriority || civic.stale) return
-      const hazard = hazardAlert.hazard
-      const count = hazard.confirmations ?? 0
-      const validation = hazard.status === 'corroborated'
-        ? `corroborated by ${count} independent ${count === 1 ? 'user' : 'users'}`
-        : hazard.status === 'disputed'
-          ? `disputed by ${hazard.disputes ?? 0} independent ${(hazard.disputes ?? 0) === 1 ? 'user' : 'users'}`
-          : 'an unverified community report'
-      announce(`Reported ${warningLabel(hazard).toLowerCase()} ${formatDistance(hazardAlert.distance_m)} ahead, ${validation}.`)
-      return
-    }
-    announce(`${warningLabel(hazardAlert.hazard)} in ${formatDistance(hazardAlert.distance_m)}.`);
-  }, [hazardAlert, announce, safetyPriority, civic.stale]);
+    situation.current = {
+      moving: !navProgress ? null : drivePhase === "running" ? navProgress.moving : false,
+      speed: navProgress?.speed,
+      heading: navProgress?.heading,
+      turnInS: navProgress?.next ? navProgress.next_m / Math.max(3, navProgress.speed ?? 8) : null,
+      stop: nextStop(stops, drivenM),
+    };
+  });
+  useEffect(() => {
+    if (!isDriving) return;
+    // Steadily, not per reading: a parked phone may stop reporting positions.
+    const feed = () => setSituation(situation.current);
+    feed();
+    const timer = window.setInterval(feed, 2000);
+    return () => window.clearInterval(timer);
+  }, [isDriving, setSituation]);
+
+  const { warn } = voice;
+  /** How far along the route the driver has been warned already, and when. */
+  const warned = useRef({ until: -1, at: -Infinity });
+  useEffect(() => { warned.current = { until: -1, at: -Infinity } }, [baseRoute, navMode]);
+  const warnedOf = useRef<HazardAhead | null>(null);
+  const danger = useRef({ routeHazards, drivenM, hindi: false, language: "en-IN" });
+  useEffect(() => { danger.current = { routeHazards, drivenM, hindi: prefs.language === "hi-IN", language: prefs.language || "en-IN" } });
+  useEffect(() => {
+    if (!hazardAlert || warnedOf.current === hazardAlert) return;
+    const { hazard } = hazardAlert;
+    const { routeHazards: known, drivenM: driven, hindi, language } = danger.current;
+    const next = known.find((h) => h.id === hazard.id);
+    if (!next) return;
+    if (hazard.source === "user" && (safetyPriority || civic.stale)) return;
+    // Spots close together were mentioned with the first one.
+    if (next.along_m <= warned.current.until && !["high", "critical"].includes(hazard.severity)) return;
+    warnedOf.current = hazardAlert;
+    const { text, until } = dangerWarning(next, known, driven, hindi);
+    warned.current = { until, at: Date.now() };
+    warn(text, language);
+  }, [hazardAlert, warn, safetyPriority, civic.stale]);
+
+  useEffect(() => {
+    if (!riskAlert || !["HIGH", "CRITICAL"].includes(riskAlert.risk_level)) return;
+    // One "careful" at a time: a danger spot was just announced.
+    if (Date.now() - warned.current.at < 20000) return;
+    const { hindi, language } = danger.current;
+    warned.current.at = Date.now();
+    warn(riskyRoad(/^Km \d/.test(riskAlert.name) ? null : riskAlert.name, hindi), language);
+  }, [riskAlert, warn]);
 
   const recorder = useJourneyRecorder(navProgress, routeHazards);
   const lastTrip = useRef({ start, end, route });
@@ -621,8 +663,8 @@ export function Dashboard({
   // Sleep Drive starts when asked (voice, button or Settings) and stays on
   // until switched off or the drive ends. It never restarts when already on.
   useEffect(() => {
-    if (sleepOn && fatiguePhase === "idle" && !assisting && !safetyPriority) startFatigue();
-  }, [sleepOn, fatiguePhase, assisting, safetyPriority, startFatigue]);
+    if (sleepOn && fatiguePhase === "idle" && !assisting) startFatigue();
+  }, [sleepOn, fatiguePhase, assisting, startFatigue]);
   useEffect(() => {
     if ((!sleepOn || drivePhase === "finished") && fatiguePhase !== "idle") {
       resumeSleep.current = false;
@@ -651,12 +693,24 @@ export function Dashboard({
       startFatigue("live", notice, trigger.kind === "dizzy" ? text : undefined);
     } else if (fatiguePhase === "paused") {
       resumeFatigue();
+      disclosed(trigger.kind === "dizzy" ? "unwell" : "sleepy");
       announceSafety(notice);
     } else {
       // Already listening: do not restart the mode, only give the advice.
+      disclosed(trigger.kind === "dizzy" ? "unwell" : "sleepy");
       announceSafety(notice);
     }
-  }, [fatiguePhase, prefs.language, startFatigue, resumeFatigue, announceSafety]);
+  }, [fatiguePhase, prefs.language, startFatigue, resumeFatigue, announceSafety, disclosed]);
+
+  /** While driving, Ask Routiq is Sleep Drive: one conversation that stays on until the driver ends it. */
+  const talkWhileDriving = useCallback((command?: string) => {
+    ensureAudio();
+    if (fatiguePhase === "idle") {
+      setSleepOn(true);
+      startFatigue("live", undefined, undefined, command);
+    } else if (fatiguePhase === "paused") resumeFatigue();
+    else listenNow();
+  }, [ensureAudio, fatiguePhase, startFatigue, resumeFatigue, listenNow]);
 
   const onWake = useCallback((command: string) => {
     ensureAudio();
@@ -673,27 +727,12 @@ export function Dashboard({
       startSleepByVoice(trigger, command);
       return;
     }
-    setWake({ id: ++wakeCount.current, command });
-  }, [ensureAudio, playPing, startSleepByVoice, onOpenEmergency, prefs.language]);
-  // Sleep Drive holds the microphone while it runs, so it passes the phrase on.
+    if (isDriving) talkWhileDriving(command);
+    else setWake({ id: ++wakeCount.current, command });
+  }, [ensureAudio, playPing, startSleepByVoice, onOpenEmergency, prefs.language, isDriving, talkWhileDriving]);
+  // Sleep Drive holds the microphone while it runs and hears its own name there.
   const sleepListening = fatiguePhase !== "idle" && fatiguePhase !== "paused";
   const wakeState = useWakeWord(canWake && !sleepListening, prefs.language || "en-IN", onWake);
-  useEffect(() => {
-    setWakeHandler(canWake ? (text) => {
-      const command = afterWakePhrase(text);
-      if (command === null) return false;
-      // Emergency always wins. Otherwise let an active Sleep Drive session
-      // answer sleepiness/dizziness locally itself.
-      if (isEmergencyDisclosure(command)) {
-        onWake(command);
-        return true;
-      }
-      if (detectSleepTrigger(text)) return false;
-      onWake(command);
-      return true;
-    } : null);
-    return () => setWakeHandler(null);
-  }, [canWake, onWake, setWakeHandler]);
 
   const { suggestion, dismiss: dismissSuggestion } = usePlaceSuggestions({
     enabled: prefs.placeSuggestions && !geoError,
@@ -702,10 +741,18 @@ export function Dashboard({
     getPosition,
   });
 
+  const pausedByAlarm = useRef(false);
   // A critical fatigue alert asks the driver to stop, so the demo car stops too.
   useEffect(() => {
-    if (fatiguePhase === "alert" && sim.phase === "running") simPause();
-  }, [fatiguePhase, sim.phase, simPause]);
+    if (fatiguePhase === "alert" && sim.phase === "running") {
+      pausedByAlarm.current = true;
+      simPause();
+    } else if (fatiguePhase !== "alert" && pausedByAlarm.current) {
+      // Answered, by voice or by touch.
+      pausedByAlarm.current = false;
+      if (navMode === "demo") simResume();
+    }
+  }, [fatiguePhase, sim.phase, simPause, simResume, navMode]);
 
   const driveShare = navProgress
     ? Math.max(0, Math.min(1, drivenM / Math.max(1, cumulative[cumulative.length - 1])))
@@ -1191,7 +1238,7 @@ export function Dashboard({
     setNotice(null);
     setItem(null);
     setFinished(null);
-    setSleepOn((on) => on || preferences().sleepDriveAuto);
+    setSleepOn((on) => on || (preferences().talkOnDrive && preferences().drivingAssistant));
     setAvatar(loadAvatar()); // may have been changed in Settings
     setCamera("follow");
     setOrientation("heading");
@@ -1345,6 +1392,41 @@ export function Dashboard({
     },
     [navProgress, navMode, clearOffRoute, showRoute],
   );
+
+  // What Ask Routiq answers from the journey itself, Sleep Drive answers too.
+  const offeredPlace = useRef<{ place: Place; until: number } | null>(null);
+  useEffect(() => {
+    setLocalAnswer((text, language) => {
+      const hindi = language.startsWith("hi");
+      const offer = offeredPlace.current;
+      offeredPlace.current = null;
+      if (offer && Date.now() < offer.until) {
+        const said = text.toLowerCase().replace(/[.,!?।]/g, "").trim();
+        if (/^(yes|yeah|yep|sure|ok|okay|confirm|go ahead|haan|हाँ|हां|जी हाँ|जी)( please| go ahead)?$/.test(said)) {
+          return rerouteTo(offer.place, null).then((done) => done
+            ? (hindi ? "रास्ता अपडेट हो गया।" : "Route updated.")
+            : (hindi ? "नया रास्ता नहीं मिला। पुराना रास्ता चालू है।" : "I could not find a new route. Yours is unchanged."));
+        }
+        if (/^(no|nope|cancel|no thanks|नहीं|रहने दो)$/.test(said)) return Promise.resolve(hindi ? "ठीक है, रास्ता वही है।" : "Okay, route unchanged.");
+      }
+      const asked = localCommand(text);
+      if (asked?.kind === "time") {
+        return Promise.resolve(timeAnswer(navProgress ? { remaining_s: navProgress.remaining_s, remaining_m: navProgress.remaining_m } : null, end?.label.split(",")[0] ?? "", hindi));
+      }
+      if (asked?.kind === "hazards") return Promise.resolve(hazardsAnswer(routeHazards, drivenM, hindi));
+      if (asked?.kind === "save") return saveHere(new AbortController().signal);
+      if (asked?.kind === "go") {
+        const place = savedPlace(asked.name);
+        if (place === "unset") return Promise.resolve(hindi ? "आपने यह जगह अभी सेट नहीं की है।" : "You have not set that place yet.");
+        if (place) {
+          offeredPlace.current = { place: toPlace(place), until: Date.now() + 45000 };
+          return Promise.resolve(hindi ? `${place.name} का रास्ता लगाऊँ? हाँ या नहीं बोलें।` : `Change your route to ${place.name}? Say yes or no.`);
+        }
+      }
+      return null;
+    });
+  }, [setLocalAnswer, rerouteTo, navProgress, end, routeHazards, drivenM, saveHere]);
+  useEffect(() => () => setLocalAnswer(null), [setLocalAnswer]);
 
   // A new route resets the demo; carry on along it.
   useEffect(() => {
@@ -1579,6 +1661,7 @@ export function Dashboard({
         onSavePlace={saveHere}
         wake={wake}
         wakeState={wakeState}
+        onAskWhileDriving={() => talkWhileDriving()}
         onSleepDrive={startSleepByVoice}
         onEmergency={onOpenEmergency}
         onShowPlaces={() => {
@@ -1891,10 +1974,7 @@ export function Dashboard({
 
       {fatiguePhase === "alert" && (
         <CriticalAlert
-          onRecover={() => {
-            recoverFatigue();
-            if (navMode === "demo") simResume();
-          }}
+          onRecover={recoverFatigue}
           onEmergency={() => onOpenEmergency()}
           onEnd={endDrive}
         />

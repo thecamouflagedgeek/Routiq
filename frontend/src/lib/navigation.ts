@@ -241,7 +241,7 @@ export function formatTurnDistance(m: number): string {
   return `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km`
 }
 
-function spokenDistance(m: number): string {
+export function spokenDistance(m: number): string {
   if (m < 1000) return `${Math.max(50, Math.round(m / 50) * 50)} metres`
   const km = (m / 1000).toFixed(1).replace(/\.0$/, '')
   return `${km} ${km === '1' ? 'kilometre' : 'kilometres'}`

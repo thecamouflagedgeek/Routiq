@@ -31,7 +31,8 @@ const { ConversationManager } = await import('../src/services/conversation/manag
 const { isInterimTtsEcho, isTtsEcho } = await import('../src/services/conversation/phrases.ts')
 const { trimSilence } = await import('../src/services/audio/sarvamCapture.ts')
 const { api } = await import('../src/services/api.ts')
-const { DEFAULT_THRESHOLDS } = await import('../src/config.ts')
+const { Attention } = await import('../src/services/fatigue/attention.ts')
+const { SLEEP_DRIVE } = await import('../src/config/sleepDrive.ts')
 
 function makeMockTransport() {
   const speechCbs = new Set()
@@ -87,7 +88,7 @@ function makeMockTransport() {
   return { transport, calls, speechCbs, statusCbs }
 }
 
-function makeManager({ transport, inactivityCheckInMs = 120_000, checkInCooldownMs = 60_000, thresholds = DEFAULT_THRESHOLDS } = {}) {
+function makeManager({ transport, settings = {} } = {}) {
   let active = false
   let mode = 'live'
   let sessionId = 'sess-1'
@@ -118,12 +119,13 @@ function makeManager({ transport, inactivityCheckInMs = 120_000, checkInCooldown
   }
   const events = []
   let lastState = null
+  const attention = new Attention({ ...SLEEP_DRIVE, ...settings })
   const manager = new ConversationManager({
     emitEvent: async (ev) => {
       events.push(ev)
       return driver
     },
-    thresholds: () => thresholds,
+    attention,
     getDriver: () => driver,
     applyDriver: (d) => { driver = d },
     scriptedNextPrompt: () => 'Are you still with me?',
@@ -139,14 +141,13 @@ function makeManager({ transport, inactivityCheckInMs = 120_000, checkInCooldown
     onState: (s) => { lastState = s },
     roadContext: () => ({ lat: 19.1, lon: 72.9, gps_status: 'available', destination: 'Pune' }),
     onEmergency: () => {},
-    inactivityCheckInMs,
-    checkInCooldownMs,
   })
 liveManagers.push(manager)
   // Simulate a healthy transport status so the watchdog stays quiet in tests.
   manager.onTransportStatus({ listening: true, micBlocked: false })
   return {
     manager,
+    attention,
     events,
     getState: () => lastState,
     setDriver: (patch) => { driver = { ...driver, ...patch } },
@@ -327,9 +328,7 @@ test('fatigue check-in: suppressed during active states, fires after inactivity,
   const { transport } = makeMockTransport()
   const { manager, events, getState } = makeManager({
     transport,
-    inactivityCheckInMs: 120,
-    checkInCooldownMs: 120,
-    thresholds: { ...DEFAULT_THRESHOLDS, max_wait_seconds: 0.15 },
+    settings: { learnFirstMs: 120, answerWaitMs: 150, repeatWaitMs: 150 },
   })
   const off = transport.onSpeech((e) => manager.onSpeechEvent(e))
 
