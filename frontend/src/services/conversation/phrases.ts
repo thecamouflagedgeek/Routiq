@@ -437,6 +437,9 @@ export function classifyIntentClient(text: string): string {
   if (/\b(crashe?d?|accident|help|emergency|ambulance|bleeding|blood|urgent|help karo|madad karo|bachao)\b/.test(t)) {
     return 'EMERGENCY'
   }
+  if (detectSleepTrigger(t)) {
+    return 'FATIGUE_DISCLOSURE'
+  }
   if (FATIGUE_RE.test(t)) {
     return 'FATIGUE_DISCLOSURE'
   }
