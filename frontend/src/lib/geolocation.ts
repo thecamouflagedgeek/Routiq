@@ -653,9 +653,18 @@ export class GeoAcquirer {
     locationDiag('foreground', { tracking: this.watchId !== null, liveness: this.view().liveness })
     void this.refreshPermission().then((permission) => {
       if (!this.started) return
-      if (permission !== 'unknown') this.emit({ permission })
-      locationDiag('permission_state', { state: permission, phase: 'foreground' })
-      if (permission === 'denied') {
+      // A real fix already proved permission; a stale "prompt" answer from the
+      // optional Permissions API must not stop foreground revalidation.
+      const effective = permission === 'prompt' && this.snapshot.permission === 'granted'
+        ? 'granted'
+        : permission
+      if (permission !== 'unknown' && effective !== permission) {
+        locationDiag('permission_state', { state: effective, phase: 'foreground', reported: permission })
+      } else {
+        if (permission !== 'unknown') this.emit({ permission })
+        locationDiag('permission_state', { state: permission, phase: 'foreground' })
+      }
+      if (effective === 'denied') {
         if (this.watchId !== null) {
           if (this.env.clearWatch) this.env.clearWatch(this.watchId)
           this.watchId = null
@@ -670,7 +679,7 @@ export class GeoAcquirer {
         })
         return
       }
-      if (permission === 'prompt') return
+      if (effective === 'prompt') return
       const wasDenied = this.snapshot.status === 'denied'
       if (wasDenied) this.emit({ status: 'unknown', error: null })
       if (this.env.watchPosition && this.watchId === null) this.startWatcher()
