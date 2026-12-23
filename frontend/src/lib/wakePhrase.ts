@@ -10,6 +10,7 @@ import {
   WAKE_GREETINGS,
   WAKE_OTHERS,
   WAKE_STAND_INS,
+  WAKE_TALKED_ABOUT,
   WAKE_WORD_VARIANTS,
 } from './voiceVocabulary.ts'
 
@@ -33,7 +34,10 @@ const ONE_WORD_VARIANTS = new Set(
   WAKE_WORD_VARIANTS.map((word) => word.toLowerCase()).filter((word) => !word.includes(' ')),
 )
 
-const one = (word: string) => /^rtks?$/.test(sound(word))
+// "erratic" and "Arctic" have the same consonants, but the name starts with its r.
+const one = (word: string) => /^(?:h?r|wr|[^a-z])/i.test(word) && /^rtks?$/.test(sound(word))
+/** Spellings that are only ever Routiq, never a word or a person. */
+const ONLY_ROUTIQ = /^(?:rout|root|रूट|राउट)/iu
 /** The name split in two: "root ick", "route iq", "ro tik", "Ruth Teek". */
 const two = (a: string, b: string) =>
   (/^r(?:ou|oo|o|u|e)t+e?$/i.test(a) && /^(?:[aeiy]+(?:ck|k|c|q|x|g)s?|[kqx])$/i.test(b))
@@ -49,6 +53,7 @@ export function afterWakePhrase(text: string): string | null {
     const joined = /^h[ea]y(?=r)/i.test(words[i].word)
     const word = joined ? words[i].word.slice(3) : words[i].word
     const greeted = joined || (i > 0 && GREETING.test(words[i - 1].word))
+      || (i > 1 && /^there$/i.test(words[i - 1].word) && GREETING.test(words[i - 2].word))
     // Without a greeting it has to open the sentence, or talk about Routiq would wake it.
     if (!greeted && i > 0) continue
     const next = words[i + 1]
@@ -59,7 +64,10 @@ export function afterWakePhrase(text: string): string | null {
     else if (greeted ? STAND_INS.test(word) || (one(word) && !OPEN_END.test(word)) : /^[rwर]/i.test(word) && one(word) && !OPEN_END.test(word) && !OTHERS.test(word)) end = words[i].end
     if (end !== null) {
       // A two-word variant such as "Root ik" becomes one wake phrase; strip it.
-      return text.slice(end).replace(/^[\s,.!?।]+/, '').trim()
+      const rest = text.slice(end).replace(/^[\s,.!?।]+/, '').trim()
+      if (!greeted && !ONLY_ROUTIQ.test(word) && WAKE_TALKED_ABOUT.test(rest)) return null
+      // Called twice, "Hey Routiq, hey Routiq, start": the request follows the last one.
+      return rest ? afterWakePhrase(rest) ?? rest : rest
     }
   }
   return null

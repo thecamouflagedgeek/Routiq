@@ -23,6 +23,7 @@ export const WAKE_GREETINGS: readonly string[] = [
 /** Real words engines write for the name, accepted only after a greeting. */
 export const WAKE_STAND_INS: readonly string[] = [
   'routine', 'routing', 'boutique', 'critique', 'critic', 'neurotic',
+  'rhetorics', 'rhetorical', 'rutvik', 'ruthvik', 'rutwik',
 ]
 
 /** People's names and ordinary words that sound the same (never the wake word). */
@@ -58,6 +59,12 @@ export const LANGUAGE_ANSWER_CUES: readonly string[] = [
   'english', 'hindi', 'inglish', 'englesh', 'angrezi', 'angreji', 'hindhi',
   'hendi', 'इंग्लिश', 'इंगलिश', 'अंग्रेजी', 'अंग्रेज़ी', 'हिंदी', 'हिन्दी',
 ]
+
+/**
+ * After "rhetoric" or a name such as Rutik with no greeting, these mean the
+ * driver is talking about it, not to Routiq: "rhetoric is an art".
+ */
+export const WAKE_TALKED_ABOUT = /^(?:is(?!\s+(?:there|it|this|that|the\s+(?:road|route|traffic))\b)|was|were|has|had|and|or|of|in|called|calls|said|says|told|wants?|likes?|lives?|comes?|came|went|loves?|ne|ka|ki|ke|ko|aur|ने|का|की|के|को|और)(?=\s|$)/iu
 
 /**
  * Self-referential sleepiness, English, Hinglish and Hindi script.
